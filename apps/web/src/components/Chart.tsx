@@ -1,0 +1,146 @@
+import ReactEChartsCore from "echarts-for-react/lib/core";
+import * as echarts from "echarts/core";
+import { LineChart, BarChart } from "echarts/charts";
+import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import clsx from "clsx";
+import { Check } from "lucide-react";
+
+// Tree-shaken ECharts: only line + bar charts and the components we use (~60% smaller bundle)
+echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, CanvasRenderer]);
+
+const css = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+export const seriesColor = (i: number) => css(`--series-${i}`);
+
+export interface Series { name: string; data: [string | number, number | null][]; color?: string; type?: "line" | "bar"; stack?: string; area?: boolean }
+interface Props {
+  series: Series[]; height?: number; unit?: string; yMax?: number;
+  thresholds?: { value: number; label: string; color?: string }[];
+  valueFormat?: (v: number) => string; legend?: boolean;
+  /** The x-axis always spans exactly this window (epoch ms) — the selected 1h / 6h / … range, not just where data exists. */
+  xMin?: number; xMax?: number;
+  /** Click anywhere on the plot: called with the time of the nearest data point. */
+  onPick?: (t: number) => void;
+  /** Mark every point that has a value above 0 with a dot (each dot = something to click on). */
+  dots?: boolean;
+  /** Stacked counts: the tooltip lists only the series with a value at that point, plus their total. */
+  stackTotal?: boolean;
+  /** Extra lines for the tooltip of a point (HTML), e.g. requests handled at that time. */
+  tooltipExtra?: (t: number) => string;
+  /** Draw lines across slots without a value (response time: slots without a timed request). */
+  connect?: boolean;
+}
+
+/** Time-series chart (line or stacked bar). Single y-axis, crosshair tooltip, recessive grid.
+ *  Legend = checkboxes: tick to show / hide a series, click a name to show only that one (click again: all). */
+export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect }: Props) {
+  const dark = document.documentElement.classList.contains("dark");
+  const pickRef = useRef(onPick);
+  pickRef.current = onPick;
+  const extraRef = useRef(tooltipExtra);
+  extraRef.current = tooltipExtra;
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const names = series.map((s) => s.name);
+  // forget hidden names that no longer exist (another range / mode)
+  useEffect(() => { setHidden((h) => { const n = new Set([...h].filter((x) => names.includes(x))); return n.size === h.size ? h : n; }); }, [names.join("|")]); // eslint-disable-line
+  const visible = useMemo(() => series.filter((s) => !hidden.has(s.name)), [series, hidden]);
+  const seriesRef = useRef(visible);
+  seriesRef.current = visible;
+  const showLegend = legend ?? series.length > 1;
+
+  const option = useMemo(() => {
+    const axis = css("--chart-axis"), grid = css("--chart-grid"), surface = css("--chart-surface");
+    const fmt = valueFormat ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
+    return {
+      animation: false,
+      grid: { left: 8, right: 16, top: 14, bottom: 8, containLabel: true },
+      // our own checkbox legend (below) decides what is drawn; ECharts' legend only carries the selection
+      legend: { show: false, selected: Object.fromEntries(series.map((s) => [s.name, !hidden.has(s.name)])) },
+      tooltip: {
+        trigger: "axis", axisPointer: { type: "line", lineStyle: { color: axis, type: "dashed" } },
+        backgroundColor: surface, borderColor: grid, textStyle: { color: axis, fontSize: 12 },
+        valueFormatter: (v: number) => (v == null ? "—" : fmt(v)),
+        extraCssText: onPick ? "pointer-events:none" : undefined,
+        formatter: (ps: any[]) => {
+          if (!ps?.length) return "";
+          const tt = Number(ps[0].value[0]);
+          const t = new Date(tt).toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+          const shown = stackTotal ? ps.filter((p) => Number(p.value[1]) > 0) : ps;
+          const total = stackTotal ? ps.reduce((a, p) => a + (Number(p.value[1]) || 0), 0) : 0;
+          return `<div style="font-size:11px;opacity:.8">${t}</div>` + (stackTotal ? `<div><b>${fmt(total)}</b> in total</div>` : "")
+            + shown.map((p) => `${p.marker}${p.seriesName}: <b>${p.value[1] == null ? "—" : fmt(p.value[1])}</b>`).join("<br/>")
+            + (extraRef.current ? `<div style="margin-top:4px;border-top:1px solid ${grid};padding-top:4px">${extraRef.current(tt)}</div>` : "")
+            + (onPick ? `<div style="font-size:10px;opacity:.7;margin-top:4px">Click for details</div>` : "");
+        },
+      },
+      xAxis: { type: "time", min: xMin, max: xMax, axisLine: { lineStyle: { color: grid } }, axisLabel: { color: axis, fontSize: 11, hideOverlap: true }, splitLine: { show: false } },
+      yAxis: { type: "value", min: 0, max: yMax, minInterval: valueFormat && !unit ? 1 : undefined, axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmt(v) }, splitLine: { lineStyle: { color: grid } } },
+      series: series.map((s, i) => ({
+        name: s.name, type: s.type ?? "line", stack: s.stack, data: s.data,
+        // dots: a marker on every non-zero point (all points kept: no down-sampling, so no dot is dropped)
+        showSymbol: !!dots, showAllSymbol: dots ? true : undefined, symbol: "circle",
+        symbolSize: dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
+        sampling: s.type === "bar" || dots ? undefined : "lttb", connectNulls: !!connect, smooth: false, barMaxWidth: 18,
+        color: colorOf(s, i),
+        lineStyle: { width: 2 },
+        itemStyle: s.type === "bar" ? { borderRadius: s.stack ? 0 : [4, 4, 0, 0], borderColor: surface, borderWidth: s.stack ? 1 : 0 } : undefined,
+        areaStyle: s.area ? { opacity: 0.08 } : undefined,
+        emphasis: { focus: "series" },
+        markLine: i === 0 && thresholds.length ? {
+          symbol: "none", silent: true,
+          data: thresholds.map((t) => ({ yAxis: t.value, label: { formatter: t.label, color: axis, fontSize: 10, position: "insideEndTop" }, lineStyle: { color: t.color ?? "#dc3c3d", type: "dashed", width: 1 } })),
+        } : undefined,
+      })),
+    };
+  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, xMin, xMax, !!onPick, dots, stackTotal, connect]); // eslint-disable-line
+
+  // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
+  const onReady = useCallback((chart: any) => {
+    chart.getZr().on("click", (e: any) => {
+      const pick = pickRef.current;
+      if (!pick) return;
+      const pt = [e.offsetX, e.offsetY];
+      if (!chart.containPixel("grid", pt)) return;
+      // the grid finder returns [x, y] (an axis finder returns null on a time axis)
+      const raw = chart.convertFromPixel({ gridIndex: 0 }, pt);
+      const x = Array.isArray(raw) ? raw[0] : raw;
+      if (x == null || !Number.isFinite(Number(x))) return;
+      let best: number | null = null, dist = Infinity;
+      for (const s of seriesRef.current) for (const [t] of s.data) {
+        const d = Math.abs(Number(t) - x);
+        if (d < dist) { dist = d; best = Number(t); }
+      }
+      if (best != null) pick(best);
+    });
+    chart.getZr().on("mousemove", (e: any) => {
+      if (!pickRef.current) return;
+      chart.getZr().setCursorStyle(chart.containPixel("grid", [e.offsetX, e.offsetY]) ? "pointer" : "default");
+    });
+  }, []);
+
+  const toggle = (n: string) => setHidden((h) => { const x = new Set(h); if (x.has(n)) x.delete(n); else if (x.size < names.length - 1) x.add(n); return x; });
+  const solo = (n: string) => setHidden((h) => (h.size === names.length - 1 && !h.has(n) ? new Set() : new Set(names.filter((x) => x !== n))));
+  return (
+    <div>
+      {showLegend && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-1 text-[11px] select-none">
+          {series.map((s, i) => {
+            const on = !hidden.has(s.name);
+            return (
+              <span key={s.name} className={clsx("inline-flex items-center gap-1", !on && "opacity-45")}>
+                <button type="button" onClick={() => toggle(s.name)} title={on ? "Hide" : "Show"} className="h-3.5 w-3.5 rounded-[3px] border flex items-center justify-center"
+                  style={{ borderColor: colorOf(s, i), background: on ? colorOf(s, i) : "transparent" }}>{on && <Check size={10} className="text-white" />}</button>
+                <button type="button" onClick={() => solo(s.name)} className="text-muted hover:text-ink" title="Show only this (click again for all)">{s.name}</button>
+              </span>
+            );
+          })}
+          {hidden.size > 0 && <button type="button" onClick={() => setHidden(new Set())} className="text-accent hover:underline">Show all</button>}
+        </div>
+      )}
+      <ReactEChartsCore echarts={echarts} option={option} style={{ height }} lazyUpdate onChartReady={onReady} />
+    </div>
+  );
+});
+
+const colorOf = (s: Series, i: number) => s.color ?? seriesColor((i % 4) + 1);

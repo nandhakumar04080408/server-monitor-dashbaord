@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: 246 247 249; --panel: 255 255 255; --panel2: 241 243 246; --line: 226 229 234;
+  --ink: 25 25 25; --muted: 102 102 102; --accent: 37 125 224;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --chart-grid: #e8e8e8; --chart-axis: #666666; --chart-surface: #ffffff;
+}
+.dark {
+  --bg: 17 17 19; --panel: 25 25 27; --panel2: 32 32 35; --line: 46 46 50;
+  --ink: 239 239 239; --muted: 156 156 156; --accent: 51 140 237;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+  --chart-grid: #2c2c30; --chart-axis: #9c9c9c; --chart-surface: #19191b;
+}
+html, body, #root { height: 100%; }
+body { @apply bg-bg text-ink font-sans antialiased; }
+@layer components {
+.card { @apply bg-panel border border-line rounded-xl; }
+.btn { @apply inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium border border-line bg-panel2 hover:bg-line/60 transition disabled:opacity-50; }
+.btn-primary { @apply btn bg-accent text-white border-accent hover:bg-accent/90; }
+.btn-danger { @apply btn text-crit hover:bg-crit/10; }
+.input { @apply w-full rounded-lg border border-line bg-panel2 px-3 py-2 text-sm outline-none focus:border-accent; }
+.label { @apply block text-xs font-medium text-muted mb-1; }
+.th { @apply text-left text-xs font-medium text-muted px-3 py-2 border-b border-line whitespace-nowrap; }
+.td { @apply px-3 py-2 border-b border-line/60 text-sm align-middle; }
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgb(var(--line)); border-radius: 8px; }

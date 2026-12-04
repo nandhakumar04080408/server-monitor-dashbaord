@@ -1,0 +1,491 @@
+import type { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { q, one, nowS } from "../db/index.js";
+import { encrypt } from "../crypto.js";
+import { manager } from "../monitor/manager.js";
+import { Transport } from "../ssh/transport.js";
+import { tailers, logFilesOf } from "../omn/tailer.js";
+import { findLogLine } from "./misc.js";
+import { methodSql } from "../omn/endpoint.js";
+import { windowOf, fillSeries, barBin, lineBin, type Window } from "./range.js";
+import { windowSummary, statusCodes, endpointTable } from "../omn/analytics.js";
+export { rangeOf } from "./range.js";
+
+type RangeQ = { range?: string; from?: string; to?: string };
+const ms = (w: Window) => ({ from: w.from * 1000, to: w.to * 1000, bin: w.bin * 1000 });
+
+const groupBody = z.object({
+  name: z.string().trim().min(1).max(80),
+  description: z.string().max(500).optional().default(""),
+  color: z.string().max(20).optional().default("#3b82f6"),
+  sort_order: z.number().int().optional().default(0),
+});
+
+const serverBody = z.object({
+  // a server always lives inside a group
+  group_id: z.number({ required_error: "Choose a group for this server", invalid_type_error: "Choose a group for this server" }).int().positive(),
+  name: z.string().trim().min(1).max(100),
+  host: z.string().trim().min(1).max(255),
+  port: z.number().int().min(1).max(65535).default(22),
+  username: z.string().trim().min(1).max(64),
+  auth_type: z.enum(["key", "password", "local"]),
+  secret: z.string().max(20000).optional(),          // password or PEM text; omitted on edit = keep existing
+  passphrase: z.string().max(500).optional(),
+  // Two privileges in the UI: "none" = normal user, "sudo" = sudo user. Stored as nopasswd / password (see sudoModeFor).
+  sudo_mode: z.enum(["none", "sudo", "nopasswd", "password"]).default("sudo"),
+  sudo_password: z.string().max(500).optional(),
+  interval_sec: z.number().int().min(2).max(300).default(5),
+  monitor_pm2: z.boolean().default(true),
+  monitor_tmux: z.boolean().default(true),
+  monitor_systemd: z.boolean().default(true),
+  show_network: z.boolean().default(false),       // display only: network in/out chart (off by default)
+  systemd_show_all: z.boolean().default(true),    // display only: every unit vs only monitored ones
+  enabled: z.boolean().default(true),
+  notes: z.string().max(2000).optional().default(""),
+});
+
+const PUBLIC_SERVER_COLS = `s.id, s.group_id, s.name, s.host, s.port, s.username, s.auth_type, s.sudo_mode, s.interval_sec,
+  s.monitor_pm2, s.monitor_tmux, s.monitor_systemd, s.show_network, s.systemd_show_all, s.enabled, s.notes, s.status, s.last_error, s.last_seen, s.info, s.created_at,
+  (s.secret_enc IS NOT NULL) AS has_secret, (s.sudo_password_enc IS NOT NULL) AS has_sudo_password`;
+
+/** Sudo user → send a password to sudo when one is known (sudo password, or the SSH password), else sudo -n (NOPASSWD). */
+function sudoModeFor(b: { sudo_mode: string; sudo_password?: string; auth_type: string }, hasStoredSudoPw = false): "none" | "nopasswd" | "password" {
+  if (b.sudo_mode === "none") return "none";
+  return b.sudo_password || hasStoredSudoPw || b.auth_type === "password" ? "password" : "nopasswd";
+}
+
+export async function serverRoutes(app: FastifyInstance) {
+  // ---------------- groups ----------------
+  app.get("/api/groups", async () =>
+    q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id) AS server_count FROM server_groups g ORDER BY sort_order, name`));
+
+  app.post("/api/groups", { preHandler: app.adminOnly }, async (req) => {
+    const b = groupBody.parse(req.body);
+    return one("INSERT INTO server_groups(name, description, color, sort_order) VALUES ($1,$2,$3,$4) RETURNING *", [b.name, b.description, b.color, b.sort_order]);
+  });
+  app.put<{ Params: { id: string } }>("/api/groups/:id", { preHandler: app.adminOnly }, async (req) => {
+    const b = groupBody.parse(req.body);
+    return one("UPDATE server_groups SET name=$2, description=$3, color=$4, sort_order=$5 WHERE id=$1 RETURNING *", [Number(req.params.id), b.name, b.description, b.color, b.sort_order]);
+  });
+  app.delete<{ Params: { id: string }; Querystring: { deleteServers?: string; moveTo?: string } }>("/api/groups/:id", { preHandler: app.adminOnly }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const count = one<{ n: number }>("SELECT count(*) AS n FROM servers WHERE group_id=$1", [id])?.n ?? 0;
+    if (req.query.deleteServers === "true") {
+      const ids = await q<{ id: number }>("SELECT id FROM servers WHERE group_id=$1", [id]);
+      for (const s of ids) await manager.remove(s.id);
+      await q("DELETE FROM servers WHERE group_id=$1", [id]);
+      await tailers.reload();
+    } else if (count) {
+      // servers are never left without a group: they move to the group chosen
+      const to = Number(req.query.moveTo);
+      if (!to || to === id || !one("SELECT id FROM server_groups WHERE id=$1", [to]))
+        return reply.code(400).send({ error: "Choose the group its servers move to (or delete them too)" });
+      await q("UPDATE servers SET group_id=$2 WHERE group_id=$1", [id, to]);
+      for (const s of q<{ id: number }>("SELECT id FROM servers WHERE group_id=$1", [to])) manager.get(s.id) && (manager.get(s.id)!.row.group_id = to);
+    }
+    await q("DELETE FROM server_groups WHERE id=$1", [id]);
+    return { ok: true };
+  });
+
+  // ---------------- servers ----------------
+  app.get("/api/servers", async () => {
+    const rows = await q(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s ORDER BY s.name`);
+    return rows.map((r: any) => ({ ...r, live: manager.get(r.id)?.live ?? null }));
+  });
+
+  app.get<{ Params: { id: string } }>("/api/servers/:id", async (req, reply) => {
+    const r: any = await one(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE s.id=$1`, [Number(req.params.id)]);
+    if (!r) return reply.code(404).send({ error: "Not found" });
+    const apis = q(`SELECT o.id, o.name, o.process_id, pr.name AS product_name FROM omn_services o LEFT JOIN products pr ON pr.id=o.product_id
+                    WHERE o.server_id=$1 ORDER BY o.name`, [r.id]);
+    return { ...r, apis, live: manager.get(r.id)?.live ?? null };
+  });
+
+  app.post("/api/servers", { preHandler: app.adminOnly }, async (req, reply) => {
+    const b = serverBody.parse(req.body);
+    if (!one("SELECT id FROM server_groups WHERE id=$1", [b.group_id])) return reply.code(400).send({ error: "That group does not exist — create the group first" });
+    b.sudo_mode = sudoModeFor(b);
+    const row = await one<{ id: number }>(
+      `INSERT INTO servers(group_id, name, host, port, username, auth_type, secret_enc, passphrase_enc, sudo_mode, sudo_password_enc,
+        interval_sec, monitor_pm2, monitor_tmux, monitor_systemd, enabled, notes, show_network, systemd_show_all)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+      [b.group_id ?? null, b.name, b.host, b.port, b.username, b.auth_type, encrypt(b.secret), encrypt(b.passphrase), b.sudo_mode,
+       encrypt(b.sudo_password), b.interval_sec, b.monitor_pm2, b.monitor_tmux, b.monitor_systemd, b.enabled, b.notes, b.show_network, b.systemd_show_all]);
+    await manager.reload(row!.id);
+    return one(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE s.id=$1`, [row!.id]);
+  });
+
+  app.put<{ Params: { id: string } }>("/api/servers/:id", { preHandler: app.adminOnly }, async (req, reply) => {
+    const id = Number(req.params.id);
+    const b = serverBody.parse(req.body);
+    if (!one("SELECT id FROM server_groups WHERE id=$1", [b.group_id])) return reply.code(400).send({ error: "That group does not exist" });
+    const stored = one<{ has: number }>("SELECT sudo_password_enc IS NOT NULL AS has FROM servers WHERE id=$1", [id]);
+    b.sudo_mode = sudoModeFor(b, !!stored?.has);
+    await q(
+      `UPDATE servers SET group_id=$2, name=$3, host=$4, port=$5, username=$6, auth_type=$7,
+        secret_enc = COALESCE($8, secret_enc), passphrase_enc = COALESCE($9, passphrase_enc), sudo_mode=$10,
+        sudo_password_enc = COALESCE($11, sudo_password_enc), interval_sec=$12, monitor_pm2=$13, monitor_tmux=$14,
+        monitor_systemd=$15, enabled=$16, notes=$17, show_network=$18, systemd_show_all=$19 WHERE id=$1`,
+      [id, b.group_id ?? null, b.name, b.host, b.port, b.username, b.auth_type, encrypt(b.secret), encrypt(b.passphrase), b.sudo_mode,
+       encrypt(b.sudo_password), b.interval_sec, b.monitor_pm2, b.monitor_tmux, b.monitor_systemd, b.enabled, b.notes, b.show_network, b.systemd_show_all]);
+    await manager.reload(id);
+    await tailers.reload();
+    return one(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE s.id=$1`, [id]);
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/servers/:id", { preHandler: app.adminOnly }, async (req) => {
+    const id = Number(req.params.id);
+    await manager.remove(id);
+    await q("DELETE FROM servers WHERE id=$1", [id]);
+    await tailers.reload();
+    return { ok: true };
+  });
+
+  /** Test connection + sudo before saving. */
+  app.post("/api/servers/test", { preHandler: app.adminOnly }, async (req) => {
+    const b = serverBody.partial({ name: true }).parse(req.body);
+    let secret = b.secret ?? null;
+    const existingId = Number((req.body as any)?.id) || 0;
+    if (!secret && existingId) {
+      const r = await manager.transportFor(existingId);
+      secret = r?.auth.secret ?? null;
+    }
+    let sudoPassword = b.sudo_password ?? null;
+    if (!sudoPassword && existingId) sudoPassword = (await manager.transportFor(existingId))?.auth.sudoPassword ?? null;
+    const t = new Transport({
+      host: b.host!, port: b.port ?? 22, username: b.username!, authType: b.auth_type!,
+      secret, passphrase: b.passphrase ?? null,
+      sudoMode: sudoModeFor({ sudo_mode: b.sudo_mode ?? "none", sudo_password: sudoPassword ?? undefined, auth_type: b.auth_type! }), sudoPassword,
+    });
+    // level: ok | info (fine, just so you know) | warn (works, with a limitation) | error (cannot monitor)
+    const steps: { step: string; ok: boolean; level: "ok" | "info" | "warn" | "error"; detail: string }[] = [];
+    const add = (step: string, level: "ok" | "info" | "warn" | "error", detail: string) => steps.push({ step, ok: level !== "error", level, detail });
+    let sudoOk = false;
+    try {
+      const r = await t.exec("echo ok; hostname; (. /etc/os-release && echo $PRETTY_NAME); command -v tmux >/dev/null && echo tmux:yes || echo tmux:no; command -v systemctl >/dev/null && echo systemd:yes || echo systemd:no", { timeoutMs: 20000 });
+      const lines = r.stdout.trim().split("\n");
+      if (lines[0] !== "ok") { add("Connect & login", "error", r.stderr.trim() || "No response from the server"); }
+      else {
+        add("Connect & login", "ok", `Connected to ${lines[1]} (${lines[2] ?? ""})`);
+        add("Tools found", "ok", lines.slice(3).join(", "));
+        if ((b.sudo_mode ?? "none") !== "none") {
+          const s = await t.exec("id -un", { sudo: true, timeoutMs: 15000 });
+          sudoOk = s.stdout.trim() === "root";
+          add("Sudo user", sudoOk ? "ok" : "warn", sudoOk ? "sudo works" : `sudo is not permitted (${s.stderr.trim().slice(0, 160) || "no permission"}) — root PM2 / root tmux will not be visible; everything else is monitored`);
+        }
+        if (b.monitor_pm2 !== false) {
+          const user = await t.exec(pm2Check('"$HOME"'), { timeoutMs: 20000 });
+          add(`PM2 (${b.username})`, ...pm2Verdict(user.stdout, user.stderr, b.username ?? "the login user"));
+          if (sudoOk) {
+            const root = await t.exec(pm2Check('"$(getent passwd root | cut -d: -f6)"'), { sudo: true, timeoutMs: 20000 });
+            add("PM2 (root, via sudo)", ...pm2Verdict(root.stdout, root.stderr, "root"));
+          }
+        }
+      }
+    } catch (e: any) {
+      add("Connect & login", "error", friendlySshError(e));
+    } finally {
+      t.close();
+    }
+    return { ok: steps.every((s) => s.level !== "error"), steps };
+  });
+
+  /** Live .log files on a server (written to in the last hour), newest first — for picking an API's log file. */
+  app.get<{ Params: { id: string } }>("/api/servers/:id/log-files", async (req, reply) => {
+    const a = manager.get(Number(req.params.id));
+    if (!a) return reply.code(409).send({ error: "Server is not being monitored" });
+    const prune = "\\( -name node_modules -o -name .git -o -name .cache -o -name .npm -o -name .nvm \\) -prune";
+    const r = await a.exec(`timeout 25 find /var/log /home /root /opt /srv /var/www -xdev -maxdepth 7 ${prune} ` +
+      `-o -type f -name '*.log' -mmin -60 -size +0c -printf '%T@\\t%s\\t%p\\n' 2>/dev/null | sort -rn | head -400`, 40000);
+    return r.stdout.split("\n").filter(Boolean).map((l) => {
+      const [t, size, path] = l.split("\t");
+      return { path, size: Number(size), mtime: Math.round(Number(t) * 1000), type: guessLogType(path ?? "") };
+    }).filter((f) => f.path);
+  });
+
+  app.post<{ Params: { id: string } }>("/api/servers/:id/reconnect", { preHandler: app.adminOnly }, async (req) => {
+    await manager.reload(Number(req.params.id));
+    return { ok: true };
+  });
+
+  /** Samples inside the exact window [now − range, now] (or from/to). Returns the window so the chart spans it fully. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/servers/:id/metrics", async (req) => {
+    const w = windowOf(req.query);
+    // PK(server_id, ts) → one contiguous index range scan. Bin is a constant (inlined so SQLite does integer math).
+    const id = Number(req.params.id), B = w.bin;
+    const points = !w.rollup ? q(`SELECT (ts / ${B}) * ${B} AS t, round(avg(cpu) / 10.0, 1) AS cpu, round(max(cpu) / 10.0, 1) AS cpu_max,
+        round(avg(ram) / 10.0, 1) AS ram, round(avg(disk) / 10.0, 1) AS disk, round(avg(load1) / 100.0, 2) AS load1,
+        round(avg(rx)) AS rx, round(avg(tx)) AS tx
+      FROM server_metrics WHERE server_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from, w.to])
+      : q(`SELECT (ts / ${B}) * ${B} AS t, round(sum(cpu_sum) * 0.1 / sum(n), 1) AS cpu, round(max(cpu_max) / 10.0, 1) AS cpu_max,
+        round(sum(ram_sum) * 0.1 / sum(n), 1) AS ram, round(sum(disk_sum) * 0.1 / sum(n), 1) AS disk, round(sum(load_sum) * 0.01 / sum(n), 2) AS load1,
+        round(sum(rx_sum) * 1.0 / sum(n)) AS rx, round(sum(tx_sum) * 1.0 / sum(n)) AS tx
+      FROM server_metrics_5m WHERE server_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from - (w.from % 300), w.to]);
+    return { ...ms(w), points };
+  });
+
+  /** One chart point clicked: resources in that bucket, the processes that used the most, and the APIs served meanwhile. */
+  app.get<{ Params: { id: string }; Querystring: { t?: string; bin?: string } }>("/api/servers/:id/point", async (req, reply) => {
+    const id = Number(req.params.id);
+    const from = Math.floor(Number(req.query.t) / 1000), bin = Math.max(10, Math.floor(Number(req.query.bin) / 1000) || 60), to = from + bin;
+    if (!from) return reply.code(400).send({ error: "t is required" });
+    const raw = from > nowS() - 47 * 3600;
+    const m = raw ? one(`SELECT count(*) AS samples, round(avg(cpu)/10.0,1) AS cpu, round(max(cpu)/10.0,1) AS cpu_max, round(avg(ram)/10.0,1) AS ram, round(max(ram)/10.0,1) AS ram_max,
+        round(avg(disk)/10.0,1) AS disk, round(avg(load1)/100.0,2) AS load1 FROM server_metrics WHERE server_id=$1 AND ts >= $2 AND ts < $3`, [id, from, to])
+      : one(`SELECT sum(n) AS samples, round(sum(cpu_sum)*0.1/sum(n),1) AS cpu, round(max(cpu_max)/10.0,1) AS cpu_max, round(sum(ram_sum)*0.1/sum(n),1) AS ram, NULL AS ram_max,
+        round(sum(disk_sum)*0.1/sum(n),1) AS disk, round(sum(load_sum)*0.01/sum(n),2) AS load1 FROM server_metrics_5m WHERE server_id=$1 AND ts >= $2 AND ts < $3`, [id, from - (from % 300), to]);
+    // process samples are every 60 s: widen a short bucket so it contains at least one sample
+    const pf = bin < 60 ? from - 60 + bin : from;
+    const top = raw ? q(`SELECT p.id, p.kind, p.display_name, p.space, round(avg(m.cpu)/10.0,1) AS cpu, round(max(m.cpu)/10.0,1) AS cpu_max, round(avg(m.mem_mb)) AS mem_mb, max(m.mem_mb) AS mem_max
+        FROM process_metrics m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC, mem_mb DESC LIMIT 10`, [id, pf, to])
+      : q(`SELECT p.id, p.kind, p.display_name, p.space, round(sum(m.cpu_sum)*0.1/sum(m.n),1) AS cpu, NULL AS cpu_max, round(sum(m.mem_sum)*1.0/sum(m.n)) AS mem_mb, NULL AS mem_max
+        FROM process_metrics_5m m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC LIMIT 10`, [id, from - (from % 300), to]);
+    const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1", [id]);
+    const af = Math.floor(from / 60) * 60, at = Math.max(af + 60, Math.ceil(to / 60) * 60);
+    const apis = svcs.map((s) => ({ ...s, ...windowSummary([s.id], af, at) }));
+    return { from: from * 1000, to: to * 1000, metrics: m, top, apis, api_window: { from: af * 1000, to: at * 1000 } };
+  });
+
+  /** Whole Apache / Nginx traffic of every access log configured on this server (all virtual hosts) — separate from any one API. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { tz?: string } }>("/api/servers/:id/apache-traffic", async (req) => {
+    // bars: about 60–100 per range (1h → 1 min, 6h → 5 min, 24h → 15 min, 3d → 1 h, 7d → 2 h) so each one is visible
+    const w = windowOf(req.query, barBin(windowOf(req.query, 60).sec)), B = w.bin, id = Number(req.params.id);
+    const logs = q<{ id: number; path: string }>(`SELECT DISTINCT l.id, l.path FROM log_sources l WHERE l.server_id=$1
+      AND l.path IN (SELECT json_extract(f.value, '$.path') FROM omn_services o, json_each(o.log_files) f WHERE o.server_id=$1 AND json_extract(f.value, '$.type')='access')`, [id]);
+    const ids = logs.map((l) => l.id).join(",") || "NULL";
+    const points = q(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx
+      FROM access_log_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY 1 ORDER BY 1`, [w.from, w.to]);
+    const perLog = q(`SELECT log_id, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx, sum(err_4xx + err_5xx) AS failed FROM access_log_stats
+      WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY log_id`, [w.from, w.to]);
+    const vhosts = q(`SELECT vhost, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx, sum(err_4xx + err_5xx) AS failed FROM access_log_stats
+      WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY vhost ORDER BY total DESC LIMIT 50`, [w.from, w.to]);
+    const tz = Math.max(-840, Math.min(840, Number(req.query.tz) || 0)) * 60;
+    const busiest = one(`SELECT h AS hour_start, total, max_rpm FROM (SELECT ((bucket + ${tz}) / 3600) * 3600 - ${tz} AS h, sum(t) AS total, max(t) AS max_rpm
+        FROM (SELECT bucket, sum(total) AS t FROM access_log_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY bucket) GROUP BY h)
+      ORDER BY total DESC LIMIT 1`, [w.from, w.to]);
+    // zero-filled: a minute without requests is 0 on the chart, not a line drawn across it
+    const filled = fillSeries(points as any[], w, (t) => ({ t, total: 0, ok: 0, err_4xx: 0, err_5xx: 0 }));
+    // where the requests went, by path group found in the log (/neapi/v2/, /getapi/, /): the 8 busiest groups of the window, the rest together
+    const grpTotals = q<{ grp: string; total: number; ok: number; err_4xx: number; err_5xx: number }>(`SELECT grp, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx
+      FROM access_group_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY grp ORDER BY total DESC`, [w.from, w.to]);
+    const topGroups = grpTotals.slice(0, 8).map((g) => g.grp);
+    const grpRows = q<{ t: number; grp: string; total: number }>(`SELECT (bucket / ${B}) * ${B} AS t, grp, sum(total) AS total FROM access_group_stats
+      WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY 1, 2`, [w.from, w.to]);
+    const groupSeries = [...topGroups, ...(grpTotals.length > topGroups.length ? ["other paths"] : [])].map((name) => ({
+      name, total: name === "other paths" ? grpTotals.slice(8).reduce((a, g) => a + g.total, 0) : grpTotals.find((g) => g.grp === name)!.total,
+      points: fillSeries(Object.values(grpRows.filter((r) => (name === "other paths" ? !topGroups.includes(r.grp) : r.grp === name))
+        .reduce((acc: Record<number, { t: number; total: number }>, r) => { (acc[r.t] ??= { t: r.t, total: 0 }).total += r.total; return acc; }, {})),
+        w, (t) => ({ t, total: 0 })),
+    }));
+    // response time by path group (Apache %D): the slowest request per slot (lines) + when each group's slowest request happened
+    const latTop = q<{ grp: string; max_ms: number }>(`SELECT grp, max(lat_max) AS max_ms FROM access_group_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 AND lat_max IS NOT NULL
+      GROUP BY grp ORDER BY max_ms DESC LIMIT 8`, [w.from, w.to]);
+    // finer slots for the response-time lines than for the request bars
+    const wl = windowOf(req.query, lineBin(w.sec)), BL = wl.bin;
+    const srvLine = fillSeries(q<any>(`SELECT (bucket / ${BL}) * ${BL} AS t, sum(total) AS total FROM access_log_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY 1`, [wl.from, wl.to]),
+      wl, (t) => ({ t, total: 0 }));
+    const latency = latTop.map((g) => {
+      const pts = fillSeries(q<any>(`SELECT (bucket / ${BL}) * ${BL} AS t, max(lat_max) AS max_ms, sum(total) AS total FROM access_group_stats
+        WHERE log_id IN (${ids}) AND grp=$1 AND bucket >= $2 AND bucket < $3 GROUP BY 1`, [g.grp, wl.from, wl.to]), wl, (t) => ({ t, max_ms: null, total: 0 }));
+      const pk = one<{ bucket: number; lat_max: number; total: number }>(`SELECT bucket, lat_max, sum(total) AS total FROM access_group_stats WHERE log_id IN (${ids}) AND grp=$1 AND bucket >= $2 AND bucket < $3
+        AND lat_max IS NOT NULL GROUP BY bucket ORDER BY lat_max DESC, bucket DESC LIMIT 1`, [g.grp, w.from, w.to]);
+      const m = pk ? (Number(pk.bucket) > 1e11 ? Math.floor(Number(pk.bucket) / 1000) : Number(pk.bucket)) : 0;
+      const srv = pk ? Number(one<{ n: number }>(`SELECT sum(total) AS n FROM access_log_stats WHERE log_id IN (${ids}) AND bucket=$1`, [m])?.n ?? 0) : 0;
+      return { name: g.grp, max_ms: g.max_ms, points: pts, peak: pk ? { t: m * 1000, max_ms: pk.lat_max, group_requests: pk.total, server_requests: srv } : null };
+    });
+    // which API the requests went to: one series per API of this server (same bins), the rest = "not an API"
+    const svcs = q<{ id: number; name: string; path_regex: string }>("SELECT id, name, path_regex FROM omn_services WHERE server_id=$1 ORDER BY sort_order, name", [id]);
+    // a plain endpoint prefix of each API ("^/neapi/v2" → "/neapi/v2"), to tag the path groups that belong to it
+    const apiPrefixes = Object.fromEntries(svcs.map((s) => [s.id, /^\^?(\/[\w\-./]*)$/.exec(s.path_regex)?.[1] ?? null]).filter(([, p]) => p && p !== "/"));
+    const apis = svcs.map((s) => {
+      const rows = q<any>(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total, sum(ok) AS ok, sum(err_4xx + err_5xx + empty_200) AS failed
+        FROM api_stats WHERE service_id=$1 AND bucket >= $2 AND bucket < $3 GROUP BY 1 ORDER BY 1`, [s.id, w.from, w.to]);
+      return { id: s.id, name: s.name, total: rows.reduce((a: number, r: any) => a + r.total, 0),
+        points: fillSeries(rows, w, (t) => ({ t, total: 0, ok: 0, failed: 0 })) };
+    });
+    return { ...ms(w), logs: logs.map((l) => ({ ...l, ...(perLog.find((p: any) => p.log_id === l.id) ?? { total: 0, err_4xx: 0, err_5xx: 0 }) })), points: filled, apis, apiPrefixes, latency, latency_bin: BL * 1000, latency_server: srvLine, groups: groupSeries,
+      log_apis: Object.fromEntries(logs.map((l) => [l.id, svcs.filter((s) => logFilesOf(one<any>("SELECT log_files, log_path FROM omn_services WHERE id=$1", [s.id])).some((f) => f.path === l.path && f.type === "access")).map((s) => ({ id: s.id, name: s.name }))])), groupTable: grpTotals.slice(0, 50), vhosts,
+      busiest: busiest ? { ...busiest, hour_start: (busiest as any).hour_start * 1000 } : null };
+  });
+
+  /** Failed requests of the whole web server (every access log, every site / URL — also the ones no API owns), newest first, paged. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { page?: string; pageSize?: string; status?: string; logId?: string; vhost?: string; q?: string } }>(
+    "/api/servers/:id/access-failures", async (req) => {
+      const w = windowOf(req.query, 60), id = Number(req.params.id);
+      const args: unknown[] = [id, w.from, w.to + 60];
+      let extra = "";
+      const st = req.query.status;
+      if (st === "4xx") extra += " AND f.status BETWEEN 400 AND 499";
+      else if (st === "5xx") extra += " AND f.status >= 500";
+      else if (/^\d{3}$/.test(st ?? "")) { args.push(Number(st)); extra += ` AND f.status = $${args.length}`; }
+      if (req.query.logId) { args.push(Number(req.query.logId)); extra += ` AND f.log_id = $${args.length}`; }
+      if (req.query.vhost) { args.push(req.query.vhost); extra += ` AND f.vhost = $${args.length}`; }
+      if (req.query.q) { args.push(`%${req.query.q}%`); extra += ` AND f.path LIKE $${args.length}`; }
+      const from = `FROM access_failures f JOIN log_sources l ON l.id = f.log_id WHERE l.server_id = $1 AND f.ts >= $2 AND f.ts < $3 ${extra}`;
+      const total = one<{ n: number }>(`SELECT count(*) AS n ${from}`, args)?.n ?? 0;
+      const pageSize = Math.min(100, Number(req.query.pageSize) || 10);
+      const page = Math.min(Math.max(1, Math.ceil(total / pageSize)), Math.max(1, Number(req.query.page) || 1));
+      const rows = q(`SELECT f.log_id, l.path AS log_file, f.ts, f.seq, f.status, ${methodSql("f.method")} AS method, f.path, f.vhost, f.client_ip, f.bytes
+        ${from} ORDER BY f.ts DESC, f.seq DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, args);
+      const codes = q(`SELECT f.status, count(*) AS n ${from} GROUP BY f.status ORDER BY n DESC`, args);
+      return { rows, total, page, pageSize, codes, from: w.from * 1000, to: w.to * 1000, sampling: { failed_per_min: Number(process.env.FAILED_SAMPLE_PER_MIN ?? 100) } };
+    });
+
+  /** The raw line of one server-level failed request (5 lines before / 10 after, unfiltered: it is the whole web server's log). */
+  app.get<{ Params: { id: string }; Querystring: { logId?: string; ts?: string; seq?: string } }>("/api/servers/:id/access-log-entry", async (req, reply) => {
+    const id = Number(req.params.id);
+    const r = one<any>(`SELECT f.ts, f.seq, f.status, ${methodSql("f.method")} AS method, f.path, f.vhost, f.client_ip, f.bytes, f.tzo, l.path AS log_file
+      FROM access_failures f JOIN log_sources l ON l.id = f.log_id WHERE l.server_id=$1 AND f.log_id=$2 AND f.ts=$3 AND f.seq=$4`,
+      [id, Number(req.query.logId), Math.floor(Number(req.query.ts) / 1000), Number(req.query.seq)]);
+    if (!r) return reply.code(404).send({ error: "Request not found (it may be older than the retention period)" });
+    const agent = manager.get(id);
+    if (!agent) return reply.code(409).send({ error: "Server is not connected" });
+    return { request: r, ...(await findLogLine(agent, [r.log_file], r)) };
+  });
+
+  // ---------------- processes ----------------
+  /** Without `page`: every process (array). With `page`: one page of the filtered list + counts per view (server-side pagination). */
+  app.get<{ Params: { id: string }; Querystring: { kind?: string; page?: string; pageSize?: string; q?: string; view?: string } }>("/api/servers/:id/processes", async (req) => {
+    const sid = Number(req.params.id);
+    const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state,
+                first_seen, last_seen, (last_capture IS NOT NULL) AS has_capture,
+                (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id) AS apis,
+                (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status IN ('open','acknowledged')) AS active_alerts
+              FROM processes WHERE server_id=$1 AND ($2 IS NULL OR kind=$2)
+              ORDER BY hidden, monitored DESC, (status IN ('failed','stopped','missing')) DESC, display_name`,
+      [sid, req.query.kind ?? null]);
+    // overlay the agent's in-memory values (DB rows are only rewritten when their state changes)
+    const agent = manager.get(sid);
+    if (agent) for (const r of rows as any[]) {
+      const l = agent.liveProc(r.id);
+      if (l) Object.assign(r, { status: l.status, raw_status: l.raw_status ?? r.raw_status, restarts: l.restarts, cpu: l.cpu ?? r.cpu, mem_mb: l.mem_mb ?? r.mem_mb, state: l.state, last_seen: Date.now() });
+    }
+    if (!req.query.page) return rows;
+    const srv = one<{ systemd_show_all: boolean }>("SELECT systemd_show_all FROM servers WHERE id=$1", [sid]);
+    const onlyMonitored = req.query.kind === "systemd" && srv && !srv.systemd_show_all;
+    const visible = (rows as any[]).filter((p) => !p.hidden && (!onlyMonitored || p.monitored));
+    const isProblem = (p: any) => p.monitored && ["failed", "stopped", "missing"].includes(p.status);
+    const counts = { all: visible.length, monitored: visible.filter((p) => p.monitored).length, problems: visible.filter(isProblem).length, hidden: (rows as any[]).filter((p) => p.hidden).length };
+    const view = req.query.view ?? "all";
+    const needle = (req.query.q ?? "").trim().toLowerCase();
+    const filtered = (view === "hidden" ? (rows as any[]).filter((p) => p.hidden) : visible).filter((p) =>
+      (view === "all" || view === "hidden" || (view === "monitored" ? p.monitored : isProblem(p))) &&
+      (!needle || p.display_name.toLowerCase().includes(needle) || String(p.state?.script ?? p.state?.description ?? "").toLowerCase().includes(needle)));
+    const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 10));
+    const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(pages, Math.max(1, Number(req.query.page) || 1));
+    return { rows: filtered.slice((page - 1) * pageSize, page * pageSize), total: filtered.length, page, pageSize, counts, onlyMonitored: !!onlyMonitored };
+  });
+
+  app.patch<{ Params: { id: string } }>("/api/processes/:id", { preHandler: app.adminOnly }, async (req) => {
+    // monitored: raise alerts for it · hidden: leave it out of the dashboard (hiding also stops monitoring; un-hide brings it back)
+    const b = z.object({ monitored: z.boolean().optional(), hidden: z.boolean().optional() })
+      .refine((x) => x.monitored !== undefined || x.hidden !== undefined, "monitored or hidden is required").parse(req.body);
+    const p = await one<{ id: number; server_id: number; kind: string; monitored: boolean; hidden: boolean }>(
+      `UPDATE processes SET hidden = COALESCE($3, hidden),
+         monitored = CASE WHEN $3 = 1 THEN 0 ELSE COALESCE($2, monitored) END
+       WHERE id=$1 RETURNING id, server_id, kind, monitored, hidden`, [Number(req.params.id), b.monitored ?? null, b.hidden ?? null]);
+    if (p) {
+      const a = manager.get(p.server_id);
+      a?.setMonitored(p.id, p.monitored);
+      a?.setHidden(p.id, p.hidden);
+    }
+    return p;
+  });
+
+  app.post<{ Params: { id: string } }>("/api/servers/:id/processes/bulk-monitor", { preHandler: app.adminOnly }, async (req) => {
+    const b = z.object({ kind: z.enum(["pm2", "tmux", "systemd"]), monitored: z.boolean(), ids: z.array(z.number()).optional() }).parse(req.body);
+    const rows = q<{ id: number }>(
+      "UPDATE processes SET monitored=$3 WHERE server_id=$1 AND kind=$2 AND ($4 IS NULL OR id IN (SELECT value FROM json_each($4))) RETURNING id",
+      [Number(req.params.id), b.kind, b.monitored, b.ids ?? null]);
+    const a = manager.get(Number(req.params.id));
+    for (const r of rows) a?.setMonitored(r.id, b.monitored);
+    return { updated: rows.length };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/processes/:id", { preHandler: app.adminOnly }, async (req) => {
+    // forget a process that no longer exists (status=missing); it re-appears automatically if seen again
+    await q("DELETE FROM processes WHERE id=$1 AND status='missing'", [Number(req.params.id)]);
+    return { ok: true };
+  });
+
+  app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/processes/:id/metrics", async (req) => {
+    const w = windowOf(req.query, 60);
+    const id = Number(req.params.id), B = w.bin;
+    const points = !w.rollup ? q(`SELECT (ts / ${B}) * ${B} AS t, round(avg(cpu) / 10.0, 1) AS cpu, round(max(cpu) / 10.0, 1) AS cpu_max, round(avg(mem_mb), 1) AS mem_mb, max(mem_mb) AS mem_max, max(restarts) AS restarts
+      FROM process_metrics WHERE process_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from, w.to])
+      : q(`SELECT (ts / ${B}) * ${B} AS t, round(sum(cpu_sum) * 0.1 / sum(n), 1) AS cpu, NULL AS cpu_max, round(sum(mem_sum) * 1.0 / sum(n), 1) AS mem_mb, NULL AS mem_max, max(restarts) AS restarts
+      FROM process_metrics_5m WHERE process_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from - (w.from % 300), w.to]);
+    return { ...ms(w), points };
+  });
+
+  /** One CPU / memory point clicked: the process at that time + the requests its APIs handled in that interval (if it serves any). */
+  app.get<{ Params: { id: string }; Querystring: { t?: string; bin?: string } }>("/api/processes/:id/point", async (req, reply) => {
+    const id = Number(req.params.id);
+    const p = one<any>("SELECT id, server_id, kind, display_name, space FROM processes WHERE id=$1", [id]);
+    if (!p) return reply.code(404).send({ error: "Not found" });
+    const from = Math.floor(Number(req.query.t) / 1000), bin = Math.max(60, Math.floor(Number(req.query.bin) / 1000) || 60), to = from + bin;
+    if (!from) return reply.code(400).send({ error: "t is required" });
+    const raw = from > nowS() - 47 * 3600;
+    const m = raw ? one(`SELECT count(*) AS samples, round(avg(cpu)/10.0,1) AS cpu, round(max(cpu)/10.0,1) AS cpu_max, round(avg(mem_mb),1) AS mem_mb, max(mem_mb) AS mem_max, max(restarts) AS restarts
+        FROM process_metrics WHERE process_id=$1 AND ts >= $2 AND ts < $3`, [id, from, to])
+      : one(`SELECT sum(n) AS samples, round(sum(cpu_sum)*0.1/sum(n),1) AS cpu, NULL AS cpu_max, round(sum(mem_sum)*1.0/sum(n),1) AS mem_mb, NULL AS mem_max, max(restarts) AS restarts
+        FROM process_metrics_5m WHERE process_id=$1 AND ts >= $2 AND ts < $3`, [id, from - (from % 300), to]);
+    const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE process_id=$1", [id]);
+    const ids = svcs.map((s) => s.id);
+    const requests = ids.length ? { ...windowSummary(ids, from, to), codes: statusCodes(ids, from, to), endpoints: endpointTable(ids, from, to, { limit: 5 }).rows } : null;
+    return { process: p, from: from * 1000, to: to * 1000, metrics: m, apis: svcs, requests };
+  });
+
+  app.get<{ Params: { id: string } }>("/api/processes/:id/snapshot", async (req, reply) => {
+    const p: any = await one("SELECT * FROM processes WHERE id=$1", [Number(req.params.id)]);
+    if (!p) return reply.code(404).send({ error: "Not found" });
+    const a = manager.get(p.server_id);
+    if (!a) return reply.code(409).send({ error: "Server is not being monitored" });
+    return a.snapshot(p);
+  });
+}
+
+/** Read-only PM2 check: binary, daemon (pid file + live pid), number of running apps — never starts a daemon. */
+const pm2Check = (home: string) => `H=${home}
+B=$(command -v pm2 2>/dev/null || ls "$H"/.nvm/versions/node/*/bin/pm2 /usr/local/bin/pm2 /usr/bin/pm2 /opt/node*/bin/pm2 2>/dev/null | head -1)
+echo "bin:\${B:-none}"
+P="$H/.pm2"
+if [ ! -d "$P" ]; then echo "home:none"; exit 0; fi
+pid=$(cat "$P/pm2.pid" 2>/dev/null)
+if [ -z "$pid" ]; then echo "daemon:down"; exit 0; fi
+if kill -0 "$pid" 2>/dev/null; then
+  if tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q PM2; then echo "daemon:up"; else echo "daemon:stale"; fi
+elif [ -d "/proc/$pid" ]; then echo "daemon:noperm"; else echo "daemon:down"; fi
+n=0; for f in "$P"/pids/*.pid; do [ -f "$f" ] && kill -0 "$(cat "$f" 2>/dev/null)" 2>/dev/null && n=$((n+1)); done; echo "apps:$n"
+[ -S "$P/rpc.sock" ] && echo "sock:yes" || echo "sock:no"`;
+
+/** Turn the PM2 check into a clear verdict — PM2 states are never a connection failure. */
+function pm2Verdict(out: string, err: string, who: string): ["ok" | "info" | "warn" | "error", string] {
+  const kv = Object.fromEntries(out.trim().split("\n").map((l) => [l.split(":")[0], l.slice(l.indexOf(":") + 1)]));
+  const bin = kv.bin && kv.bin !== "none";
+  if (!out.trim()) return ["warn", `Could not check PM2 for ${who}: ${err.trim().slice(0, 160) || "no output"}`];
+  if (kv.home === "none") return ["info", bin ? `PM2 is installed but never used by ${who} — nothing to monitor` : `PM2 is not installed for ${who}`];
+  if (kv.daemon === "noperm") return ["warn", `PM2 daemon of ${who} exists but cannot be read (permission) — use a sudo user`];
+  if (kv.daemon === "down" || kv.daemon === "stale") return ["info", `PM2 installed for ${who}, but its daemon is not running (no apps to monitor)`];
+  const apps = Number(kv.apps) || 0;
+  if (kv.sock !== "yes") return ["warn", `PM2 daemon of ${who} is running but its socket is missing — apps may not be readable`];
+  return ["ok", apps ? `PM2 running for ${who} with ${apps} running app${apps > 1 ? "s" : ""}` : `PM2 running for ${who} — no app is running`];
+}
+
+function guessLogType(path: string): "access" | "error" | "app" {
+  const f = path.split("/").pop()!.toLowerCase();
+  if (/err/.test(f)) return "error";
+  if (/access|_log$|request|vhost|ssl_|other_vhosts/.test(f) || /\/(apache2|httpd|nginx)\//.test(path)) return "access";
+  return "app";
+}
+
+export function friendlySshError(e: any): string {
+  const m = String(e?.message ?? e);
+  if (/ENOTFOUND|EAI_AGAIN/.test(m)) return `Host name not found (${m}). Check the hostname / IP.`;
+  if (/ECONNREFUSED/.test(m)) return "Connection refused — SSH is not listening on that port.";
+  if (/ETIMEDOUT|Timed out/i.test(m)) return "Timed out — server is down, or a firewall blocks this dashboard's IP.";
+  if (/authentication methods failed/i.test(m)) return "Login rejected — wrong username, password or PEM key.";
+  if (/privateKey|Cannot parse/i.test(m)) return "The PEM key could not be read. Paste the full key including BEGIN/END lines (and passphrase if it has one).";
+  return m;
+}
