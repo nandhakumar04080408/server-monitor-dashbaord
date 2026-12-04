@@ -2,9 +2,9 @@ import { useState, useMemo } from "react";
 import { useParams, Link } from "react-router-dom";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ArrowLeft, BellPlus, Pencil, Columns2, Boxes, TerminalSquare, X, AlertTriangle, Clock, Search as SearchIcon, MousePointerClick, RefreshCw, DatabaseZap } from "lucide-react";
+import { ArrowLeft, BellPlus, Pencil, Columns2, Boxes, TerminalSquare, AlertTriangle, Clock, MousePointerClick, RefreshCw, DatabaseZap, Loader2 } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
-import type { OmnService, Paged } from "../lib/types";
+import type { OmnService } from "../lib/types";
 import { Segmented, Spinner, Empty, ProcStatus } from "../components/ui";
 import { TimeChart, seriesColor } from "../components/Chart";
 import { RuleForm, ServiceForm } from "../components/forms";
@@ -20,15 +20,11 @@ const RANGES = [{ id: "1h", label: "1h" }, { id: "6h", label: "6h" }, { id: "24h
 const RED = "#dc3c3d", ORANGE = "#fbb315", GREY = "#9c9c9c";
 const tz = -new Date().getTimezoneOffset();
 
-interface Stats { from: number; to: number; bin: number; summary: Summary; points: any[] }
+interface Stats { from: number; to: number; bin: number; summary: Summary; points: any[]; collecting?: { lines: number; files: number; startedAt: number } | null }
 
 export default function ServiceDetail() {
   const id = Number(useParams().id);
   const [range, setRange] = useState<Range>("6h");
-  const [endpoint, setEndpoint] = useState<string | null>(null);
-  const [epPage, setEpPage] = useState(1);
-  const [epSort, setEpSort] = useState("total");
-  const [epQ, setEpQ] = useState("");
   const [rule, setRule] = useState<string | null>(null);
   const [edit, setEdit] = useState(false);
   const [interval, setInterval_] = useState<{ from: number; to: number; title?: string; failedOnly?: boolean } | null>(null);
@@ -46,25 +42,19 @@ export default function ServiceDetail() {
   /** Every query of this API page (charts, tiles, endpoints, requests, clients, peak hours). */
   const mine = (k: readonly unknown[]) => (typeof k[0] === "string" && k[0].startsWith("svc-") && k[1] === id) || (k[0] === "clients" && k[1] === `/api/omn-services/${id}`)
     || (k[0] === "client" && k[1] === `/api/omn-services/${id}`) || k[0] === "omn-services" || k[0] === "omn-summary";
-  /** Hard refresh: the server writes what it has read from the log so far, then every number on the page is fetched again. */
+  /** Sync now: the server writes what it has counted from the log so far (otherwise every 15 s), then every number on the page is
+   *  fetched again — nothing is deleted or re-read. Re-read logs (admin): the API's data is deleted from the dashboard and its
+   *  whole log history read again. */
   const hardRefresh = async (rebuild = false) => {
     setBusy(rebuild ? "rebuild" : "refresh"); setRefreshErr(null);
     try {
       await api(`/api/omn-services/${id}/refresh`, { body: { rebuild }, confirm: rebuild
-        ? `Delete all data collected for ${svcCfg?.name ?? "this API"} and read it again from its log files? The charts are empty for a moment while the log is read.`
+        ? `Collect ${svcCfg?.name ?? "this API"} again from its log files?\n\nIts counts, requests and client IPs are deleted from the dashboard (the log files on the server are not touched), then the whole history of its access logs is read again: every rotated file (.1, .2.gz, …) within the retention period, then the current file. The numbers fill in while it reads.`
         : false });
       await qc.invalidateQueries({ predicate: (q) => mine(q.queryKey) });
     } catch (e: any) { if (!e?.cancelled) setRefreshErr(String(e?.message ?? e)); }
     finally { setBusy(""); }
   };
-  const { data: endpoints } = useQuery<Paged<any>>({
-    queryKey: ["svc-endpoints", id, range, epPage, epSort, epQ], queryFn: () => api(`/api/omn-services/${id}/endpoints?range=${range}&page=${epPage}&pageSize=10&sort=${epSort}&q=${encodeURIComponent(epQ)}`),
-    refetchInterval: refreshMs, placeholderData: keepPreviousData,
-  });
-  const { data: epSeries } = useQuery<{ from: number; to: number; bin: number; points: any[] }>({
-    queryKey: ["svc-ep-series", id, range, endpoint], queryFn: () => api(`/api/omn-services/${id}/endpoint-series?range=${range}&endpoint=${encodeURIComponent(endpoint!)}`),
-    enabled: !!endpoint, refetchInterval: refreshMs, placeholderData: keepPreviousData,
-  });
   const { data: peaks } = useQuery<any>({ queryKey: ["svc-peaks", id, range], queryFn: () => api(`/api/omn-services/${id}/peak-hours?range=${range}&tz=${tz}`), refetchInterval: refreshMs === false ? false : Math.max(refreshMs, 60000), placeholderData: keepPreviousData });
   const svc = services.find((s) => s.id === id);
   const pts = stats?.points ?? [];
@@ -81,12 +71,7 @@ export default function ServiceDetail() {
       { name: "5xx", type: "bar" as const, stack: "t", data: pts.map((s) => [s.t, s.err_5xx] as [number, number]), color: RED },
       ...(pts.some((s) => s.empty_200) ? [{ name: "Empty 200", type: "bar" as const, stack: "t", data: pts.map((s) => [s.t, s.empty_200] as [number, number]), color: GREY }] : []),
     ],
-    endpoint: [
-      { name: "2xx / 3xx", type: "bar" as const, stack: "e", data: (epSeries?.points ?? []).map((s) => [s.t, s.ok] as [number, number]), color: "#0aac23" },
-      { name: "4xx", type: "bar" as const, stack: "e", data: (epSeries?.points ?? []).map((s) => [s.t, s.err_4xx] as [number, number]), color: ORANGE },
-      { name: "5xx", type: "bar" as const, stack: "e", data: (epSeries?.points ?? []).map((s) => [s.t, s.err_5xx] as [number, number]), color: RED },
-    ],
-  }), [pts, epSeries]);
+  }), [pts]);
   if (!svc || !stats) return <Spinner />;
 
   const S = stats.summary;
@@ -115,16 +100,16 @@ export default function ServiceDetail() {
             <div className="flex flex-wrap gap-1.5 mt-1.5">{(svc.log_files ?? []).map((f) => <span key={f.path} className="inline-flex items-center gap-1 text-[11px] font-mono rounded border border-line px-1.5 py-0.5"><LogTypeBadge type={f.type} />{f.path}</span>)}</div>
           </div>
           <div className="ml-auto flex flex-wrap gap-2 items-center">
-            <Segmented value={range} onChange={(r) => { setRange(r); setEpPage(1); }} options={RANGES} />
+            <Segmented value={range} onChange={setRange} options={RANGES} />
             <select className="input py-1.5 w-auto text-xs" value={every} onChange={(e) => setEvery(e.target.value)} title="How often this page fetches new data">
               <option value="auto">Refresh: every {svc.refresh_sec ?? 15}s (API setting)</option>
               <option value="10">Refresh: every 10s</option><option value="30">Refresh: every 30s</option>
               <option value="60">Refresh: every 1 min</option><option value="300">Refresh: every 5 min</option><option value="off">Refresh: off</option>
             </select>
-            <button className="btn" disabled={!!busy} onClick={() => hardRefresh(false)} title="Write what the server has read from the log so far and fetch everything on this page again now">
-              <RefreshCw size={14} className={busy === "refresh" ? "animate-spin" : ""} />Hard refresh</button>
-            {isAdmin() && <button className="btn" disabled={!!busy} onClick={() => hardRefresh(true)} title="Delete this API's collected data and read it again from its log files">
-              <DatabaseZap size={14} className={busy === "rebuild" ? "animate-pulse" : ""} />Re-read log</button>}
+            <button className="btn" disabled={!!busy} onClick={() => hardRefresh(false)} title="Sync now: the server writes what it has counted from the log so far (otherwise every 15 s) and every number on this page is fetched again. Nothing is deleted or re-read.">
+              <RefreshCw size={14} className={busy === "refresh" ? "animate-spin" : ""} />Sync now</button>
+            {isAdmin() && <button className="btn" disabled={!!busy || !!stats?.collecting} onClick={() => hardRefresh(true)} title="Delete this API's data from the dashboard and read the whole history of its access logs again (every rotated file of the retention period). The log files are not touched.">
+              <DatabaseZap size={14} className={busy === "rebuild" ? "animate-pulse" : ""} />Re-read logs</button>}
             <Link className="btn" to={`/api-viz/${id}/compare`}><Columns2 size={14} />Compare logs</Link>
             {isAdmin() && <><button className="btn" onClick={() => setRule("failed_requests")}><BellPlus size={14} />Alert</button><button className="btn" onClick={() => setEdit(true)}><Pencil size={14} />Edit</button></>}
           </div>
@@ -138,6 +123,11 @@ export default function ServiceDetail() {
       </div>
 
       {refreshErr && <div className="text-sm text-crit">{refreshErr}</div>}
+      {stats.collecting && (
+        <div className="text-xs rounded-lg bg-accent/10 text-accent px-3 py-2 inline-flex items-center gap-2"><Loader2 size={13} className="animate-spin" />
+          Reading this API's log history (every rotated access-log file of the last days){stats.collecting.lines ? ` — ${num(stats.collecting.lines)} requests counted so far` : ""}. The numbers below fill in while it reads.
+        </div>
+      )}
       <div className="text-[11px] text-muted -mb-3 inline-flex items-center gap-1"><Clock size={11} />{new Date(stats.from).toLocaleString()} → now · updated {new Date(dataUpdatedAt).toLocaleTimeString()}{refreshMs === false ? " · auto-refresh off" : ` · every ${refreshMs / 1000}s`} · click any number or chart point for the requests behind it</div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Tile k="Requests" v={num(S.total)} sub={`${num(S.ok)} ok · ${num(S.failed)} failed`} onClick={() => setTile({ status: "all", title: `All requests · last ${range}` })} />
@@ -156,39 +146,6 @@ export default function ServiceDetail() {
         <Latency id={id} range={range} refreshMs={refreshMs} onPick={pick} files={(svc.log_files ?? []).filter((f) => f.type === "access").map((f) => f.path)}
           label={svc.path_regex.replace(/^\^/, "").replace(/[$]$/, "") || svc.name} />
       </>}
-
-      <div className="card">
-        <div className="px-4 py-3 border-b border-line flex flex-wrap items-center gap-2">
-          <div className="font-semibold">Endpoints</div><span className="text-xs text-muted">{num(endpoints?.total)} in the last {range}</span>
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <Segmented value={epSort} onChange={(v) => { setEpSort(v); setEpPage(1); }} options={[{ id: "total", label: "Busiest" }, { id: "failed", label: "Most failures" }, { id: "slow", label: "Slowest" }]} />
-            <div className="relative"><SearchIcon size={13} className="absolute left-2.5 top-2.5 text-muted" /><input className="input pl-7 py-1.5 w-48" placeholder="Find endpoint…" value={epQ} onChange={(e) => { setEpQ(e.target.value); setEpPage(1); }} /></div>
-            {endpoint && <button className="btn text-xs" onClick={() => setEndpoint(null)}><X size={12} />Clear selection</button>}
-          </div>
-        </div>
-        {!endpoints?.rows.length ? <div className="text-sm text-muted px-4 py-4">No endpoint traffic in this period.</div> : (
-          <div className="overflow-x-auto"><table className="w-full">
-            <thead><tr>{["Endpoint", "Requests", "Successful", "Failed", "5xx", "4xx", "Average", "Slowest", "Last"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
-            <tbody>{endpoints.rows.map((e) => (
-              <tr key={e.endpoint} onClick={() => setEndpoint(endpoint === e.endpoint ? null : e.endpoint)} className={clsx("cursor-pointer hover:bg-panel2/60", endpoint === e.endpoint && "bg-accent/10")}>
-                <td className="td font-mono text-xs break-all">{e.endpoint}</td>
-                <td className="td tabular-nums">{num(e.total)}</td><td className="td tabular-nums">{num(e.ok)}</td>
-                <td className={clsx("td tabular-nums", e.failed && "text-crit font-medium")}>{num(e.failed)}</td>
-                <td className="td tabular-nums">{num(e.err_5xx)}</td><td className="td tabular-nums">{num(e.err_4xx)}</td>
-                <td className="td text-xs">{ms(e.avg_ms)}</td><td className="td text-xs">{ms(e.max_ms)}</td><td className="td text-xs text-muted">{ago(e.last_ms)}</td>
-              </tr>
-            ))}</tbody>
-          </table></div>
-        )}
-        <Pager page={endpoints?.page ?? 1} total={endpoints?.total ?? 0} onPage={setEpPage} noun="endpoints" />
-        {endpoint && epSeries && (
-          <div className="p-4 border-t border-line space-y-3">
-            <div className="text-sm font-medium font-mono break-all">{endpoint}</div>
-            <TimeChart stackTotal height={200} valueFormat={countFmt} series={charts.endpoint} xMin={epSeries.from} xMax={epSeries.to} onPick={pick} />
-            <RequestsTable key={endpoint} serviceId={id} range={range} endpoint={endpoint} lockEndpoint />
-          </div>
-        )}
-      </div>
 
       <div className="card p-4"><ClientsTable base={`/api/omn-services/${id}`} range={range} title="Clients of this API" hint="only requests to this API's endpoints — click an IP for what it asked and got back" /></div>
 
@@ -300,7 +257,9 @@ function LogHealth({ svc }: { svc: OmnService }) {
     setErr(null);
     try {
       const body = { ...svc, log_files: [...(svc.log_files ?? []), { path: s.path, type: s.type }] };
-      await api(`/api/omn-services/${svc.id}`, { method: "PUT", body, confirm: `Add ${s.path} as ${s.type} log of ${svc.name}? The data collected so far is kept; its recent lines are read in now and new ones as they come.` });
+      await api(`/api/omn-services/${svc.id}`, { method: "PUT", body, confirm: s.type === "access"
+        ? `Add ${s.path} as access log of ${svc.name}? Its data is then collected again from the whole history of all its access logs (every rotated file), the new one included.`
+        : `Add ${s.path} as error log of ${svc.name}?` });
       await qc.invalidateQueries();
     } catch (e: any) { if (!e?.cancelled) setErr(String(e?.message ?? e)); }
   };

@@ -264,16 +264,14 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
   const anchored = (v: string) => (/^\/[\w\-./:~%]*$/.test(v.trim()) ? `^${v.trim()}` : v.trim());
   const oldAcc = (service?.log_files ?? []).filter((x) => x.type === "access").map((x) => x.path);
   const newAcc = f.log_files.filter((x) => x.type === "access").map((x) => x.path);
-  const addedFiles = newAcc.filter((x) => !oldAcc.includes(x));
-  // adding an access log keeps the history; removing one or changing which requests belong to the API resets it
-  const sourceChanged = !!service && (service.server_id !== f.server_id || oldAcc.some((x) => !newAcc.includes(x))
+  // an access log added or removed, or which requests belong to the API changed: its data is collected again from the logs' whole history
+  const sourceChanged = !!service && (service.server_id !== f.server_id || oldAcc.length !== newAcc.length || oldAcc.some((x) => !newAcc.includes(x))
     || service.path_regex !== anchored(f.path_regex) || (service.exclude_regex ?? "") !== f.exclude_regex || (service.vhost ?? "") !== f.vhost.trim().toLowerCase()
     || service.latency_unit !== f.latency_unit || service.empty_200_bytes !== f.empty_200_bytes);
   const save = useMutation({
     mutationFn: () => api(service ? `/api/omn-services/${service.id}` : "/api/omn-services", { method: service ? "PUT" : "POST", body: f,
-      confirm: !service ? `Add API ${f.name}? Its recent requests are read from the chosen log file now, new ones as they arrive.`
-        : sourceChanged ? `You changed the log file or the endpoints of ${f.name}. All data collected for this API (requests, statistics, endpoints) will be deleted and collected again from the chosen log file. Continue?`
-        : addedFiles.length ? `Add ${addedFiles.join(", ")} to ${f.name}? The data collected so far is kept; the recent lines of the new file are read in now and new ones as they come.`
+      confirm: !service ? `Add API ${f.name}? Its requests of the last days are read from the whole history of the chosen log files now (every rotated file), new ones as they arrive.`
+        : sourceChanged ? `You changed the log files or the endpoints of ${f.name}. Its data is collected again: deleted from the dashboard, then read from the whole history of its log files (every rotated file of the retention period). The log files themselves are not touched. Continue?`
         : `Save changes to ${f.name}?` }),
     onSuccess: () => { qc.invalidateQueries(); onClose(); },
     onError: (e: any) => setErr(e),
@@ -404,8 +402,7 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
             <input type="number" min={5} max={3600} className="input w-32" value={f.refresh_sec}
               onChange={(e) => set({ refresh_sec: Math.max(5, Math.min(3600, Number(e.target.value) || 15)) })} />
           </Field>
-          {!sourceChanged && addedFiles.length > 0 && <div className="text-[11px] rounded-md bg-accent/10 text-accent px-2 py-1.5">New access log added — the data collected so far is kept and the new file is read in.</div>}
-          {sourceChanged && <div className="text-[11px] rounded-md bg-serious/10 text-serious px-2 py-1.5">Saving deletes the data collected for this API and collects it again from the chosen log file.</div>}
+          {sourceChanged && <div className="text-[11px] rounded-md bg-serious/10 text-serious px-2 py-1.5">Saving collects this API's data again from the whole history of its log files (every rotated file of the retention period).</div>}
           <button type="button" className="text-xs text-accent hover:underline" onClick={() => setMore(!more)}>{more ? "Hide advanced" : "Advanced"}</button>
           {more && (
             <div className="space-y-3">

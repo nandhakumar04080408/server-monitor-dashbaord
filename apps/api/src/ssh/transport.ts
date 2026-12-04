@@ -1,6 +1,7 @@
 import { Client, type ConnectConfig, type ClientChannel } from "ssh2";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { StringDecoder } from "node:string_decoder";
 
 export interface ServerAuth {
   host: string;
@@ -18,17 +19,18 @@ export interface ExecResult { stdout: string; stderr: string; code: number | nul
 /** A running remote command whose output is streamed line by line. */
 export class RemoteStream extends EventEmitter {
   private buf = "";
+  // a UTF-8 character split across two chunks stays whole
+  private dec = new StringDecoder("utf8");
   constructor(private killer: () => void) { super(); }
   pushData(chunk: Buffer | string) {
-    this.buf += chunk.toString();
-    let i: number;
-    while ((i = this.buf.indexOf("\n")) >= 0) {
-      this.emit("line", this.buf.slice(0, i).replace(/\r$/, ""));
-      this.buf = this.buf.slice(i + 1);
-    }
+    // split once per chunk (not once per line): days of log history stream through here
+    const parts = (this.buf + (typeof chunk === "string" ? chunk : this.dec.write(chunk))).split("\n");
+    this.buf = parts.pop() ?? "";
+    for (const l of parts) this.emit("line", l.endsWith("\r") ? l.slice(0, -1) : l);
   }
   pushErr(chunk: Buffer | string) { this.emit("stderr", chunk.toString()); }
   finish(code: number | null) {
+    this.buf += this.dec.end();
     if (this.buf) this.emit("line", this.buf);
     this.buf = "";
     this.emit("close", code);

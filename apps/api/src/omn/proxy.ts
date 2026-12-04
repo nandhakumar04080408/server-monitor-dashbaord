@@ -19,7 +19,7 @@ export interface ProxyRoute {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** The fixed text a regex starts with: "^/v2/items/([0-9]+)$" → "/v2/items/" (escaped characters kept as text). */
-function literalPrefix(re: string): string {
+export function literalPrefix(re: string): string {
   let out = "";
   for (let i = re.startsWith("^") ? 1 : 0; i < re.length; i++) {
     const ch = re[i];

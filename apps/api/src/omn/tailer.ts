@@ -6,6 +6,7 @@ import { shQuote } from "../ssh/transport.js";
 import { hub } from "../realtime.js";
 import { evaluateService, evaluateEndpoints } from "../alerts/engine.js";
 import { normalizeEndpoint, endpointGroup, histIndex, emptyHist, histPercentile, methodCode } from "./endpoint.js";
+import { literalPrefix } from "./proxy.js";
 
 export interface LogFile { path: string; type: "access" | "error" | "app" }
 export interface Svc {
@@ -79,17 +80,19 @@ interface Bucket {
   total: number; ok: number; e4: number; e5: number; empty: number;
   lat: number[]; latSum: number; latN: number; max: number; hist: number[];
   keptFail: number; keptOk: number; codes: Map<number, number>; eps: Map<string, EpB>;
-  /** filled only from re-read (backfill) lines: never raises alerts for those past minutes */
+  /** filled only from re-read (backfill) lines, or a late line of a minute already closed: never raises alerts */
   quiet?: boolean;
+  /** what of this bucket is already in the database: every write ADDS only what came since (see flush) */
+  w?: Written;
+  /** the database had no row for this minute when this bucket first wrote it: the row is this bucket's alone */
+  fresh?: boolean;
 }
+interface Written { total: number; ok: number; e4: number; e5: number; empty: number; latSum: number; latN: number; hist: number[]; codes: Map<number, number>; eps: Map<string, EpB> }
 interface LogB { total: number; ok: number; e4: number; e5: number; keptFail: number; latMax?: number; latSum?: number; latN?: number }
 interface Req { sid: number; ts: number; status: number; method: string; path: string; endpoint: string; ip: string; vhost: string; ms: number | null; bytes: number; tzo: number; logId: number }
 interface Fail { logId: number; ts: number; status: number; method: string; path: string; vhost: string; ip: string; bytes: number; tzo: number }
 interface Compiled { svc: Svc; match: (path: string, vhost: string) => boolean }
 interface Sink { buckets: Map<string, Bucket>; reqs: Req[]; clients: Map<string, Cl> }
-/** Which collected data a read-back writes: the per-minute counts, the sampled request rows, the client IPs. */
-interface Parts { counts: boolean; reqs: boolean; clients: boolean }
-const ALL_PARTS: Parts = { counts: true, reqs: true, clients: true };
 /** Requests of one client IP in one hour (per API, or service 0 = whole log); counters are cumulative, f* = already written. */
 interface Cl { total: number; ok: number; e4: number; e5: number; ft: number; fok: number; f4: number; f5: number; eps: Set<string>; first: number; last: number }
 const MAX_CLIENTS_PER_HOUR = 5000, MAX_PATHS_PER_CLIENT = 1000;
@@ -146,10 +149,18 @@ function mergeClients(dst: Map<string, Cl>, src: Map<string, Cl>) {
 
 const BACKFILL_LINES = config.backfillLines;
 const newBucket = (): Bucket => ({ total: 0, ok: 0, e4: 0, e5: 0, empty: 0, lat: [], latSum: 0, latN: 0, max: 0, hist: emptyHist(), keptFail: 0, keptOk: 0, codes: new Map(), eps: new Map() });
+/** A read-back hands over what it counted every so many request rows / minutes / client-hours: memory stays bounded on busy APIs. */
+const COMMIT_REQS = 5000, COMMIT_MINUTES = 1440, COMMIT_CLIENTS = 20000;
+
+interface TailEntry {
+  stream: RemoteStream | null; transport: Transport | null; services: Compiled[]; logId: number; retry?: NodeJS.Timeout; stopped: boolean;
+  /** size of the file when this tail started: the bytes before are history (read back), the bytes after are counted live */
+  startSize?: number | null;
+}
 
 /** One `tail -F` per (server, access log file); every line is counted for the whole log and dispatched to the APIs it belongs to. */
 class TailerManager {
-  private tails = new Map<string, { stream: RemoteStream | null; transport: Transport | null; services: Compiled[]; logId: number; retry?: NodeJS.Timeout; stopped: boolean }>();
+  private tails = new Map<string, TailEntry>();
   private buckets = new Map<string, Bucket>();   // `${svcId}|${minute}`
   private logBuckets = new Map<string, LogB>(); // `${logId}|${minute}|${vhost}`
   private logKept = new Map<string, number>();
@@ -161,14 +172,27 @@ class TailerManager {
   private flushTimer: NodeJS.Timeout | null = null;
   private backfillRuns = new Map<number, Promise<void>>();   // the read-back queue of each API
   private generation = new Map<number, number>();            // bumped by purge()
+  private checked = new Set<number>();                       // APIs whose stored data was checked since start-up
+  private progress = new Map<number, { lines: number; files: number; startedAt: number }>();   // read-backs running
 
   constructor() { retentionHooks.push(() => this.epIds.clear()); }
 
   /** `skip`: APIs the caller reads back itself (reload). */
   async startAll(skip: Set<number> = new Set()) {
     const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND server_id IS NOT NULL");
-    // decided (and an inconsistent API cleared) before any tail runs; `since` too: a line is either read back or tailed, never both
-    const plan = svcs.filter((s) => !skip.has(s.id)).map((s) => ({ id: s.id, parts: this.missingParts(s.id) })).filter((p): p is { id: number; parts: Parts } => !!p.parts);
+    // Once after start-up, before any tail runs, each API's stored data is checked: data that does not add up (left by an
+    // older version, or a read-back cut short) is deleted and collected again from the API's whole log history.
+    const plan: number[] = [];
+    for (const s of svcs) {
+      if (this.checked.has(s.id)) continue;
+      this.checked.add(s.id);
+      if (skip.has(s.id) || !BACKFILL_LINES) continue;
+      const why = this.incomplete(s.id);
+      if (!why) continue;
+      console.log(`[tailer] API ${s.id} "${s.name}": ${why} — collecting it again from its log files`);
+      this.purge(s.id);
+      plan.push(s.id);
+    }
     const since = Date.now();
     const groups = new Map<string, Compiled[]>();
     for (const s of svcs) {
@@ -180,48 +204,61 @@ class TailerManager {
       }
     }
     for (const [k, list] of groups) await this.startTail(k, list);
-    // read back what an API is missing (new API, or after an upgrade): lines before `since` only, the tails count the rest
-    for (const { id, parts } of plan) void this.backfill(id, since, undefined, parts).catch((e) => console.error("tailer backfill", e));
+    for (const id of plan) void this.backfill(id, since).catch((e) => console.error("tailer backfill", e));
     this.flushTimer ??= setInterval(() => void this.flush().catch((e) => console.error("tailer flush", e)), 15000);
   }
 
-  /** What an API is missing. Counts, request rows and client IPs come from the same log lines, so they are only ever
-   *  filled together — except request rows / IPs alone for an API whose counts are complete (e.g. after an upgrade).
-   *  Request rows or IPs WITHOUT counts (left by an older re-read) mean the API is collected again as a whole. */
-  private missingParts(id: number): Parts | null {
-    const has = (t: string) => !!one(`SELECT 1 AS x FROM ${t} WHERE service_id=$1 LIMIT 1`, [id]);
-    const counts = has("api_stats"), reqs = has("api_requests"), clients = has("client_stats");
-    if (counts && reqs && clients) return null;
-    if (!counts) {
-      if (reqs || clients) this.purge(id);
-      return ALL_PARTS;
-    }
-    return { counts: false, reqs: !reqs, clients: !clients };
+  /** Why an API's stored data does not add up, or null. Counts, request rows and client IPs come from the same log lines:
+   *  every kept request and every client hour belongs to a counted minute, and a minute with failures keeps its failed calls. */
+  private incomplete(id: number): string | null {
+    const has = (sql: string) => !!one(sql, [id]);
+    if (!has("SELECT 1 AS x FROM api_stats WHERE service_id=$1 LIMIT 1")) return "nothing collected yet";
+    if (has(`SELECT 1 AS x FROM api_requests r WHERE r.service_id=$1
+             AND NOT EXISTS (SELECT 1 FROM api_stats s WHERE s.service_id = r.service_id AND s.bucket = (r.ts / 60) * 60) LIMIT 1`))
+      return "requests kept for minutes that have no counts";
+    if (has(`SELECT 1 AS x FROM api_stats s WHERE s.service_id=$1
+             AND (SELECT count(*) FROM api_requests r WHERE r.service_id = s.service_id AND r.ts >= s.bucket AND r.ts < s.bucket + 60) > s.total LIMIT 1`))
+      return "more requests kept than counted";
+    // client IPs are counted per hour from the same lines (one transaction): an hour's IP total equals its counted requests
+    if (has(`SELECT 1 AS x FROM (SELECT hour, sum(total) AS t FROM client_stats WHERE service_id=$1 GROUP BY hour) h
+             WHERE h.t <> (SELECT coalesce(sum(s.total), 0) FROM api_stats s WHERE s.service_id=$1 AND s.bucket >= h.hour AND s.bucket < h.hour + 3600) LIMIT 1`))
+      return "client IPs that do not add up to the counts of their hour";
+    if (KEEP_FAILED_PER_MIN > 0 && has(`SELECT 1 AS x FROM api_stats s WHERE s.service_id=$1 AND s.err_4xx + s.err_5xx > 0
+             AND NOT EXISTS (SELECT 1 FROM api_requests r WHERE r.service_id = s.service_id AND r.ts >= s.bucket AND r.ts < s.bucket + 60 AND r.status >= 400) LIMIT 1`))
+      return "failed calls counted but not kept";
+    if (has(`SELECT 1 AS x FROM api_stats s WHERE s.service_id=$1 AND s.total > 0
+             AND NOT EXISTS (SELECT 1 FROM client_stats c WHERE c.service_id = s.service_id AND c.hour = (s.bucket / 3600) * 3600) LIMIT 1`))
+      return "counts without client IPs";
+    return null;
   }
 
-  /** Restart every tail with the current API settings. `resetIds`: APIs whose log files / endpoint filter changed —
-   *  everything collected for them is deleted and re-collected from their (new) log files: recent lines are read back now, new ones as they come. */
-  async reload(resetIds: number[] = [], added: { id: number; files: string[] }[] = []) {
+  /** Restart every tail with the current API settings. `resetIds`: APIs collected again ("Re-read logs", or their log files /
+   *  endpoint filter changed): everything collected for them is deleted, their whole log history is read back now, new lines as they come. */
+  async reload(resetIds: number[] = []) {
     await this.flush();
     for (const t of this.tails.values()) { t.stopped = true; if (t.retry) clearTimeout(t.retry); t.stream?.kill(); t.transport?.close(); }
     this.tails.clear();
     for (const id of resetIds) this.purge(id);
     const since = Date.now();
-    // these APIs are read back right below, in full: the start-up check must not start a second, partial read for them
-    await this.startAll(new Set([...resetIds, ...added.map((a) => a.id)]));
+    // these APIs are read back right below: the start-up check must not start a second read for them
+    await this.startAll(new Set(resetIds));
     for (const id of resetIds) void this.backfill(id, since).catch((e) => console.error("tailer backfill", e));
-    // an access log ADDED to an API: keep what was collected, read only the new file's recent lines
-    for (const a of added) void this.backfill(a.id, since, a.files).catch((e) => console.error("tailer backfill", e));
   }
 
-  /** Resolves when the read-backs queued for an API so far are done (used by "Re-read log" to answer with the data in place). */
+  /** Resolves when the read-backs queued for an API so far are done. */
   whenIdle(serviceId: number): Promise<void> {
     return (this.backfillRuns.get(serviceId) ?? Promise.resolve()).catch(() => undefined);
   }
 
+  /** The log-history read running for an API (requests counted so far, files), or null. */
+  collecting(serviceId: number) {
+    const p = this.progress.get(serviceId);
+    return p ? { ...p } : this.backfillRuns.has(serviceId) ? { lines: 0, files: 0, startedAt: Date.now() } : null;
+  }
+
   /** Forget all collected data of one API (database rows + what is still in memory). */
   purge(serviceId: number) {
-    // a read-back still running for this API belongs to the data being deleted: it drops its lines when it finishes
+    // a read-back still running for this API belongs to the data being deleted: it stops and drops its lines
     this.generation.set(serviceId, (this.generation.get(serviceId) ?? 0) + 1);
     for (const k of [...this.buckets.keys()]) if (Number(k.split("|")[0]) === serviceId) this.buckets.delete(k);
     this.reqs = this.reqs.filter((r) => r.sid !== serviceId);
@@ -233,45 +270,79 @@ class TailerManager {
     });
   }
 
-  /** Read the last BACKFILL_LINES lines of the API's access logs once (lines written before `before`), count them for this API only.
-   *  One read-back per API at a time: a second one waits for the first instead of being skipped. */
-  backfill(serviceId: number, before: number, only?: string[], parts: Parts = ALL_PARTS): Promise<void> {
+  /** Read the API's whole log history once (see readBackInto). One read-back per API at a time: a second one waits for the first. */
+  backfill(serviceId: number, before: number): Promise<void> {
     const prev = this.backfillRuns.get(serviceId) ?? Promise.resolve();
-    const job = prev.catch(() => undefined).then(() => this.readBackInto(serviceId, before, only, parts));
+    const job = prev.catch(() => undefined).then(() => this.readBackInto(serviceId, before));
     this.backfillRuns.set(serviceId, job);
     job.catch(() => undefined).finally(() => { if (this.backfillRuns.get(serviceId) === job) this.backfillRuns.delete(serviceId); });
     return job;
   }
 
-  private async readBackInto(serviceId: number, before: number, only: string[] | undefined, parts: Parts) {
+  /** Count an API's whole log history once: every rotation of its access logs written within the retention period
+   *  (x.log.N.gz … x.log.1), then the live file up to where its tail started — the tail counts the rest, so each line is
+   *  counted exactly once. Handed to the writer in parts as it goes; every write adds to its minute / hour. */
+  private async readBackInto(serviceId: number, before: number) {
     const s = one<Svc>("SELECT * FROM omn_services WHERE id=$1 AND enabled AND server_id IS NOT NULL", [serviceId]);
     if (!s || !BACKFILL_LINES) return;
     const gen = this.generation.get(serviceId) ?? 0;
+    const stale = () => (this.generation.get(serviceId) ?? 0) !== gen;   // the API's data was deleted meanwhile
     const transport = await manager.transportFor(s.server_id).catch(() => null);
-    if (!transport) return;
-    try {
-      const c: Compiled = { svc: s, match: apiMatcher(s) };
-      const sink: Sink = { buckets: new Map(), reqs: [], clients: new Map() };
-      for (const f of logFilesOf(s).filter((x) => x.type === "access" && (!only || only.includes(x.path)))) {
-        const logId = logSourceId(s.server_id, f.path);
-        await readBack(transport, f.path, (l) => {
-          const a = parseAccessLine(l);
-          if (a && a.when < before && c.match(a.path, a.vhost)) this.count(sink, s, a, logId);
-        });
-      }
-      if ((this.generation.get(serviceId) ?? 0) !== gen) return;   // the API's data was deleted while reading
-      // merge in one go (no flush can see half a minute); minutes that only hold re-read lines never raise alerts
-      if (parts.counts) for (const [k, b] of sink.buckets) {
+    if (!transport) { console.error(`[tailer] API ${serviceId} "${s.name}": server not reachable — log history not read`); return; }
+    const prog = { lines: 0, files: 0, startedAt: Date.now() };
+    this.progress.set(serviceId, prog);
+    const cutoff = Date.now() - config.retentionDays * 86400000;   // older lines would be deleted by retention anyway
+    const match = apiMatcher(s);
+    const sink: Sink = { buckets: new Map(), reqs: [], clients: new Map() };
+    const commit = () => {
+      if (stale()) return;
+      for (const [k, b] of sink.buckets) {
         const cur = this.buckets.get(k);
-        if (!cur) { b.quiet = true; this.buckets.set(k, b); continue; }
-        mergeBucket(cur, b);
+        if (cur) mergeBucket(cur, b); else { b.quiet = true; this.buckets.set(k, b); }   // past minutes never raise alerts
       }
-      if (parts.reqs) this.reqs.push(...sink.reqs);
-      if (parts.clients) mergeClients(this.clients, sink.clients);   // only lines before the live tail started: nothing counted twice
+      sink.buckets.clear();
+      for (const r of sink.reqs) this.reqs.push(r);
+      sink.reqs = [];
+      mergeClients(this.clients, sink.clients);
+      sink.clients.clear();
+      void this.flush().catch((e) => console.error("tailer flush", e));
+    };
+    try {
+      const grep = fixedText(s.path_regex);
+      for (const f of logFilesOf(s).filter((x) => x.type === "access")) {
+        if (stale()) return;
+        const logId = logSourceId(s.server_id, f.path);
+        const size = await this.startSizeOf(`${s.server_id}|${f.path}`);
+        prog.files++;
+        await readHistory(transport, f.path, { size, maxAgeMin: config.retentionDays * 1440 + 60, grep }, (l) => {
+          const a = parseAccessLine(l);
+          if (!a || a.when < cutoff || !match(a.path, a.vhost)) return;
+          // the tail's start position unknown (not connected): the lines logged before the moment it started
+          if (size == null && a.when >= before) return;
+          prog.lines++;
+          this.count(sink, s, a, logId);
+          if (sink.reqs.length >= COMMIT_REQS || sink.buckets.size >= COMMIT_MINUTES || sink.clients.size >= COMMIT_CLIENTS) commit();
+        }, stale);
+      }
+      if (stale()) return;
+      commit();
       await this.flush();
+      console.log(`[tailer] API ${serviceId} "${s.name}": log history read — ${prog.lines} requests from ${prog.files} access log(s) in ${Math.round((Date.now() - prog.startedAt) / 1000)} s`);
     } finally {
       transport.close();
+      if (this.progress.get(serviceId) === prog) this.progress.delete(serviceId);
     }
+  }
+
+  /** Byte size of a log file when its live tail started (waits up to 10 s for a tail that is starting); null = not tailed. */
+  private async startSizeOf(key: string): Promise<number | null> {
+    for (let i = 0; i < 100; i++) {
+      const t = this.tails.get(key);
+      if (!t || t.stopped || t.retry) return null;
+      if (t.startSize != null) return t.startSize;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return null;
   }
 
   /** First time a log is watched: read its recent failed requests back (the web-server view would start empty otherwise). */
@@ -334,15 +405,21 @@ class TailerManager {
 
   private async startTail(key: string, services: Compiled[]) {
     const [serverId, path] = [Number(key.split("|")[0]), key.slice(key.indexOf("|") + 1)];
-    const entry = this.tails.get(key) ?? { stream: null, transport: null, services, logId: logSourceId(serverId, path), stopped: false };
+    const entry: TailEntry = this.tails.get(key) ?? { stream: null, transport: null, services, logId: logSourceId(serverId, path), stopped: false };
     entry.services = services;
+    entry.retry = undefined;
+    entry.startSize = null;
     this.tails.set(key, entry);
     try {
       entry.transport ??= await manager.transportFor(serverId);
       if (!entry.transport) return;
-      const spec = tailSpec(entry.transport, path, 0);
+      const spec = liveTailSpec(entry.transport, path);
       entry.stream = await entry.transport.stream(spec.cmd, { sudo: spec.sudo });
-      entry.stream.on("line", (l: string) => this.onLine(entry.services, entry.logId, l));
+      entry.stream.on("line", (l: string) => {
+        // first line: the file's size where the tail starts (everything before it is history, read back once)
+        if (entry.startSize == null && l.startsWith("@@START ")) { entry.startSize = Number(l.slice(8)) || 0; return; }
+        this.onLine(entry.services, entry.logId, l);
+      });
       if (!one("SELECT 1 AS x FROM access_failures WHERE log_id=$1 LIMIT 1", [entry.logId]) || !one("SELECT 1 AS x FROM client_stats WHERE service_id=0 AND log_id=$1 LIMIT 1", [entry.logId])
         || !one("SELECT 1 AS x FROM access_group_stats WHERE log_id=$1 LIMIT 1", [entry.logId]))
         void this.backfillFailures(serverId, path, entry.logId, Date.now()).catch(() => undefined);
@@ -394,7 +471,12 @@ class TailerManager {
     }
     const bk = `${s.id}|${minute}`;
     let b = sink.buckets.get(bk);
-    if (!b) { b = newBucket(); sink.buckets.set(bk, b); }
+    if (!b) {
+      b = newBucket(); sink.buckets.set(bk, b);
+      // a line of a minute already closed and written (a slow request is logged when it ends): it adds to that minute,
+      // but never raises an alert on its own
+      if (sink.buckets === this.buckets && minute < Math.floor(Date.now() / 60000) * 60) b.quiet = true;
+    }
     b.total++;
     b.codes.set(a.status, (b.codes.get(a.status) ?? 0) + 1);
     let failed = true;
@@ -436,7 +518,44 @@ class TailerManager {
     return id;
   }
 
-  /** Every 15 s: upsert the open minute buckets and insert request rows — all in ONE transaction. */
+  /** Add what a bucket counted since its last write to its minute's rows. A minute can be written in several parts — the live
+   *  tail, a late line of a slow request, a second access log, the history read back — and every part ADDS to it, so no write
+   *  ever replaces counts another one made (request rows and client IPs are added the same way). Runs inside flush's transaction. */
+  private writeBucket(sid: number, minute: number, b: Bucket, p95: number | null) {
+    const w = b.w ?? { total: 0, ok: 0, e4: 0, e5: 0, empty: 0, latSum: 0, latN: 0, hist: emptyHist(), codes: new Map<number, number>(), eps: new Map<string, EpB>() };
+    // the row is this bucket's alone (its exact 95th percentile from the samples), or shared (from the merged histogram)
+    b.fresh ??= !one("SELECT 1 AS x FROM api_stats WHERE service_id=$1 AND bucket=$2", [sid, minute]);
+    const dN = b.latN - w.latN, dSum = b.latSum - w.latSum;
+    const maxOf = (col: string) => `CASE WHEN excluded.${col} IS NULL THEN ${col} WHEN ${col} IS NULL THEN excluded.${col} ELSE max(${col}, excluded.${col}) END`;
+    run(`INSERT INTO api_stats(service_id, bucket, total, ok, err_4xx, err_5xx, empty_200, avg_ms, p95_ms, max_ms, lat_n, lat_sum, hist)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT(service_id, bucket) DO UPDATE SET total=total+excluded.total, ok=ok+excluded.ok, err_4xx=err_4xx+excluded.err_4xx,
+           err_5xx=err_5xx+excluded.err_5xx, empty_200=empty_200+excluded.empty_200, lat_n=lat_n+excluded.lat_n, lat_sum=lat_sum+excluded.lat_sum,
+           avg_ms=CASE WHEN lat_n+excluded.lat_n > 0 THEN round((lat_sum+excluded.lat_sum) / (lat_n+excluded.lat_n)) END,
+           max_ms=${maxOf("max_ms")}, hist=hist_add(hist, excluded.hist),
+           p95_ms=CASE WHEN $14 THEN excluded.p95_ms ELSE hist_p95(hist_add(hist, excluded.hist), ${maxOf("max_ms")}) END`,
+      [sid, minute, b.total - w.total, b.ok - w.ok, b.e4 - w.e4, b.e5 - w.e5, b.empty - w.empty, dN ? Math.round(dSum / dN) : null,
+       p95 == null ? null : Math.round(p95), b.latN ? Math.round(b.max) : null, dN, dSum, dN ? JSON.stringify(b.hist.map((n, i) => n - (w.hist[i] ?? 0))) : null, b.fresh ? 1 : 0]);
+    for (const [status, n] of b.codes) {
+      const d = n - (w.codes.get(status) ?? 0);
+      if (d > 0) run(`INSERT INTO api_status_counts(service_id, bucket, status, n) VALUES ($1,$2,$3,$4) ON CONFLICT(service_id, bucket, status) DO UPDATE SET n=n+excluded.n`, [sid, minute, status, d]);
+    }
+    for (const [ep, e] of b.eps) {
+      const x = w.eps.get(ep) ?? { total: 0, ok: 0, e4: 0, e5: 0, empty: 0, latSum: 0, latN: 0, max: 0 };
+      if (e.total <= x.total) continue;
+      run(`INSERT INTO api_endpoint_stats(service_id, bucket, ep_id, total, ok, err_4xx, err_5xx, empty_200, lat_sum, lat_n, max_ms)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+           ON CONFLICT(service_id, bucket, ep_id) DO UPDATE SET total=total+excluded.total, ok=ok+excluded.ok, err_4xx=err_4xx+excluded.err_4xx,
+             err_5xx=err_5xx+excluded.err_5xx, empty_200=empty_200+excluded.empty_200, lat_sum=lat_sum+excluded.lat_sum, lat_n=lat_n+excluded.lat_n,
+             max_ms=${maxOf("max_ms")}`,
+        [sid, minute, this.epId(sid, ep), e.total - x.total, e.ok - x.ok, e.e4 - x.e4, e.e5 - x.e5, e.empty - x.empty,
+         Math.round(e.latSum) - Math.round(x.latSum), e.latN - x.latN, e.latN ? Math.round(e.max) : null]);
+    }
+    b.w = { total: b.total, ok: b.ok, e4: b.e4, e5: b.e5, empty: b.empty, latSum: b.latSum, latN: b.latN, hist: [...b.hist], codes: new Map(b.codes),
+      eps: new Map([...b.eps].map(([k, e]) => [k, { ...e }])) };
+  }
+
+  /** Every 15 s: write what the open minute buckets counted since and insert request rows — all in ONE transaction. */
   /** Write the open buckets now (hard refresh from the dashboard). */
   flushNow() { return this.flush(); }
 
@@ -457,21 +576,7 @@ class TailerManager {
         const sorted = [...b.lat].sort((a, c) => a - c);
         const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
         const avg = b.latN ? b.latSum / b.latN : null;
-        run(`INSERT INTO api_stats(service_id, bucket, total, ok, err_4xx, err_5xx, empty_200, avg_ms, p95_ms, max_ms, lat_n, hist)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-             ON CONFLICT(service_id, bucket) DO UPDATE SET total=excluded.total, ok=excluded.ok, err_4xx=excluded.err_4xx,
-               err_5xx=excluded.err_5xx, empty_200=excluded.empty_200, avg_ms=excluded.avg_ms, p95_ms=excluded.p95_ms, max_ms=excluded.max_ms,
-               lat_n=excluded.lat_n, hist=excluded.hist`,
-          [sid, minute, b.total, b.ok, b.e4, b.e5, b.empty, avg == null ? null : Math.round(avg), p95 == null ? null : Math.round(p95),
-           b.latN ? Math.round(b.max) : null, b.latN, b.latN ? JSON.stringify(b.hist) : null]);
-        for (const [status, n] of b.codes)
-          run(`INSERT INTO api_status_counts(service_id, bucket, status, n) VALUES ($1,$2,$3,$4) ON CONFLICT(service_id, bucket, status) DO UPDATE SET n=excluded.n`, [sid, minute, status, n]);
-        for (const [ep, e] of b.eps)
-          run(`INSERT INTO api_endpoint_stats(service_id, bucket, ep_id, total, ok, err_4xx, err_5xx, empty_200, lat_sum, lat_n, max_ms)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-               ON CONFLICT(service_id, bucket, ep_id) DO UPDATE SET total=excluded.total, ok=excluded.ok, err_4xx=excluded.err_4xx, err_5xx=excluded.err_5xx,
-                 empty_200=excluded.empty_200, lat_sum=excluded.lat_sum, lat_n=excluded.lat_n, max_ms=excluded.max_ms`,
-            [sid, minute, this.epId(sid, ep), e.total, e.ok, e.e4, e.e5, e.empty, Math.round(e.latSum), e.latN, e.latN ? Math.round(e.max) : null]);
+        if (b.total > (b.w?.total ?? 0)) this.writeBucket(sid, minute, b, p95);
         if (!b.quiet) live.push({ serviceId: sid, bucket: minute * 1000, total: b.total, ok: b.ok, err4xx: b.e4, err5xx: b.e5, empty200: b.empty, avgMs: avg, p95Ms: p95 });
         if (minute < nowMin) {
           this.buckets.delete(k);
@@ -556,6 +661,44 @@ function mergeBucket(d: Bucket, s: Bucket) {
 }
 
 export const tailers = new TailerManager();
+
+/** `tail -F` of an access log from its current end, printing the file's size first ("@@START <bytes>"): the bytes before
+ *  that are the log's history (read back once by readHistory), the bytes after it are counted live — no line twice, none lost. */
+function liveTailSpec(t: Transport, path: string): { cmd: string; sudo: boolean } {
+  const p = shQuote(path);
+  const inner = `S=$(stat -c %s ${p} 2>/dev/null || echo 0); echo "@@START $S"; exec tail -c +$((S + 1)) -F ${p}`;
+  if (t.auth.sudoMode === "password") return { cmd: `sh -c ${shQuote(inner)}`, sudo: true };
+  return { cmd: `if [ -r ${p} ]; then ${inner}; else exec sudo -n sh -c ${shQuote(inner)}; fi`, sudo: false };
+}
+
+/** A fixed text that every request of an API holds (its endpoint prefix: "^/getapi" → "/getapi"), used to filter the log on the
+ *  server so only the API's lines cross the network; null when the filter has alternatives or no fixed start. */
+function fixedText(pathRegex: string): string | null {
+  if (!pathRegex || pathRegex.includes("|")) return null;
+  const p = literalPrefix(pathRegex);
+  return p.length >= 2 ? p : null;
+}
+
+/** An access log's whole history, oldest first: its rotations written within the last `maxAgeMin` minutes (x.log.14.gz …
+ *  x.log.2.gz, x.log.1, or dated x.log-20261203[.gz]), then the live file — only its first `size` bytes when given (the part
+ *  before the live tail started). `grep`: fixed text every wanted line holds (case-insensitive, like the API's filter). */
+export async function readHistory(transport: Transport, path: string, opts: { size: number | null; maxAgeMin: number; grep: string | null },
+  onLine: (l: string) => void, cancelled: () => boolean) {
+  const slash = path.lastIndexOf("/");
+  const dir = slash > 0 ? path.slice(0, slash) : "/", base = path.slice(slash + 1);
+  const rotations = `find ${shQuote(dir)} -maxdepth 1 -type f \\( -name ${shQuote(`${base}.[0-9]*`)} -o -name ${shQuote(`${base}-[0-9]*`)} \\) -mmin -${Math.round(opts.maxAgeMin)}`
+    + ` -printf '%T@ %p\\n' 2>/dev/null | sort -n | cut -d' ' -f2- | while IFS= read -r f; do case "$f" in *.gz) gzip -dc -- "$f" 2>/dev/null;; *) cat -- "$f";; esac; done`;
+  const live = opts.size != null ? `head -c ${Math.max(0, Math.floor(opts.size))} -- ${shQuote(path)}` : `cat -- ${shQuote(path)}`;
+  const inner = `{ ${rotations}; ${live}; }${opts.grep ? ` | grep -a -i -F -e ${shQuote(opts.grep)}` : ""}`;
+  const sudo = transport.auth.sudoMode === "password";
+  const cmd = sudo ? `sh -c ${shQuote(inner)}` : `if [ -r ${shQuote(path)} ]; then ${inner}; else sudo -n sh -c ${shQuote(inner)}; fi`;
+  const stream = await transport.stream(cmd, { sudo });
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => stream.kill(), 30 * 60000);   // a stuck connection must not hold the API's read-back queue forever
+    stream.on("line", (l: string) => { if (cancelled()) { stream.kill(); return; } onLine(l); });
+    stream.on("close", () => { clearTimeout(timer); resolve(); });
+  });
+}
 
 /** Stream the last BACKFILL_LINES lines of a log and of its first rotation (.1) once, oldest first; resolves when done. */
 async function readBack(transport: Transport, path: string, onLine: (l: string) => void) {

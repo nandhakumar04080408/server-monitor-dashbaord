@@ -165,14 +165,12 @@ const Stat = ({ k, v, color, st, onPick }: { k: ReactNode; v: ReactNode; color?:
   </button>
 );
 
-/** The failed calls of a period and nothing else: how many failed (and their share of all requests), the failing status codes,
- *  the endpoints that failed and the failed requests themselves. */
+/** The failed calls of a period and nothing else: how many failed (and their share of all requests), by status code, and every
+ *  failed call itself with its date and time — newest first, over the whole period. */
 function FailedView({ serviceId, data, window: w, range }: { serviceId: number; data: any; window?: { from: number; to: number }; range?: string }) {
   const [st, setSt] = useState("failed");
-  const [endpoint, setEndpoint] = useState("");
   const s: Summary = data.summary;
   const codes = (data.codes ?? []).filter((c: any) => c.status >= 400);
-  const eps: any[] = data.endpoints ?? [];
   if (!s.failed) return <Empty icon={CheckCheck} title="No failed calls in this period">{s.total ? `All ${num(s.total)} requests succeeded.` : "There were no requests."}</Empty>;
   return (
     <div className="space-y-4">
@@ -183,22 +181,10 @@ function FailedView({ serviceId, data, window: w, range }: { serviceId: number; 
         {s.empty_200 > 0 && <Stat k="Empty 200" v={num(s.empty_200)} st="empty_200" onPick={setSt} />}
         <Stat k="Share of all requests" v={`${(s.error_rate ?? 0).toFixed(1)}% of ${num(s.total)}`} />
       </div>
-      <div className="grid lg:grid-cols-2 gap-4">
-        <div><div className="text-sm font-medium mb-1">Failing status codes</div><CodeTable codes={codes} onPick={setSt} /></div>
-        <div>
-          <div className="text-sm font-medium mb-1">Endpoints that failed</div>
-          {!eps.length ? <div className="text-xs text-muted">None.</div> : <table className="w-full text-xs">
-            <thead><tr><th className="text-left text-muted font-normal pb-1">Endpoint</th><th className="text-right text-muted font-normal pb-1">Failed</th><th className="text-right text-muted font-normal pb-1">4xx</th><th className="text-right text-muted font-normal pb-1">5xx</th></tr></thead>
-            <tbody>{eps.map((e: any) => (
-              <tr key={e.endpoint} className={clsx("hover:bg-panel2 cursor-pointer", endpoint === e.endpoint && "bg-accent/10")} onClick={() => setEndpoint(endpoint === e.endpoint ? "" : e.endpoint)} title="List only this endpoint's failed calls">
-                <td className="py-1 font-mono break-all">{e.endpoint}</td><td className="py-1 text-right tabular-nums" style={{ color: RED }}>{num(e.failed)}</td>
-                <td className="py-1 text-right tabular-nums">{num(e.err_4xx)}</td><td className="py-1 text-right tabular-nums">{num(e.err_5xx)}</td>
-              </tr>))}</tbody></table>}
-        </div>
-      </div>
+      <div><div className="text-sm font-medium mb-1">Failing status codes <span className="text-xs text-muted font-normal">click one to list only its calls</span></div><CodeTable codes={codes} onPick={setSt} /></div>
       <div>
-        <div className="text-sm font-medium mb-1">Failed requests</div>
-        <RequestsTable key={`${st}|${endpoint}`} serviceId={serviceId} window={w} range={range} status={st} endpoint={endpoint} failedOnly />
+        <div className="text-sm font-medium mb-1">Failed calls <span className="text-xs text-muted font-normal">{w ? windowLabel(w.from, w.to) : `last ${range}`} · newest first · click one for its access-log line</span></div>
+        <RequestsTable key={st} serviceId={serviceId} window={w} range={range} status={st} failedOnly />
       </div>
     </div>
   );
@@ -206,29 +192,18 @@ function FailedView({ serviceId, data, window: w, range }: { serviceId: number; 
 
 /** A chart point / peak hour clicked: one time window for everything in it. `failedOnly` (Failed calls chart): only the failed calls. */
 export function IntervalModal({ serviceId, from, to, title, failedOnly, onClose }: { serviceId: number; from: number; to: number; title?: string; failedOnly?: boolean; onClose: () => void }) {
-  const { data, isLoading } = useQuery<any>({ queryKey: ["svc-interval", serviceId, from, to, !!failedOnly], queryFn: () => api(`/api/omn-services/${serviceId}/interval?from=${from}&to=${to}${failedOnly ? "&failed=1" : ""}`) });
+  const { data, isLoading } = useQuery<any>({ queryKey: ["svc-interval", serviceId, from, to], queryFn: () => api(`/api/omn-services/${serviceId}/interval?from=${from}&to=${to}`) });
   const [status, setStatus] = useState("all");
-  const [endpoint, setEndpoint] = useState("");
   const w = data ? { from: data.from, to: data.to } : { from, to };
   const head = failedOnly ? "Failed calls" : title ?? "Requests";
   return (
     <Modal wide="xl" title={`${head} · ${windowLabel(w.from, w.to)}`} onClose={onClose}>
       {isLoading ? <Spinner /> : data && (failedOnly ? <FailedView serviceId={serviceId} data={data} window={w} /> : <div className="space-y-4">
         <SummaryGrid s={data.summary} onStatus={(s) => setStatus(s)} />
-        <div className="grid lg:grid-cols-2 gap-4">
-          <div><div className="text-sm font-medium mb-1">HTTP status codes</div><CodeTable codes={data.codes} onPick={setStatus} /></div>
-          <div>
-            <div className="text-sm font-medium mb-1">Most requested endpoints</div>
-            {!data.endpoints.length ? <div className="text-xs text-muted">None.</div> : <table className="w-full text-xs"><tbody>{data.endpoints.map((e: any) => (
-              <tr key={e.endpoint} className="hover:bg-panel2 cursor-pointer" onClick={() => setEndpoint(e.endpoint)}>
-                <td className="py-1 font-mono break-all">{e.endpoint}</td><td className="py-1 text-right tabular-nums">{num(e.total)}</td>
-                <td className="py-1 text-right tabular-nums" style={{ color: e.failed ? RED : undefined }}>{num(e.failed)} failed</td><td className="py-1 text-right">{ms(e.avg_ms)}</td>
-              </tr>))}</tbody></table>}
-          </div>
-        </div>
+        <div><div className="text-sm font-medium mb-1">HTTP status codes</div><CodeTable codes={data.codes} onPick={setStatus} /></div>
         <div>
           <div className="text-sm font-medium mb-1">Requests <span className="text-xs text-muted font-normal">{windowLabel(w.from, w.to)} — the same period as the numbers above</span></div>
-          <RequestsTable key={`${status}|${endpoint}`} serviceId={serviceId} window={w} status={status} endpoint={endpoint} />
+          <RequestsTable key={status} serviceId={serviceId} window={w} status={status} />
         </div>
       </div>)}
     </Modal>
@@ -264,7 +239,7 @@ function ApiCalls({ apis, window: w, onOpen }: { apis: { id: number; name: strin
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <span className="text-sm font-medium">API calls {windowLabel(w.from, w.to)}</span>
         {apis.length > 1 && <Segmented value={String(sel)} onChange={(v) => setSel(Number(v))} options={apis.map((a) => ({ id: String(a.id), label: `${a.name}${a.total != null ? ` (${num(a.total)})` : ""}` }))} />}
-        <button className="btn text-xs ml-auto" onClick={() => onOpen(sel)}><ExternalLink size={12} />Status codes and endpoints</button>
+        <button className="btn text-xs ml-auto" onClick={() => onOpen(sel)}><ExternalLink size={12} />Status codes</button>
       </div>
       <RequestsTable key={sel} serviceId={sel} window={w} />
     </div>
@@ -296,7 +271,7 @@ export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClos
             <div className="flex flex-wrap items-center gap-2 mb-2">
               <span className="text-sm font-medium">API calls with this process's CPU / memory at that moment</span>
               <span className="text-[11px] text-muted">expand a call: Apache's answer next to what the app logged — e.g. the app returned 200 but Apache answered 404</span>
-              {data.apis.length === 1 && <button className="btn text-xs ml-auto" onClick={() => setDrill(data.apis[0].id)}><ExternalLink size={12} />Status codes and endpoints</button>}
+              {data.apis.length === 1 && <button className="btn text-xs ml-auto" onClick={() => setDrill(data.apis[0].id)}><ExternalLink size={12} />Status codes</button>}
             </div>
             <ProcRequestsTable processId={processId} from={win.from} to={win.to} />
           </div>

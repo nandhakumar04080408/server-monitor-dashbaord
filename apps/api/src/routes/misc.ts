@@ -249,24 +249,22 @@ export async function miscRoutes(app: FastifyInstance) {
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`, args)
       : one(`UPDATE omn_services SET name=$1, kind=$2, icon=$3, server_id=$4, log_path=$5, path_regex=$6, exclude_regex=$7, empty_200_bytes=$8, latency_unit=$9,
           enabled=$10, sort_order=$11, product_id=$12, process_id=$13, log_files=$14, vhost=$15, refresh_sec=$16 WHERE id=$17 RETURNING *`, [...args, id]);
-    // which requests belong to the API changed → its collected data no longer fits: delete it and collect again from the chosen log files
-    const accessOf = (files: { path: string; type: string }[]) => files.filter((f) => f.type === "access").map((f) => f.path).sort().join("\n");
-    // an access log only ADDED (e.g. Apache now writes the site to a new file): history stays, the new file is read in;
-    // a log removed / replaced or the endpoint filter changed: what was collected no longer fits → delete and collect again
+    // which requests belong to the API changed (an access log added / removed, the endpoint filter, ...): its data is collected
+    // again — deleted, then read back from the whole history of its access logs (every rotation within the retention period)
     const oldAccess = old ? logFilesOf(old).filter((f) => f.type === "access").map((f) => f.path) : [];
     const newAccess = b.log_files.filter((f) => f.type === "access").map((f) => f.path);
-    const removed = oldAccess.filter((p) => !newAccess.includes(p)), added = newAccess.filter((p) => !oldAccess.includes(p));
-    const reset = !old || old.server_id !== b.server_id || removed.length > 0 || old.path_regex !== b.path_regex
+    const changedLogs = oldAccess.length !== newAccess.length || oldAccess.some((p) => !newAccess.includes(p));
+    const reset = !old || old.server_id !== b.server_id || changedLogs || old.path_regex !== b.path_regex
       || (old.exclude_regex ?? "") !== b.exclude_regex || (old.vhost ?? "") !== b.vhost.trim().toLowerCase() || old.latency_unit !== b.latency_unit || old.empty_200_bytes !== b.empty_200_bytes;
     const id2 = (r as any)?.id;
-    await tailers.reload(reset && id2 ? [id2] : [], !reset && added.length && id2 ? [{ id: id2, files: added }] : []);
-    void accessOf;
-    return { ...(r as any), data_reset: !!old && reset, files_added: !reset ? added : [] };
+    await tailers.reload(reset && id2 ? [id2] : []);
+    return { ...(r as any), data_reset: !!old && reset };
   };
   app.post("/api/omn-services", { preHandler: app.adminOnly }, async (req) => saveSvc(null, req.body));
   app.put<{ Params: { id: string } }>("/api/omn-services/:id", { preHandler: app.adminOnly }, async (req) => saveSvc(Number(req.params.id), req.body));
-  /** Hard refresh: write what the log reader holds in memory now (instead of at the next 15 s flush).
-   *  rebuild=true (admin): delete everything collected for the API and read it again from its log files. */
+  /** Sync now: write what the log reader has counted so far (it writes every 15 s otherwise) — nothing is deleted or re-read.
+   *  rebuild=true (admin): delete everything collected for the API and read its whole log history again (every rotation of its
+   *  access logs within the retention period); answers when done, or after 2 minutes while the rest is still being read. */
   app.post<{ Params: { id: string }; Body: { rebuild?: boolean } }>("/api/omn-services/:id/refresh", async (req, reply) => {
     const id = Number(req.params.id);
     if (!svcOf(id)) return reply.code(404).send({ error: "Not found" });
@@ -275,7 +273,7 @@ export async function miscRoutes(app: FastifyInstance) {
       await tailers.reload([id]);
       // answer once the log has been read back (at most 2 minutes), so the page refetches complete numbers
       await Promise.race([tailers.whenIdle(id), new Promise((r) => setTimeout(r, 120000))]);
-      return { ok: true, rebuilt: true, at: Date.now() };
+      return { ok: true, rebuilt: true, at: Date.now(), collecting: tailers.collecting(id) };
     }
     await tailers.flushNow();
     return { ok: true, at: Date.now() };
@@ -343,27 +341,24 @@ export async function miscRoutes(app: FastifyInstance) {
     const zero = (t: number) => ({ t, total: 0, ok: 0, err_4xx: 0, err_5xx: 0, empty_200: 0, avg_ms: null, p95_ms: null, max_ms: null, lat_n: 0 });
     // no zeros before the API existed — but requests read back from the log can be older than the API: start at the earliest data
     const created = Math.min(Number(svc.created_at) || 0, rows.length ? Number(rows[0].t) : Infinity);
-    return { from: w.from * 1000, to: w.to * 1000, bin: B * 1000, summary: windowSummary([id], w.from, w.to + 60), points: fillSeries(rows, w, zero, created) };
+    // collecting: the API's log history is being read (after "Re-read logs", a changed log file, or a start-up repair) — numbers still filling in
+    return { from: w.from * 1000, to: w.to * 1000, bin: B * 1000, summary: windowSummary([id], w.from, w.to + 60), points: fillSeries(rows, w, zero, created),
+      collecting: tailers.collecting(id) };
   });
 
   /** Exact request count per HTTP status code + totals for the window (the "Requests" tile). */
   app.get<{ Params: { id: string }; Querystring: RangeQ & { failed?: string } }>("/api/omn-services/:id/status-codes", async (req) => {
     const id = Number(req.params.id), w = windowOf(req.query, 60);
-    return { from: w.from * 1000, to: w.to * 1000, summary: windowSummary([id], w.from, w.to + 60), codes: statusCodes([id], w.from, w.to + 60),
-      // the failed calls view lists the endpoints with failures
-      ...(req.query.failed === "1" ? { endpoints: endpointTable([id], w.from, w.to + 60, { limit: 10, sort: "failed" }).rows.filter((e: any) => e.failed > 0) } : {}) };
+    return { from: w.from * 1000, to: w.to * 1000, summary: windowSummary([id], w.from, w.to + 60), codes: statusCodes([id], w.from, w.to + 60) };
   });
 
-  /** One chart point / minute / hour clicked: everything about that interval. */
-  /** `failed=1`: the failed calls view — endpoints ranked by their failures (only those with failures). */
-  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string; failed?: string } }>("/api/omn-services/:id/interval", async (req, reply) => {
+  /** One chart point / hour clicked: the totals and status codes of that interval (whole minutes, the same window as its request list). */
+  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string } }>("/api/omn-services/:id/interval", async (req, reply) => {
     const id = Number(req.params.id);
     const from = Math.floor(Number(req.query.from) / 1000), to = Math.floor(Number(req.query.to) / 1000);
     if (!from || !to || to <= from) return reply.code(400).send({ error: "from and to are required" });
     const af = Math.floor(from / 60) * 60, at = Math.max(af + 60, Math.ceil(to / 60) * 60);
-    const failed = req.query.failed === "1";
-    const endpoints = endpointTable([id], af, at, { limit: 10, sort: failed ? "failed" : undefined }).rows.filter((e: any) => !failed || e.failed > 0);
-    return { from: af * 1000, to: at * 1000, summary: windowSummary([id], af, at), codes: statusCodes([id], af, at), endpoints };
+    return { from: af * 1000, to: at * 1000, summary: windowSummary([id], af, at), codes: statusCodes([id], af, at) };
   });
 
   /** Individual requests (paginated): status class or exact code, endpoint, method, path text, any window. */

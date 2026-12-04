@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import bcrypt from "bcryptjs";
 import { config } from "../config.js";
-import { normalizeEndpoint } from "../omn/endpoint.js";
+import { normalizeEndpoint, emptyHist, mergeHist, histPercentile } from "../omn/endpoint.js";
 
 mkdirSync(dirname(config.dbPath), { recursive: true });
 export const db = new Database(config.dbPath);
@@ -24,6 +24,21 @@ if ((db.pragma("page_count", { simple: true }) as number) <= 1) db.pragma("auto_
 export const nowS = () => Math.floor(Date.now() / 1000);
 // usable from SQL (migrations, queries): normalize_ep('/v1/users/12?x') → '/v1/users/:id'
 db.function("normalize_ep", { deterministic: true }, (p: unknown) => normalizeEndpoint(String(p ?? "/")));
+// response-time histograms (JSON arrays) of one minute added together: hist_add('[1,2]', '[0,1]') → '[1,3]' (NULL = none)
+db.function("hist_add", { deterministic: true }, (a: unknown, b: unknown) => {
+  if (a == null && b == null) return null;
+  const h = emptyHist();
+  mergeHist(h, a); mergeHist(h, b);
+  return JSON.stringify(h);
+});
+// 95th percentile of a minute's histogram (used when a minute was written in more than one part)
+db.function("hist_p95", { deterministic: true }, (h: unknown, max: unknown) => {
+  if (h == null) return null;
+  const x = emptyHist();
+  mergeHist(x, h);
+  const v = histPercentile(x, 0.95, max == null ? null : Number(max), 1).value;
+  return v == null ? null : Math.round(v);
+});
 
 // --- Row mapping: SQLite stores booleans as 0/1, JSON as TEXT, times as unix seconds ---
 const BOOL = new Set(["monitored", "enabled", "monitor_pm2", "monitor_tmux", "monitor_systemd", "notify_push", "has_secret", "has_sudo_password", "has_capture", "show_network", "systemd_show_all", "hidden", "is_system", "is_primary", "last_admin", "sampled"]);
@@ -126,7 +141,8 @@ export const retentionHooks: (() => void)[] = [];
 /** Retention: raw samples RAW_RETENTION_HOURS, everything else RETENTION_DAYS.
  *  Deletes walk the clustered primary keys per entity (index range scans), then free pages are returned. */
 export function retention(days: number, rawHours = config.rawRetentionHours) {
-  const cutoff = nowS() - days * 86400;
+  // on a whole hour: a minute's counts, its request rows and its hour of client IPs are always deleted together
+  const cutoff = Math.floor((nowS() - days * 86400) / 3600) * 3600;
   const rawCutoff = nowS() - rawHours * 3600;
   const deleted = {
     server_metrics: run("DELETE FROM server_metrics WHERE server_id IN (SELECT id FROM servers) AND ts < $1", [rawCutoff]).changes,

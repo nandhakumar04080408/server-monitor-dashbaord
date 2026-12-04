@@ -48,6 +48,8 @@ export const config = {
   // request rows kept per API per minute (all requests are always counted)
   failedSamplePerMin: Math.max(0, envNum("FAILED_SAMPLE_PER_MIN", 100)),
   okSamplePerMin: Math.max(0, envNum("OK_SAMPLE_PER_MIN", 60)),
+  // lines of the whole access log read back for the web-server view when a log is first watched; an API always reads its whole
+  // log history (every rotation within RETENTION_DAYS) — 0 turns all reading back off
   backfillLines: Math.max(0, envNum("BACKFILL_LINES", 50000)),
   webDist: process.env.WEB_DIST ?? resolve(process.cwd(), "../web/dist"),
   logLevel: process.env.LOG_LEVEL ?? "info",
