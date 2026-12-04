@@ -57,6 +57,23 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
   seriesRef.current = visible;
   const showLegend = legend ?? series.length > 1;
 
+  // fit the time axis to the data: when monitoring began after the start of the range, start just before the first value
+  const fitMin = useMemo(() => {
+    if (xMin == null) return xMin;
+    let first = Infinity, step = Infinity;
+    for (const s of series) {
+      for (let i = 0; i < s.data.length; i++) {
+        const [t, v] = s.data[i];
+        if (i > 0) step = Math.min(step, Number(t) - Number(s.data[i - 1][0]));
+        if (v != null && v !== 0) { first = Math.min(first, Number(t)); break; }
+      }
+    }
+    if (!Number.isFinite(first)) return xMin;
+    const end = xMax ?? Date.now();
+    const pad = Math.max(Number.isFinite(step) ? step : 0, (end - first) * 0.05);
+    return first - pad > xMin + (end - xMin) * 0.1 ? first - pad : xMin;
+  }, [series, xMin, xMax]);
+
   const option = useMemo(() => {
     const axis = css("--chart-axis"), grid = css("--chart-grid"), surface = css("--chart-surface");
     const fmt = valueFormat ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
@@ -82,7 +99,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
             + (onPick ? `<div style="font-size:10px;opacity:.7;margin-top:4px">Click for details</div>` : "");
         },
       },
-      xAxis: { type: "time", min: xMin, max: xMax, axisLine: { lineStyle: { color: grid } }, axisLabel: { color: axis, fontSize: 11, hideOverlap: true }, splitLine: { show: false } },
+      xAxis: { type: "time", min: fitMin, max: xMax, axisLine: { lineStyle: { color: grid } }, axisLabel: { color: axis, fontSize: 11, hideOverlap: true }, splitLine: { show: false } },
       yAxis: { type: "value", min: 0, max: yMax, minInterval: valueFormat && !unit ? 1 : undefined, axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmt(v) }, splitLine: { lineStyle: { color: grid } } },
       series: series.map((s, i) => ({
         name: s.name, type: s.type ?? "line", stack: s.stack, data: s.data,
@@ -104,7 +121,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         } : undefined,
       })),
     };
-  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, xMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
+  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
 
   // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
   const onReady = useCallback((chart: any) => {

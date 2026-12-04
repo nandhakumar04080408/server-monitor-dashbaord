@@ -229,7 +229,7 @@ type ProcPage = Paged<Proc> & { counts: { all: number; monitored: number; proble
 function ProcessTable({ server, kind, focus }: { server: Server; kind: "pm2" | "tmux" | "systemd"; focus?: { id: number; name: string } | null }) {
   const qc = useQueryClient();
   const [view, setView] = useState<"all" | "monitored" | "problems" | "hidden">(kind === "systemd" ? "monitored" : "all");
-  const [q, setQ] = useState(focus?.name ?? "");
+  const [q, setQ] = useState("");
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [view, q, kind]);
   // server-side pagination: 10 per page, the filter and search apply to the whole list
@@ -240,13 +240,21 @@ function ProcessTable({ server, kind, focus }: { server: Server; kind: "pm2" | "
   });
   const [logs, setLogs] = useState<{ p: Proc; tab: "live" | "search" } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(focus?.id ?? null);
-  // a process opened from elsewhere: search for it (so it is on this page), expand it and scroll to it
+  // a process opened from elsewhere: go to the page of the list that holds it (search box stays empty), expand it, scroll to it
   useEffect(() => {
     if (!focus) return;
-    setQ(focus.name); setExpanded(focus.id);
-    if (kind === "systemd") setView("monitored");
-    const t = setTimeout(() => document.getElementById(`proc-${focus.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 900);
-    return () => clearTimeout(t);
+    let cancelled = false;
+    const v = kind === "systemd" ? "monitored" : "all";
+    setView(v); setQ(""); setExpanded(focus.id);
+    (async () => {
+      const r: any = await api(`/api/servers/${server.id}/processes?kind=${kind}&view=${v}&page=1&pageSize=100`).catch(() => null);
+      if (cancelled) return;
+      const idx = (r?.rows ?? []).findIndex((x: any) => x.id === focus.id);
+      if (idx >= 0) setTimeout(() => setPage(Math.floor(idx / 10) + 1), 0);   // after the filter reset above
+      else setQ(focus.name);   // beyond the first 100: fall back to finding it by name
+      setTimeout(() => document.getElementById(`proc-${focus.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 900);
+    })();
+    return () => { cancelled = true; };
   }, [focus?.id]); // eslint-disable-line
   const rows = data?.rows ?? [];
   const toggle = useMutation({

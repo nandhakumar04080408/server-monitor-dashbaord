@@ -24,8 +24,16 @@ function secret(name: string, devValue: string): string {
   return devValue;
 }
 
+/** A number from the environment: the leading number of the value ("100 # comment" → 100), else the default.
+ *  .env loaders differ on inline comments — a value like "100 # full details" must never turn into NaN. */
+export function envNum(name: string, def: number): number {
+  const m = String(process.env[name] ?? "").trim().match(/^-?\d+(\.\d+)?/);
+  const n = m ? Number(m[0]) : NaN;
+  return Number.isFinite(n) ? n : def;
+}
+
 export const config = {
-  port: Number(process.env.PORT ?? 8090),
+  port: envNum("PORT", 8090),
   host: process.env.HOST ?? "0.0.0.0",
   basePath: (process.env.BASE_PATH ?? "").replace(/\/$/, ""),
   // single SQLite file (WAL mode). Keep it on a local disk, not a network share.
@@ -35,8 +43,12 @@ export const config = {
   jwtSecret: secret("JWT_SECRET", "dev-only-jwt-secret-change-me"),
   adminUser: process.env.ADMIN_USER ?? "admin",
   adminPassword: process.env.ADMIN_PASSWORD ?? "admin123",
-  retentionDays: Number(process.env.RETENTION_DAYS ?? 7),          // rollups, OMN stats, failed requests, alerts
-  rawRetentionHours: Number(process.env.RAW_RETENTION_HOURS ?? 48),  // 10 s server / 60 s process samples
+  retentionDays: envNum("RETENTION_DAYS", 7),            // rollups, OMN stats, failed requests, alerts
+  rawRetentionHours: envNum("RAW_RETENTION_HOURS", 48),  // 10 s server / 60 s process samples
+  // request rows kept per API per minute (all requests are always counted)
+  failedSamplePerMin: Math.max(0, envNum("FAILED_SAMPLE_PER_MIN", 100)),
+  okSamplePerMin: Math.max(0, envNum("OK_SAMPLE_PER_MIN", 60)),
+  backfillLines: Math.max(0, envNum("BACKFILL_LINES", 50000)),
   webDist: process.env.WEB_DIST ?? resolve(process.cwd(), "../web/dist"),
   logLevel: process.env.LOG_LEVEL ?? "info",
 };

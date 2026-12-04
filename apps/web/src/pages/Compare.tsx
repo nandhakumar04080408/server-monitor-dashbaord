@@ -260,7 +260,8 @@ function RequestLogMatch({ serviceId }: { serviceId: number }) {
     return out;
   };
   const reqs: any[] = (data?.requests ?? []).filter((r: any) => !failedOnly || r.status >= 400);
-  const matched = useMemo(() => reqs.map((r) => ({ r, near: linesNear(r.ts) })), [data, failedOnly]); // eslint-disable-line
+  // newest request first (the timeline below stays in time order, like a log)
+  const matched = useMemo(() => reqs.map((r) => ({ r, near: linesNear(r.ts) })).reverse(), [data, failedOnly]); // eslint-disable-line
   const unseen = matched.filter((m) => !m.near.length).length;
   const timeline = useMemo(() => {
     const ev = [...reqs.map((r) => ({ t: r.ts, kind: "req" as const, r })), ...lines.map((l) => ({ t: l.t, kind: "log" as const, l }))];

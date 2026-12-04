@@ -13,7 +13,7 @@ type St = "active" | "open" | "acknowledged" | "resolved" | "dismissed" | "all";
 /** Alert history: the same alerts table as the top bar, side pane and Overview — only the filter differs. */
 export default function AlertsPage() {
   const [sp, setSp] = useSearchParams();
-  const [status, setStatus] = useState<St>((sp.get("status") as St) ?? "active");
+  const [status, setStatus] = useState<St>(sp.get("status") === "open" ? "active" : (sp.get("status") as St) ?? "active");
   const [cat, setCat] = useState("all");
   const [sev, setSev] = useState("");
   const [page, setPage] = useState(1);
@@ -40,7 +40,7 @@ export default function AlertsPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end gap-2">
-        <div><h1 className="text-2xl font-semibold">Alerts</h1><p className="text-sm text-muted">Every stop, crash, restart, limit crossing and API problem — with the logs captured at that moment. Active = new + acknowledged.</p></div>
+        <div><h1 className="text-2xl font-semibold">Alerts</h1><p className="text-sm text-muted">Every stop, crash, restart, limit crossing and API problem — with the logs captured at that moment. Active = not acknowledged yet; acknowledging moves an alert to the Acknowledged tab (it comes back if the problem happens again).</p></div>
         {isAdmin() && n("open") > 0 && <button className="btn ml-auto" onClick={() => ackAll.mutate()}><CheckCheck size={14} />Acknowledge all new ({n("open")})</button>}
       </div>
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
@@ -53,7 +53,7 @@ export default function AlertsPage() {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Segmented value={status} onChange={(v) => { setStatus(v); setSp((p) => { p.set("status", v); return p; }, { replace: true }); }} options={[
-          { id: "active", label: `Active (${n("open") + n("acknowledged")})` }, { id: "open", label: `New (${n("open")})` },
+          { id: "active", label: `Active (${n("open")})` },
           { id: "acknowledged", label: `Acknowledged (${n("acknowledged")})` }, { id: "resolved", label: `Resolved (${n("resolved")})` },
           { id: "dismissed", label: `Dismissed (${n("dismissed")})` }, { id: "all", label: "All" },
         ]} />

@@ -64,7 +64,7 @@ export default function Overview() {
         <KpiCard label="Healthy servers" value={healthy.length} total={servers.length} color="#0aac23" onClick={() => setKpi("healthy")} />
         <KpiCard label="Needs inspection" value={warn.length} color="#fbb315" sub={`CPU / RAM / disk ≥ ${data.levels?.warning ?? 85}%`} onClick={() => setKpi("busy")} />
         <KpiCard label="Critical" value={bad.length} color="#dc3c3d" sub={bad.length ? `${bad.filter((s) => st(s) === "offline").length} offline · ${bad.filter((s) => st(s) === "critical").length} with a process down` : "no process down"} onClick={() => setKpi("attention")} />
-        <KpiCard label="Active alerts" value={alerts.length} color={alerts.length ? "#dc3c3d" : undefined} sub={alerts.length ? `${alerts.filter((a) => a.status === "open").length} new · ${alerts.filter((a) => a.status === "acknowledged").length} acknowledged` : "all quiet"} onClick={() => setKpi("alerts")} />
+        <KpiCard label="Active alerts" value={alerts.length} color={alerts.length ? "#dc3c3d" : undefined} sub={alerts.length ? "not acknowledged yet" : "all quiet"} onClick={() => setKpi("alerts")} />
       </div>
 
       <div className="grid 2xl:grid-cols-[1fr_340px] lg:grid-cols-[1fr_300px] gap-6 items-start">

@@ -4,7 +4,7 @@ import bcrypt from "bcryptjs";
 import { q, one, nowS, dbStats } from "../db/index.js";
 import { encrypt } from "../crypto.js";
 import { tailers, logFilesOf, maskSecrets, apiMatcher, parseAccessLine } from "../omn/tailer.js";
-import { loadRules, ACTIVE } from "../alerts/engine.js";
+import { loadRules, ACTIVE, SHOWN } from "../alerts/engine.js";
 import { config } from "../config.js";
 import { sendPush, getServiceAccount } from "../notify/fcm.js";
 import { manager } from "../monitor/manager.js";
@@ -200,10 +200,10 @@ export async function miscRoutes(app: FastifyInstance) {
   app.get("/api/overview", async () => {
     const groups = await q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id) AS server_count FROM server_groups g ORDER BY sort_order, name`);
     const servers = await q(`SELECT s.id, s.group_id, s.name, s.host, s.status, s.last_seen, s.last_error, s.enabled, s.info,
-        (SELECT count(*) FROM alerts a WHERE a.server_id = s.id AND a.status IN ${ACTIVE}) AS active_alerts
+        (SELECT count(*) FROM alerts a WHERE a.server_id = s.id AND a.status IN ${SHOWN}) AS active_alerts
       FROM servers s ORDER BY s.name`);
     const alertCounts = await q<{ category: string; severity: string; n: number }>(
-      `SELECT category, severity, count(*) AS n FROM alerts WHERE status IN ${ACTIVE} GROUP BY 1,2`);
+      `SELECT category, severity, count(*) AS n FROM alerts WHERE status IN ${SHOWN} GROUP BY 1,2`);
     const withLive = servers.map((s: any) => ({ ...s, live: manager.get(s.id)?.live ?? null }));
     const st = (s: any) => (s.enabled === false ? "unknown" : s.live?.status ?? s.status);
     const by = (x: string) => withLive.filter((s: any) => st(s) === x).length;
@@ -369,7 +369,7 @@ export async function miscRoutes(app: FastifyInstance) {
       const to = req.query.from ? w.to : w.to + 60;
       const r = requestPage(id, svc.empty_200_bytes, { from: w.from, to }, req.query, Number(req.query.page) || 1, Math.min(100, Number(req.query.pageSize) || 10));
       return { ...r, from: w.from * 1000, to: to * 1000,
-        sampling: { failed_per_min: Number(process.env.FAILED_SAMPLE_PER_MIN ?? 100), ok_per_min: Number(process.env.OK_SAMPLE_PER_MIN ?? 60) } };
+        sampling: { failed_per_min: config.failedSamplePerMin, ok_per_min: config.okSamplePerMin } };
     });
   /** Legacy (failed calls log) → requests with a failure status. */
   app.get<{ Params: { id: string }; Querystring: { page?: string; reason?: string; endpoint?: string; range?: string } }>("/api/omn-services/:id/failed", async (req) => {
@@ -407,7 +407,8 @@ export async function miscRoutes(app: FastifyInstance) {
       [svc.server_id, JSON.stringify(logFilesOf(svc))]).map((r) => r.id).join(",") || "NULL";
     const top = q<{ ep_id: number; endpoint: string; max_ms: number }>(`SELECT s.ep_id, e.endpoint, max(s.max_ms) AS max_ms FROM api_endpoint_stats s JOIN api_endpoints e ON e.id = s.ep_id
       WHERE s.service_id=$1 AND s.bucket >= $2 AND s.bucket <= $3 AND s.max_ms IS NOT NULL GROUP BY s.ep_id ORDER BY max_ms DESC LIMIT 8`, [id, lo, w.to]);
-    const apiPts = fillSeries(q<any>(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total FROM api_stats WHERE service_id=$1 AND bucket >= $2 AND bucket <= $3 GROUP BY 1`, [id, lo, w.to]), w, (t) => ({ t, total: 0 }));
+    // the whole API per slot: requests + its slowest request (one line)
+    const apiPts = fillSeries(q<any>(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total, max(max_ms) AS max_ms FROM api_stats WHERE service_id=$1 AND bucket >= $2 AND bucket <= $3 GROUP BY 1`, [id, lo, w.to]), w, (t) => ({ t, total: 0, max_ms: null }));
     const srvPts = fillSeries(q<any>(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total FROM access_log_stats WHERE log_id IN (${logIds}) AND bucket >= $1 AND bucket <= $2 GROUP BY 1`, [lo, w.to]), w, (t) => ({ t, total: 0 }));
     const minuteTotal = (sql: string, args: unknown[]) => Number(one<{ n: number }>(sql, args)?.n ?? 0);
     const endpoints = top.map((e) => {
@@ -511,10 +512,10 @@ export async function miscRoutes(app: FastifyInstance) {
   });
 
   // ---------------- alerts ----------------
-  /** status: active (open + acknowledged) | open | acknowledged | resolved | dismissed | all. With `page`: {rows,total,page,pageSize}. */
+  /** status: active (= open: not acknowledged yet) | open | acknowledged | resolved | dismissed | all. With `page`: {rows,total,page,pageSize}. */
   app.get<{ Querystring: { status?: string; category?: string; serverId?: string; processId?: string; serviceId?: string; severity?: string; limit?: string; page?: string; pageSize?: string } }>("/api/alerts", async (req) => {
     const st = req.query.status ?? "active";
-    const where = `WHERE ($1='all' OR ($1='active' AND a.status IN ${ACTIVE}) OR a.status=$1)
+    const where = `WHERE ($1='all' OR ($1='active' AND a.status IN ${SHOWN}) OR a.status=$1)
         AND ($2 IS NULL OR a.category=$2) AND ($3 IS NULL OR a.server_id=$3) AND ($4 IS NULL OR a.process_id=$4) AND ($5 IS NULL OR a.service_id=$5) AND ($6 IS NULL OR a.severity=$6)`;
     const args = [st, req.query.category ?? null, req.query.serverId ? Number(req.query.serverId) : null, req.query.processId ? Number(req.query.processId) : null,
       req.query.serviceId ? Number(req.query.serviceId) : null, req.query.severity ?? null];
@@ -531,7 +532,7 @@ export async function miscRoutes(app: FastifyInstance) {
   /** Counts for the Alert history cards — the same source as the lists. */
   app.get<{ Querystring: { status?: string } }>("/api/alerts/counts", async (req) => {
     const st = req.query.status ?? "active";
-    const w = `WHERE ($1='all' OR ($1='active' AND status IN ${ACTIVE}) OR status=$1)`;
+    const w = `WHERE ($1='all' OR ($1='active' AND status IN ${SHOWN}) OR status=$1)`;
     return {
       byCategory: q(`SELECT category, count(*) AS n FROM alerts ${w} GROUP BY category`, [st]),
       byStatus: q("SELECT status, count(*) AS n FROM alerts GROUP BY status"),
@@ -565,7 +566,7 @@ export async function miscRoutes(app: FastifyInstance) {
                         WHEN 'process' THEN (SELECT p.display_name || ' @ ' || s.name FROM processes p JOIN servers s ON s.id=p.server_id WHERE p.id=r.scope_id)
                         WHEN 'service' THEN (SELECT name FROM omn_services WHERE id=r.scope_id) END AS scope_name,
       CASE WHEN r.scope_type='process' THEN (SELECT server_id FROM processes WHERE id=r.scope_id) END AS scope_server_id,
-      (SELECT count(*) FROM alerts a WHERE a.rule_id = r.id AND a.status IN ${ACTIVE}) AS active_alerts
+      (SELECT count(*) FROM alerts a WHERE a.rule_id = r.id AND a.status IN ${SHOWN}) AS active_alerts
     FROM alert_rules r ORDER BY r.is_system DESC, r.metric, r.scope_type, r.threshold`));
   const saveRule = async (id: number | null, raw: unknown, reply: any) => {
     const b = ruleBody.parse(raw);

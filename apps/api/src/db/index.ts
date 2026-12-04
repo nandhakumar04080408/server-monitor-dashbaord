@@ -22,7 +22,7 @@ db.pragma("wal_autocheckpoint = 2000");
 if ((db.pragma("page_count", { simple: true }) as number) <= 1) db.pragma("auto_vacuum = INCREMENTAL");
 
 export const nowS = () => Math.floor(Date.now() / 1000);
-// usable from SQL (migrations, queries): normalize_ep('/v1/users/12?x') → '/v1/users/:n'
+// usable from SQL (migrations, queries): normalize_ep('/v1/users/12?x') → '/v1/users/:id'
 db.function("normalize_ep", { deterministic: true }, (p: unknown) => normalizeEndpoint(String(p ?? "/")));
 
 // --- Row mapping: SQLite stores booleans as 0/1, JSON as TEXT, times as unix seconds ---

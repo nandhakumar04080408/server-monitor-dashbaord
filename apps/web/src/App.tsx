@@ -52,7 +52,7 @@ function Shell() {
   const [dark, setDark] = useState(document.documentElement.classList.contains("dark"));
   const connected = useConnected();
   const { data: alerts = [] } = useActiveAlerts();
-  const openCount = alerts.length; // active = open + acknowledged, same number everywhere
+  const openCount = alerts.length; // active = not acknowledged yet, same number everywhere
   const navigate = useNavigate();
   const user = currentUser();
   const [toasts, setToasts] = useState<Alert[]>([]);

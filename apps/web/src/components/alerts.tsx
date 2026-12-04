@@ -18,7 +18,7 @@ export const CATEGORIES: Record<string, { label: string; Icon: any; plain: strin
   offline: { label: "Offline", Icon: WifiOff, plain: "Server not reachable" },
 };
 
-/** The one source of "active alerts" (open + acknowledged) — top bar, side pane, Overview, server cards all read this. */
+/** The one source of "active alerts" (not acknowledged yet — acknowledging clears them) — top bar, side pane, Overview, server cards all read this. */
 export function useActiveAlerts() {
   return useQuery<Alert[]>({ queryKey: ["alerts", "active"], queryFn: () => api("/api/alerts?status=active&limit=500"), refetchInterval: 30000 });
 }
@@ -51,14 +51,14 @@ export function AlertsPane({ onClose }: { onClose: () => void }) {
   const counts = Object.fromEntries(Object.keys(CATEGORIES).map((c) => [c, alerts.filter((a) => a.category === c).length]));
   const list = alerts.filter((a) => cat === "all" || a.category === cat);
   const activeCount = alerts.length;
-  const openCount = alerts.filter((a) => a.status === "open").length;
+  const openCount = activeCount;
 
   return (
     <aside className="w-[360px] shrink-0 border-l border-line bg-panel flex flex-col h-full">
       <div className="px-4 py-3 border-b border-line flex items-center gap-2">
         <BellRing size={16} className={activeCount ? "text-crit" : "text-muted"} />
         <div className="font-semibold">Active alerts</div>
-        <span className="text-xs text-muted">{activeCount ? `${activeCount}${openCount < activeCount ? ` · ${activeCount - openCount} acknowledged` : ""}` : "all quiet"}</span>
+        <span className="text-xs text-muted">{activeCount ? `${activeCount} to look at` : "all quiet"}</span>
         <div className="ml-auto flex gap-1">
           {openCount > 0 && <button className="btn text-xs px-2 py-1" onClick={() => ackAll.mutate()} title="Mark all as seen"><CheckCheck size={13} /> Ack all</button>}
           <button className="text-muted hover:text-ink p-1" onClick={onClose}><X size={16} /></button>
@@ -69,7 +69,7 @@ export function AlertsPane({ onClose }: { onClose: () => void }) {
         {Object.entries(CATEGORIES).map(([k, c]) => <Chip key={k} active={cat === k} onClick={() => setCat(k)} label={c.label} count={counts[k]} Icon={c.Icon} />)}
       </div>
       <div className="flex-1 overflow-y-auto">
-        {!list.length && <Empty icon={CheckCheck} title="No active alerts">When something stops, fails, restarts or crosses a limit it shows up here instantly.</Empty>}
+        {!list.length && <Empty icon={CheckCheck} title="No active alerts">When something stops, fails, restarts or crosses a limit it shows up here instantly. Acknowledged alerts move to the history.</Empty>}
         {list.map((a) => <AlertRow key={a.id} a={a} onOpen={() => setOpen(a)} onAck={() => ack.mutate(a.id)} />)}
       </div>
       <Link to="/alerts" className="px-4 py-2 text-xs text-accent border-t border-line hover:underline">Full alert history →</Link>

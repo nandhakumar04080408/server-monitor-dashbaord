@@ -1,3 +1,4 @@
+import { config } from "../config.js";
 import { q, one, run, tx, retentionHooks } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import type { Transport, RemoteStream } from "../ssh/transport.js";
@@ -17,8 +18,8 @@ export interface Svc {
  *  individual request rows are kept for drill-down: every failure up to FAILED_SAMPLE_PER_MIN and successes
  *  up to OK_SAMPLE_PER_MIN per API per minute — bounded DB size even under traffic or error storms. */
 let seq = Date.now() % 1_000_000;
-const KEEP_FAILED_PER_MIN = Number(process.env.FAILED_SAMPLE_PER_MIN ?? 100);
-const KEEP_OK_PER_MIN = Number(process.env.OK_SAMPLE_PER_MIN ?? 60);
+const KEEP_FAILED_PER_MIN = config.failedSamplePerMin;
+const KEEP_OK_PER_MIN = config.okSamplePerMin;
 const MAX_ENDPOINTS_PER_MIN = 300;
 
 // Apache combined (+ optional %D) / Nginx combined (+ optional $request_time); optional leading "vhost:port" (vhost_combined)
@@ -140,7 +141,7 @@ function mergeClients(dst: Map<string, Cl>, src: Map<string, Cl>) {
   }
 }
 
-const BACKFILL_LINES = Math.max(0, Number(process.env.BACKFILL_LINES ?? 50000));
+const BACKFILL_LINES = config.backfillLines;
 const newBucket = (): Bucket => ({ total: 0, ok: 0, e4: 0, e5: 0, empty: 0, lat: [], latSum: 0, latN: 0, max: 0, hist: emptyHist(), keptFail: 0, keptOk: 0, codes: new Map(), eps: new Map() });
 
 /** One `tail -F` per (server, access log file); every line is counted for the whole log and dispatched to the APIs it belongs to. */

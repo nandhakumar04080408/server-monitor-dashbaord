@@ -2,6 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { q, one, nowS } from "../db/index.js";
 import { encrypt } from "../crypto.js";
+import { config } from "../config.js";
 import { manager } from "../monitor/manager.js";
 import { Transport } from "../ssh/transport.js";
 import { tailers, logFilesOf, parseAccessLine } from "../omn/tailer.js";
@@ -398,7 +399,7 @@ export async function serverRoutes(app: FastifyInstance) {
       const rows = q(`SELECT f.log_id, l.path AS log_file, f.ts, f.seq, f.status, ${methodSql("f.method")} AS method, f.path, f.vhost, f.client_ip, f.bytes
         ${from} ORDER BY f.ts DESC, f.seq DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, args);
       const codes = q(`SELECT f.status, count(*) AS n ${from} GROUP BY f.status ORDER BY n DESC`, args);
-      return { rows, total, page, pageSize, codes, from: w.from * 1000, to: w.to * 1000, sampling: { failed_per_min: Number(process.env.FAILED_SAMPLE_PER_MIN ?? 100) } };
+      return { rows, total, page, pageSize, codes, from: w.from * 1000, to: w.to * 1000, sampling: { failed_per_min: config.failedSamplePerMin } };
     });
 
   /** The raw line of one server-level failed request (5 lines before / 10 after, unfiltered: it is the whole web server's log). */
@@ -420,7 +421,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state,
                 first_seen, last_seen, (last_capture IS NOT NULL) AS has_capture,
                 (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id) AS apis,
-                (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status IN ('open','acknowledged')) AS active_alerts
+                (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status = 'open') AS active_alerts
               FROM processes WHERE server_id=$1 AND ($2 IS NULL OR kind=$2)
               ORDER BY hidden, monitored DESC, (status IN ('failed','stopped','missing')) DESC, display_name`,
       [sid, req.query.kind ?? null]);

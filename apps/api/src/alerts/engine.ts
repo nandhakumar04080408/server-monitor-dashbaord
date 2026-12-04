@@ -8,7 +8,11 @@ export interface Rule {
   endpoint?: string; description?: string; is_system?: boolean;
 }
 /** Alerts in these states count as "active" everywhere (top bar, overview, server cards, alert pane). */
+/** Not finished yet (open or acknowledged): de-duplication, resolve and dismiss work on these. */
 export const ACTIVE = "('open','acknowledged')";
+/** What every "active alerts" count and list shows: only alerts nobody has acknowledged yet.
+ *  Acknowledging takes an alert out of them; a new occurrence re-opens it (see raise). */
+export const SHOWN = "('open')";
 export interface ServerRef { id: number; name: string; group_id: number | null }
 export interface ProcRef { id: number; kind: string; display_name: string; space: string; monitored: boolean }
 
