@@ -3,7 +3,7 @@ import { q, one } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import { shQuote } from "../ssh/transport.js";
 import { parseAccessLine, maskSecrets, apiMatcher, logFilesOf } from "../omn/tailer.js";
-import { normalizeEndpoint } from "../omn/endpoint.js";
+import { normalizeEndpoint, methodSql } from "../omn/endpoint.js";
 import { windowOf } from "./range.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
@@ -165,6 +165,74 @@ export async function trafficRoutes(app: FastifyInstance) {
 
   /** The response side of a request: the access log only has status / size / time, so show what the API's own process
    *  (PM2 app logs, systemd journal) wrote around that second — apps often log the response there. */
+  /** Requests of an API in a window next to what its process logged in that window (PM2 out / err logs, systemd journal):
+   *  one grep per log file for the minutes of the window (local time and UTC) — the page pairs every request with the app's
+   *  lines within a few seconds of it. Window: at most 60 minutes. */
+  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string } }>("/api/omn-services/:id/correlate", async (req, reply) => {
+    const svc = one<any>("SELECT * FROM omn_services WHERE id=$1", [Number(req.params.id)]);
+    if (!svc) return reply.code(404).send({ error: "Not found" });
+    let from = Math.floor(Number(req.query.from) / 60000) * 60000, to = Math.ceil(Number(req.query.to) / 60000) * 60000;
+    if (!from || !to || to <= from) return reply.code(400).send({ error: "from and to are required" });
+    const limited = to - from > 3600e3;
+    if (limited) from = to - 3600e3;
+    const requests = q<any>(`SELECT r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint, r.client_ip, r.duration_ms, r.bytes
+      FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id WHERE r.service_id=$1 AND r.ts >= $2 AND r.ts < $3 ORDER BY r.ts, r.seq LIMIT 1000`,
+      [svc.id, Math.floor(from / 1000), Math.floor(to / 1000)]);
+    const base = { from, to, limited, requests, requests_truncated: requests.length >= 1000 };
+    const p = svc.process_id ? one<any>("SELECT id, kind, key, display_name, state FROM processes WHERE id=$1", [svc.process_id]) : null;
+    if (!p) return { ...base, process: null, lines: [], note: "No process is mapped to this API (Edit API → Runs on), so only Apache's side is shown." };
+    const proc = { id: p.id, name: p.display_name, kind: p.kind };
+    if (p.kind === "tmux") return { ...base, process: proc, lines: [], note: "tmux screens carry no timestamps, so their lines cannot be placed in time." };
+    const agent = manager.get(svc.server_id);
+    if (!agent) return reply.code(409).send({ error: "Server is not connected" });
+    const lines: { t: number; src: string; text: string }[] = [];
+    let truncated = false;
+    if (p.kind === "systemd") {
+      const r = await agent.exec(`journalctl -u ${shQuote(p.key)} --since @${Math.floor(from / 1000)} --until @${Math.floor(to / 1000)} -o short-iso --no-pager 2>&1 | tail -n 5000 | cut -c1-2000`, 30000);
+      for (const l of r.stdout.split("\n")) {
+        const m = l.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:?\d{2}|Z))/);
+        if (m) lines.push({ t: Date.parse(m[1]), src: "journal", text: maskSecrets(l) });
+      }
+      truncated = lines.length >= 5000;
+    } else {
+      const st = typeof p.state === "string" ? JSON.parse(p.state || "{}") : (p.state ?? {});
+      const files = ([["out", st.out_log], ["err", st.err_log]] as [string, string][]).filter(([, f]) => f);
+      if (!files.length) return { ...base, process: proc, lines: [], note: "PM2 did not report log files for this app." };
+      const tzo = Number(requests[0]?.tzo ?? (await logTzo(agent, []))) || 0;
+      // every minute of the window as the app may write it: local time or UTC, "YYYY-MM-DD HH:MM" or "…THH:MM"
+      const pats = new Set<string>();
+      for (let t = from; t < to; t += 60000) for (const off of [tzo, 0]) for (const sep of [" ", "T"]) pats.add(stamp(t, off, sep).slice(0, 16));
+      const e = [...pats].map((x) => `-e ${shQuote(x)}`).join(" ");
+      const r = await agent.exec(files.map(([k, f]) => `echo "@@F ${k}"; timeout 20 grep -a -h -F ${e} -- ${shQuote(f)} 2>/dev/null | tail -n 4000 | cut -c1-2000`).join("; "), 40000);
+      let src = "out";
+      for (const l of r.stdout.split("\n")) {
+        const fm = l.match(/^@@F (out|err)$/);
+        if (fm) { src = fm[1]; continue; }
+        const m = l.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+        if (!m) continue;
+        const utc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+        // the line is local time or UTC — the reading that falls in the window is the right one (offset ≥ window size otherwise)
+        const asLocal = utc - tzo * 60000, inWin = (x: number) => x >= from - 60000 && x <= to + 60000;
+        const t = inWin(asLocal) ? asLocal : inWin(utc) ? utc : null;
+        if (t != null) lines.push({ t, src, text: maskSecrets(l) });
+      }
+      truncated = lines.length >= 8000;
+      lines.sort((a, b) => a.t - b.t);
+    }
+    let note: string | null = null, no_timestamps = false;
+    if (!lines.length && p.kind === "pm2") {
+      // does the app write a time on its lines at all? (PM2 adds one with --time)
+      const st = typeof p.state === "string" ? JSON.parse(p.state || "{}") : (p.state ?? {});
+      const sample = await agent.exec(`tail -n 40 -- ${shQuote(st.out_log ?? "")} 2>/dev/null; tail -n 40 -- ${shQuote(st.err_log ?? "")} 2>/dev/null`, 15000);
+      const ls = sample.stdout.split("\n").filter((l) => l.trim());
+      no_timestamps = ls.length > 0 && !ls.some((l) => /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(l));
+      note = no_timestamps
+        ? `${p.display_name}'s log lines carry no time, so past lines cannot be placed next to requests. Run \`pm2 restart ${p.display_name} --time\` on the server (PM2 then writes the time on every line); until then the live matching on this page pairs requests with the lines as they arrive.`
+        : `${p.display_name} wrote no timestamped line in this window.`;
+    } else if (!lines.length) note = `${p.display_name} wrote no timestamped line in this window.`;
+    return { ...base, process: proc, lines, truncated, note, no_timestamps };
+  });
+
   app.get<{ Params: { id: string }; Querystring: { ts?: string; tzo?: string } }>("/api/omn-services/:id/app-log", async (req, reply) => {
     const svc = one<any>("SELECT * FROM omn_services WHERE id=$1", [Number(req.params.id)]);
     if (!svc) return reply.code(404).send({ error: "Not found" });

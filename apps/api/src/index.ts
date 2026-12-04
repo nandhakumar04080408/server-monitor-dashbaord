@@ -84,7 +84,8 @@ app.get<{ Querystring: { token?: string } }>("/api/ws", { websocket: true }, asy
           // one of the API's own log files only (default: its first access log)
           const files = logFilesOf(svc);
           const f = files.find((x) => x.path === msg.file) ?? files.find((x) => x.type === "access") ?? files[0];
-          spec = f ? tailSpec(agent.transport, f.path, Math.min(2000, Number(msg.lines) || 400)) : null;
+          // an access log holds every site's requests: read far enough back that this API's recent ones are there at once (filtered below)
+          spec = f ? tailSpec(agent.transport, f.path, f.type === "access" ? 20000 : Math.min(2000, Number(msg.lines) || 400)) : null;
           // access log: only this API's requests (virtual host + URL filter), never the rest of the file
           if (f?.type === "access") {
             const match = apiMatcher(svc);

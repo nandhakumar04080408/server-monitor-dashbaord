@@ -143,7 +143,8 @@ s.once("connect",()=>c.call("getMonitorData",{},(e,a)=>{
  done((a||[]).map(p=>{const e=p.pm2_env||{},m=p.monit||{};return{name:p.name,pm_id:p.pm_id,pid:p.pid,status:e.status,restarts:e.restart_time||0,
  unstable_restarts:e.unstable_restarts||0,uptime:e.pm_uptime||0,created_at:e.created_at||0,exec_mode:e.exec_mode,instances:e.instances,
  cpu:m.cpu||0,memory:m.memory||0,out_log:e.pm_out_log_path,err_log:e.pm_err_log_path,exit_code:e.exit_code,script:e.pm_exec_path,
- cwd:e.pm_cwd,version:e.version,node_version:e.node_version,autorestart:e.autorestart,watch:!!e.watch}}))}));
+ cwd:e.pm_cwd,version:e.version,node_version:e.node_version,autorestart:e.autorestart,watch:!!e.watch,
+ args:e.args,interpreter:e.exec_interpreter,node_args:e.node_args}}))}));
 s.connect(sock)}'
 
 find_pm2_bin() {  # $1 = home dir
@@ -220,8 +221,10 @@ emit_tmux() {
   for t in $(printf '%s\n' "${ttys[@]:-}" | sort -u); do
     [[ -n "$t" && -e "$t" ]] || continue
     echo "@@TTYPS $t"
-    ps -t "${t#/dev/}" -o pid=,ppid=,stat=,%cpu=,%mem=,rss=,etimes=,comm=,args= 2>/dev/null \
-      | awk '{ a=""; for(i=9;i<=NF;i++) a=a (i>9?" ":"") $i; printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,$8,a }'
+    # comm (the short name) can contain spaces when a program renames itself ("npm start"), so only the full
+    # command line is read and the short name is the base name of its first word
+    ps -t "${t#/dev/}" -o pid=,ppid=,stat=,%cpu=,%mem=,rss=,etimes=,args= 2>/dev/null \
+      | awk '{ a=""; for(i=8;i<=NF;i++) a=a (i>8?" ":"") $i; c=$8; sub(/.*\//, "", c); printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,c,a }'
   done
   # Pane captures (only for monitored panes, only every N frames)
   if [[ -n "$CAPTURE" && $(( FRAME_NO % CAPTURE_EVERY )) -eq 0 ]]; then
@@ -251,8 +254,11 @@ emit_systemd() {
     IFS=',' read -r -a ulist <<<"$UNITS"
     for u in "${ulist[@]}"; do
       [[ -z "$u" ]] && continue
+      # how the unit starts: the argv of its ExecStart and its WorkingDirectory
+      es=$(systemctl show "$u" -p ExecStart --value 2>/dev/null | sed -n 's/.*argv\[\]=\([^;]*\);.*/\1/p' | head -n 1 | tr '\t' ' ')
+      wd=$(systemctl show "$u" -p WorkingDirectory --value 2>/dev/null | head -n 1 | tr '\t' ' ')
       systemctl show "$u" -p Id -p NRestarts -p MainPID -p ExecMainStatus -p MemoryCurrent -p ActiveEnterTimestampMonotonic -p CPUUsageNSec 2>/dev/null \
-        | awk -F= '{v[$1]=$2} END{ printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v["Id"], v["NRestarts"], v["MainPID"], v["ExecMainStatus"], v["MemoryCurrent"], v["ActiveEnterTimestampMonotonic"], v["CPUUsageNSec"] }'
+        | awk -F= -v es="$es" -v wd="$wd" '{v[$1]=$2} END{ printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v["Id"], v["NRestarts"], v["MainPID"], v["ExecMainStatus"], v["MemoryCurrent"], v["ActiveEnterTimestampMonotonic"], v["CPUUsageNSec"], es, wd }'
     done
   fi
 }

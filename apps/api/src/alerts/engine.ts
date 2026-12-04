@@ -178,7 +178,12 @@ export async function processEvent(
   if (!p.monitored) return;
   const rs = rulesFor(event, { serverId: s.id, groupId: s.group_id, processId: p.id });
   if (!rs.length) return;
-  const snap = await snapshot().catch((e) => ({ error: String(e) }));
+  const snap0 = await snapshot().catch((e) => ({ error: String(e) }));
+  // the exact command and folder it last ran with (recorded while it was running)
+  let launch: { cmd?: string; cwd?: string; user?: string } | null = null;
+  try { const l = one<{ lj: string | null }>("SELECT launch AS lj FROM processes WHERE id=$1", [p.id])?.lj; launch = l ? JSON.parse(l) : null; } catch { launch = null; }
+  const launchText = launch?.cmd ? ` It was last started with \`${launch.cmd}\`${launch.cwd ? ` in ${launch.cwd}` : ""}${launch.user ? ` as ${launch.user}` : ""}.` : "";
+  const snap = launch ? { ...(snap0 as object), launch } : snap0;
   for (const rule of rs) {
     const what = KIND_LABEL[p.kind] ?? p.kind;
     const verb = event === "process_stopped" ? "stopped" : event === "process_failed" ? "crashed / failed" : "restarted";
@@ -186,7 +191,7 @@ export async function processEvent(
       rule, fingerprint: `proc:${p.id}:${event}`, category: EVENT_CATEGORY[event], severity: rule.severity, event: true,
       serverId: s.id, processId: p.id,
       title: `${s.name}: ${p.display_name} ${verb}`,
-      message: `The ${what} "${p.display_name}"${p.space === "sudo" ? " (sudo)" : ""} on ${s.name} ${verb}. ${detail}`,
+      message: `The ${what} "${p.display_name}"${p.space === "sudo" ? " (sudo)" : ""} on ${s.name} ${verb}. ${detail}${launchText}`,
       snapshot: snap,
     });
   }

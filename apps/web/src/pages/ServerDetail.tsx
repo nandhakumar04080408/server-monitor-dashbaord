@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, memo } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useParams, useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import clsx from "clsx";
 import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Eye, EyeOff, Activity, LineChart as LineChartIcon } from "lucide-react";
@@ -50,6 +50,10 @@ export default function ServerDetail() {
     return out.sort((a, b) => b.v - a.v).slice(0, 6);
   }, [fetched]);
   const [tab, setTab] = useState<"pm2" | "tmux" | "systemd" | "alerts">("pm2");
+  // opened from another view with ?proc=<id>&kind=<pm2|tmux|systemd>&name=<name>: show that process
+  const [sp] = useSearchParams();
+  const focus = sp.get("proc") ? { id: Number(sp.get("proc")), kind: sp.get("kind") as "pm2" | "tmux" | "systemd", name: sp.get("name") ?? "" } : null;
+  useEffect(() => { if (focus && ["pm2", "tmux", "systemd"].includes(focus.kind)) setTab(focus.kind); }, [sp.toString()]); // eslint-disable-line
   const [edit, setEdit] = useState(false);
   const [ruleFor, setRuleFor] = useState<string | null>(null);
   const [confirmDel, setConfirmDel] = useState(false);
@@ -190,7 +194,7 @@ export default function ServerDetail() {
             { id: "alerts", label: <span className="inline-flex items-center gap-1.5"><BellRing size={14} />Alerts</span> },
           ]} />
         </div>
-        {tab === "alerts" ? <ServerAlerts serverId={id} /> : <ProcessTable server={s} kind={tab} />}
+        {tab === "alerts" ? <ServerAlerts serverId={id} /> : <ProcessTable server={s} kind={tab} focus={focus && focus.kind === tab ? focus : null} />}
       </div>
 
       <ApacheTraffic serverId={id} />
@@ -222,10 +226,10 @@ function explainCritical(l: any) {
 // ----------------------------------------------------------------------------
 type ProcPage = Paged<Proc> & { counts: { all: number; monitored: number; problems: number; hidden: number }; onlyMonitored: boolean };
 
-function ProcessTable({ server, kind }: { server: Server; kind: "pm2" | "tmux" | "systemd" }) {
+function ProcessTable({ server, kind, focus }: { server: Server; kind: "pm2" | "tmux" | "systemd"; focus?: { id: number; name: string } | null }) {
   const qc = useQueryClient();
   const [view, setView] = useState<"all" | "monitored" | "problems" | "hidden">(kind === "systemd" ? "monitored" : "all");
-  const [q, setQ] = useState("");
+  const [q, setQ] = useState(focus?.name ?? "");
   const [page, setPage] = useState(1);
   useEffect(() => setPage(1), [view, q, kind]);
   // server-side pagination: 10 per page, the filter and search apply to the whole list
@@ -235,7 +239,15 @@ function ProcessTable({ server, kind }: { server: Server; kind: "pm2" | "tmux" |
     refetchInterval: Math.max(3000, server.interval_sec * 1000), placeholderData: keepPreviousData,
   });
   const [logs, setLogs] = useState<{ p: Proc; tab: "live" | "search" } | null>(null);
-  const [expanded, setExpanded] = useState<number | null>(null);
+  const [expanded, setExpanded] = useState<number | null>(focus?.id ?? null);
+  // a process opened from elsewhere: search for it (so it is on this page), expand it and scroll to it
+  useEffect(() => {
+    if (!focus) return;
+    setQ(focus.name); setExpanded(focus.id);
+    if (kind === "systemd") setView("monitored");
+    const t = setTimeout(() => document.getElementById(`proc-${focus.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" }), 900);
+    return () => clearTimeout(t);
+  }, [focus?.id]); // eslint-disable-line
   const rows = data?.rows ?? [];
   const toggle = useMutation({
     mutationFn: ({ id, monitored }: { id: number; monitored: boolean }) => api(`/api/processes/${id}`, { method: "PATCH", body: { monitored } }),
@@ -311,7 +323,7 @@ const ProcRow = memo(function ProcRow({ p, kind, open, onExpand, onToggle, onLog
   const cols = kind === "pm2" ? 9 : kind === "tmux" ? 7 : 8;
   return (
     <>
-      <tr className={clsx("hover:bg-panel2/60", ["failed", "missing"].includes(p.status) && p.monitored && "bg-crit/5")}>
+      <tr id={`proc-${p.id}`} className={clsx("hover:bg-panel2/60", ["failed", "missing"].includes(p.status) && p.monitored && "bg-crit/5")}>
         <td className="td"><button onClick={() => onExpand(p.id)} className="text-muted" title="Details and performance">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button></td>
         <td className="td">
           <div className="font-medium flex items-center gap-1.5 cursor-pointer" onClick={() => onExpand(p.id)}>{p.display_name}
@@ -348,7 +360,13 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
   const [range, setRange] = useState<Range>("6h");
   const [alertFor, setAlertFor] = useState<"process_cpu" | "process_mem" | null>(null);
   const [point, setPoint] = useState<number | null>(null);
-  const { data } = useQuery<{ from: number; to: number; bin: number; points: any[] }>({ queryKey: ["pmetrics", p.id, range], queryFn: () => api(`/api/processes/${p.id}/metrics?range=${range}`), enabled: kind !== "systemd" || p.monitored, refetchInterval: 60000, placeholderData: keepPreviousData });
+  const [sel, setSel] = useState<{ from: number; to: number } | null>(null);
+  const [fromS, setFromS] = useState(""), [toS, setToS] = useState("");
+  const { data } = useQuery<{ from: number; to: number; bin: number; points: any[]; requests?: { t: number; total: number; failed: number }[]; has_api?: boolean }>({ queryKey: ["pmetrics", p.id, range], queryFn: () => api(`/api/processes/${p.id}/metrics?range=${range}`), enabled: kind !== "systemd" || p.monitored, refetchInterval: 60000, placeholderData: keepPreviousData });
+  const reqs = data?.requests ?? [];
+  // API requests on the graphs: a marker line per slot with requests (red when some failed) + a point on the CPU / memory line
+  const marks = useMemo(() => reqs.map((r) => ({ t: r.t, color: r.failed ? "#dc3c3d" : "#0aac23" })), [reqs]);
+  const reqAt = (t: number) => { const r = reqs.find((x) => x.t === t); return r ? `API requests: <b>${num(r.total)}</b>${r.failed ? ` · <span style="color:#dc3c3d">${num(r.failed)} failed</span>` : ""}` : ""; };
   const pts = data?.points ?? [];
   const st = p.state ?? {};
   const spikes = useMemo(() => {
@@ -363,8 +381,12 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
     }
     return out.sort((a, b) => b.score - a.score).slice(0, 6);
   }, [pts]);
-  const cpuSeries = useMemo(() => [{ name: "CPU", data: pts.map((d) => [d.t, d.cpu] as [number, number]), color: seriesColor(1) }, ...(pts.some((d) => d.cpu_max != null) ? [{ name: "CPU peak", data: pts.map((d) => [d.t, d.cpu_max] as [number, number]), color: "#f18a59" }] : [])], [pts]);
-  const memSeries = useMemo(() => [{ name: "Memory", data: pts.map((d) => [d.t, d.mem_mb] as [number, number]), color: seriesColor(2) }], [pts]);
+  const atReq = (key: "cpu" | "mem_mb") => pts.map((d) => [d.t, reqs.some((r) => r.t === d.t) ? d[key] : null] as [number, number | null]);
+  const cpuSeries = useMemo(() => [{ name: "CPU", data: pts.map((d) => [d.t, d.cpu] as [number, number]), color: seriesColor(1) },
+    ...(pts.some((d) => d.cpu_max != null) ? [{ name: "CPU peak", data: pts.map((d) => [d.t, d.cpu_max] as [number, number]), color: "#f18a59" }] : []),
+    ...(reqs.length ? [{ name: "API requests", points: true, data: atReq("cpu"), color: "#0aac23" }] : [])], [pts, reqs]); // eslint-disable-line
+  const memSeries = useMemo(() => [{ name: "Memory", data: pts.map((d) => [d.t, d.mem_mb] as [number, number]), color: seriesColor(2) },
+    ...(reqs.length ? [{ name: "API requests", points: true, data: atReq("mem_mb"), color: "#0aac23" }] : [])], [pts, reqs]); // eslint-disable-line
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
@@ -374,6 +396,7 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
         {kind === "systemd" && <><Kv k="Main PID" v={st.mainPid ?? "—"} /><Kv k="Active / sub" v={`${st.active} / ${st.sub}`} /></>}
         {kind === "tmux" && <><Kv k="Socket" v={st.socket} mono /><Kv k="Attached" v={st.attached ? "yes (someone is connected)" : "no"} /></>}
       </div>
+      <LaunchInfo p={p} kind={kind} />
       {kind === "tmux" && st.processes?.length > 0 && (
         <table className="w-full text-xs"><thead><tr>{["PID", "Command", "State", "CPU", "Mem", "Running for"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
           <tbody>{st.processes.map((x: any) => <tr key={x.pid}><td className="td font-mono">{x.pid}</td><td className="td font-mono truncate max-w-md" title={x.args}>{x.args || x.comm}</td><td className="td">{x.stat}</td><td className="td">{x.cpu}%</td><td className="td">{(x.rssKb / 1024).toFixed(0)} MB</td><td className="td">{duration(x.etimes)}</td></tr>)}</tbody></table>
@@ -389,11 +412,21 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
       {kind !== "pm2" && !p.monitored && <div className="text-xs text-muted">CPU and memory graphs are recorded for monitored {kind === "systemd" ? "services" : "panes"} only — switch Monitor on in the list to start collecting (every 60 s).</div>}
       {(kind === "pm2" || p.monitored) && (
         <div>
-          <div className="flex items-center mb-1"><span className="text-xs font-medium inline-flex items-center gap-1"><LineChart size={13} />Performance <span className="text-muted font-normal">· click a point for that moment{p.apis?.length ? " and the API requests served then" : ""}</span></span><div className="ml-auto"><Segmented value={range} onChange={setRange} options={RANGES as any} /></div></div>
+          <div className="flex flex-wrap items-center gap-2 mb-1">
+            <span className="text-xs font-medium inline-flex items-center gap-1"><LineChart size={13} />Performance <span className="text-muted font-normal">· click a point, or drag across a graph for a time range{data?.has_api ? " — green / red marks = API requests (red: some failed)" : ""}</span></span>
+            <div className="ml-auto"><Segmented value={range} onChange={setRange} options={RANGES as any} /></div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs mb-1">
+            <span className="text-muted">Time range:</span>
+            <input type="datetime-local" className="input py-1 w-auto text-xs" value={fromS} onChange={(e) => setFromS(e.target.value)} />
+            <span className="text-muted">→</span>
+            <input type="datetime-local" className="input py-1 w-auto text-xs" value={toS} onChange={(e) => setToS(e.target.value)} />
+            <button className="btn text-xs py-1" disabled={!fromS || !toS || new Date(toS).getTime() <= new Date(fromS).getTime()} onClick={() => setSel({ from: new Date(fromS).getTime(), to: new Date(toS).getTime() })}>Show this range</button>
+          </div>
           {pts.length < 2 ? <div className="text-xs text-muted py-4">Collecting samples (every 60 s){kind === "systemd" ? " — CPU and memory come from systemd's accounting of the unit" : ""}…</div> : (
             <div className="grid md:grid-cols-2 gap-3">
-              <div><div className="text-[11px] text-muted">CPU %</div><TimeChart height={140} unit="%" series={cpuSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} /></div>
-              <div><div className="text-[11px] text-muted">Memory MB</div><TimeChart height={140} unit=" MB" legend={false} series={memSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} /></div>
+              <div><div className="text-[11px] text-muted">CPU %</div><TimeChart height={160} unit="%" series={cpuSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} onRange={(f, t) => setSel({ from: f, to: t })} marks={marks} tooltipExtra={reqAt} /></div>
+              <div><div className="text-[11px] text-muted">Memory MB</div><TimeChart height={160} unit=" MB" series={memSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} onRange={(f, t) => setSel({ from: f, to: t })} marks={marks} tooltipExtra={reqAt} /></div>
             </div>
           )}
           {spikes.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs"><span className="text-muted">Spikes:</span>
@@ -401,7 +434,9 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
           </div>}
         </div>
       )}
+      {(kind === "pm2" || kind === "tmux") && isAdmin() && <ProxyMappings p={p} />}
       {point != null && <ProcPointModal processId={p.id} t={point} bin={data?.bin ?? 60000} onClose={() => setPoint(null)} />}
+      {sel && <ProcPointModal processId={p.id} from={sel.from} to={sel.to} onClose={() => setSel(null)} />}
       {alertFor && <RuleForm preset={{ metric: alertFor, scope_type: "process", scope_id: p.id, scope_server_id: p.server_id, threshold: alertFor === "process_cpu" ? 80 : Math.max(256, Math.ceil(((p.mem_mb ?? 0) * 1.5) / 64) * 64),
         duration_sec: 120, severity: "warning", name: `${p.display_name} ${alertFor === "process_cpu" ? "CPU" : "memory"} high` } as any} onClose={() => setAlertFor(null)} />}
     </div>
@@ -593,6 +628,110 @@ function WebLatency({ data, onPick }: { data: any; onPick: (t: number) => void }
             </tr>))}</tbody>
         </table></div>
       </>}
+    </div>
+  );
+}
+
+/** How the process was started — the exact command, folder and user — and every change of it. */
+function LaunchInfo({ p, kind }: { p: Proc; kind: string }) {
+  const { data = [] } = useQuery<{ ts: number; cmd: string; cwd: string; user: string }[]>({ queryKey: ["launches", p.id], queryFn: () => api(`/api/processes/${p.id}/launches`), refetchInterval: 120000 });
+  const [all, setAll] = useState(false);
+  const cur = data[0];
+  if (!cur) return <div className="text-xs text-muted">Start command: not seen yet ({kind === "systemd" ? "read from the unit's ExecStart" : kind === "pm2" ? "read from PM2" : "read from the program in the pane"} on the next refresh).</div>;
+  return (
+    <div className="rounded-lg border border-line p-2.5 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">Started with</span>
+        <code className="font-mono bg-panel2 rounded px-1.5 py-0.5 break-all">{cur.cmd}</code>
+        {cur.cwd && <span className="text-muted">in <code className="font-mono">{cur.cwd}</code></span>}
+        {cur.user && <span className="text-muted">as {cur.user}</span>}
+        <span className="text-muted">· since {dateTime(cur.ts)}</span>
+        {data.length > 1 && <button className="text-accent hover:underline ml-auto" onClick={() => setAll(!all)}>{all ? "Hide" : `${data.length - 1} earlier start command${data.length > 2 ? "s" : ""}`}</button>}
+      </div>
+      {all && <table className="w-full mt-2"><tbody>{data.slice(1).map((l) => (
+        <tr key={l.ts}><td className="td whitespace-nowrap text-muted">until {dateTime(l.ts)}</td><td className="td font-mono break-all">{l.cmd}</td><td className="td font-mono text-muted">{l.cwd}</td></tr>))}</tbody></table>}
+      <div className="text-[11px] text-muted mt-1">Kept when it stops, crashes or disappears — the alert then names this command and folder.</div>
+    </div>
+  );
+}
+
+/** Apache reverse proxies that point at this PM2 app / tmux pane's ports; checked routes can be added to API Visualization (off by default). */
+function ProxyMappings({ p }: { p: Proc }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const { data: logFiles = [] } = useQuery<{ path: string; type: string }[]>({ queryKey: ["log-files", p.server_id], queryFn: () => api(`/api/servers/${p.server_id}/log-files`), enabled: open, staleTime: 60000, retry: false });
+  // access logs: the ones this server's APIs already read + any access log written in the last hour
+  const { data: services = [] } = useQuery<any[]>({ queryKey: ["omn-services"], queryFn: () => api("/api/omn-services"), enabled: open });
+  const configured = services.filter((s) => s.server_id === p.server_id).flatMap((s) => (s.log_files ?? []).filter((f: any) => f.type === "access").map((f: any) => f.path as string));
+  const access = [...new Set([...configured, ...logFiles.filter((f) => f.type === "access").map((f) => f.path)])];
+  const [logs, setLogs] = useState<string[]>([]);
+  useEffect(() => { if (open && !logs.length && access.length) setLogs(access.slice(0, 1)); }, [open, access.join("|")]); // eslint-disable-line
+  const { data, isFetching, error, refetch } = useQuery<any>({
+    queryKey: ["proxy-mappings", p.id, logs.join("\n")], queryFn: () => api(`/api/servers/${p.server_id}/proxy-mappings?processId=${p.id}&logPaths=${encodeURIComponent(logs.join("\n"))}`),
+    enabled: open, retry: false,
+  });
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [addToViz, setAddToViz] = useState(false);   // off by default
+  const [msg, setMsg] = useState<string | null>(null);
+  const keyOf = (r: any) => `${r.vhost}|${r.path_regex}|${r.port}`;
+  const proxies: any[] = data?.proxies ?? [];
+  useEffect(() => { setChecked(new Set(proxies.filter((r) => !r.configured).map(keyOf))); }, [data]); // eslint-disable-line
+  const catchAll = (r: any) => ["^/", "^/.*", "^/(.*)$", "^/(.*)"].includes(r.path_regex) && !r.api_vhost;
+  const add = async () => {
+    setMsg(null);
+    const todo = proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r));
+    if (!todo.length || !logs.length) return;
+    try {
+      for (const r of todo) {
+        await api("/api/omn-services", { method: "POST", confirm: false, body: {
+          name: `${r.vhost || "server"} ${r.path}`.slice(0, 80), kind: "custom", icon: "activity", server_id: p.server_id, process_id: p.id,
+          log_files: logs.map((path) => ({ path, type: "access" })), path_regex: r.path_regex, vhost: r.api_vhost ?? "", empty_200_bytes: 0, latency_unit: "us", enabled: true, sort_order: 0,
+        } });
+      }
+      setMsg(`${todo.length} API${todo.length > 1 ? "s" : ""} added to API Visualization.`);
+      setAddToViz(false);   // back off: adding again needs a deliberate switch
+      await qc.invalidateQueries();
+      refetch();
+    } catch (e: any) { if (!e?.cancelled) setMsg(String(e?.message ?? e)); }
+  };
+  return (
+    <div className="rounded-lg border border-line p-2.5 text-xs">
+      <button className="font-medium inline-flex items-center gap-1" onClick={() => setOpen(!open)}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}Reverse proxies to this {p.kind === "tmux" ? "pane" : "app"}</button>
+      <span className="text-muted ml-2">the ports it listens on and the Apache ProxyPass routes that forward to them</span>
+      {open && <div className="mt-2 space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-muted">Access log of these sites:</span>
+          {access.length ? access.map((f) => (
+            <label key={f} className="inline-flex items-center gap-1"><input type="checkbox" checked={logs.includes(f)} onChange={(e) => setLogs(e.target.checked ? [...logs, f] : logs.filter((x) => x !== f))} /><span className="font-mono">{f}</span></label>
+          )) : <span className="text-muted">no access log written in the last hour</span>}
+        </div>
+        {isFetching ? <Spinner /> : error ? <div className="text-crit">{String((error as any).message)}</div> : data && <>
+          <div><span className="text-muted">Listening ports:</span> {data.ports.length ? data.ports.map((x: number) => <code key={x} className="font-mono bg-panel2 rounded px-1 mr-1">{x}</code>) : "none found"}</div>
+          {!proxies.length ? <div className="text-muted">No Apache ProxyPass / ProxyPassMatch route points at {data.ports.length ? "these ports" : "this process"}.</div> : <>
+            <table className="w-full"><thead><tr>{["", "Site (ServerName)", "Path", "Forwards to", "Configured in", "API Visualization"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+              <tbody>{proxies.map((r) => {
+                const k = keyOf(r), dis = !!r.configured || catchAll(r);
+                return (
+                  <tr key={k}>
+                    <td className="td"><input type="checkbox" disabled={dis} checked={!dis && checked.has(k)} onChange={(e) => { const n = new Set(checked); if (e.target.checked) n.add(k); else n.delete(k); setChecked(n); }} /></td>
+                    <td className="td font-mono">{r.vhost || <span className="text-muted">(main server)</span>}</td>
+                    <td className="td font-mono">{r.path} <span className="text-muted">→ {r.path_regex}</span></td>
+                    <td className="td font-mono">{r.target}</td>
+                    <td className="td font-mono text-muted">{String(r.file).split("/").pop()}:{r.line}</td>
+                    <td className="td">{r.configured ? <Link className="text-accent hover:underline" to={`/api-viz/${r.configured.id}`}>{r.configured.name}</Link>
+                      : catchAll(r) ? <span className="text-muted">whole site — set a vhost in the log format to separate it</span> : <span className="text-muted">not added</span>}</td>
+                  </tr>
+                );
+              })}</tbody></table>
+            {!data.log_has_vhost && proxies.some((r) => r.vhost) && <div className="text-muted">The access log has no virtual host field, so routes are told apart by their path only.</div>}
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5"><Toggle checked={addToViz} onChange={setAddToViz} />Add the checked routes to API Visualization</label>
+              {addToViz && <button className="btn-primary text-xs py-1" disabled={!logs.length || !proxies.some((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r))} onClick={add}>Add {proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r)).length} API(s)</button>}
+              {msg && <span className={msg.includes("added") ? "text-good" : "text-crit"}>{msg}</span>}
+            </div>
+          </>}
+        </>}
+      </div>}
     </div>
   );
 }

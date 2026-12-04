@@ -27,7 +27,7 @@ db.function("normalize_ep", { deterministic: true }, (p: unknown) => normalizeEn
 
 // --- Row mapping: SQLite stores booleans as 0/1, JSON as TEXT, times as unix seconds ---
 const BOOL = new Set(["monitored", "enabled", "monitor_pm2", "monitor_tmux", "monitor_systemd", "notify_push", "has_secret", "has_sudo_password", "has_capture", "show_network", "systemd_show_all", "hidden", "is_system", "is_primary", "last_admin", "sampled"]);
-const JSON_COLS = new Set(["state", "info", "snapshot", "json", "apis", "log_files"]);
+const JSON_COLS = new Set(["state", "info", "snapshot", "json", "apis", "log_files", "launch"]);
 const TIME = new Set(["created_at", "updated_at", "resolved_at", "last_seen", "first_seen", "last_success", "ts", "t", "bucket", "last_bucket"]);
 
 function mapRow(r: any) {
@@ -142,6 +142,9 @@ export function retention(days: number, rawHours = config.rawRetentionHours) {
     access_failures: run("DELETE FROM access_failures WHERE log_id IN (SELECT id FROM log_sources) AND ts < $1", [cutoff]).changes,
     access_group_stats: run("DELETE FROM access_group_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
     client_stats: run("DELETE FROM client_stats WHERE hour < $1", [cutoff]).changes,
+    // launch history: older entries go, the latest one of each process always stays
+    process_launches: run(`DELETE FROM process_launches WHERE ts < $1
+      AND ts < (SELECT max(l2.ts) FROM process_launches l2 WHERE l2.process_id = process_launches.process_id)`, [cutoff]).changes,
     // endpoint names no request / minute row points to any more
     api_endpoints: run(`DELETE FROM api_endpoints WHERE NOT EXISTS (SELECT 1 FROM api_endpoint_stats s WHERE s.service_id = api_endpoints.service_id AND s.ep_id = api_endpoints.id)
       AND NOT EXISTS (SELECT 1 FROM api_requests r WHERE r.service_id = api_endpoints.service_id AND r.ep_id = api_endpoints.id)`).changes,

@@ -1,19 +1,21 @@
 import ReactEChartsCore from "echarts-for-react/lib/core";
 import * as echarts from "echarts/core";
 import { LineChart, BarChart } from "echarts/charts";
-import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent } from "echarts/components";
+import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Check } from "lucide-react";
 
 // Tree-shaken ECharts: only line + bar charts and the components we use (~60% smaller bundle)
-echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, CanvasRenderer]);
+echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent, CanvasRenderer]);
 
 const css = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 export const seriesColor = (i: number) => css(`--series-${i}`);
 
-export interface Series { name: string; data: [string | number, number | null][]; color?: string; type?: "line" | "bar"; stack?: string; area?: boolean }
+export interface Series { name: string; data: [string | number, number | null][]; color?: string; type?: "line" | "bar"; stack?: string; area?: boolean;
+  /** draw only points (no line) — e.g. the moments with API requests on a CPU line */
+  points?: boolean }
 interface Props {
   series: Series[]; height?: number; unit?: string; yMax?: number;
   thresholds?: { value: number; label: string; color?: string }[];
@@ -30,14 +32,20 @@ interface Props {
   tooltipExtra?: (t: number) => string;
   /** Draw lines across slots without a value (response time: slots without a timed request). */
   connect?: boolean;
+  /** Vertical markers at moments (e.g. API requests on a process's CPU / memory graph). */
+  marks?: { t: number; color: string }[];
+  /** Drag across the plot to choose a time range (a short click still picks a single point). */
+  onRange?: (from: number, to: number) => void;
 }
 
 /** Time-series chart (line or stacked bar). Single y-axis, crosshair tooltip, recessive grid.
  *  Legend = checkboxes: tick to show / hide a series, click a name to show only that one (click again: all). */
-export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect }: Props) {
+export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect, marks, onRange }: Props) {
   const dark = document.documentElement.classList.contains("dark");
   const pickRef = useRef(onPick);
   pickRef.current = onPick;
+  const rangeRef = useRef(onRange);
+  rangeRef.current = onRange;
   const extraRef = useRef(tooltipExtra);
   extraRef.current = tooltipExtra;
   const [hidden, setHidden] = useState<Set<string>>(new Set());
@@ -79,27 +87,56 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
       series: series.map((s, i) => ({
         name: s.name, type: s.type ?? "line", stack: s.stack, data: s.data,
         // dots: a marker on every non-zero point (all points kept: no down-sampling, so no dot is dropped)
-        showSymbol: !!dots, showAllSymbol: dots ? true : undefined, symbol: "circle",
-        symbolSize: dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
+        showSymbol: !!dots || !!s.points, showAllSymbol: dots || s.points ? true : undefined, symbol: "circle",
+        symbolSize: s.points ? (v: any) => (Array.isArray(v) && v[1] != null ? 9 : 0) : dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
         sampling: s.type === "bar" || dots ? undefined : "lttb", connectNulls: !!connect, smooth: false, barMaxWidth: 18,
         color: colorOf(s, i),
-        lineStyle: { width: 2 },
+        lineStyle: { width: s.points ? 0 : 2 },
         itemStyle: s.type === "bar" ? { borderRadius: s.stack ? 0 : [4, 4, 0, 0], borderColor: surface, borderWidth: s.stack ? 1 : 0 } : undefined,
         areaStyle: s.area ? { opacity: 0.08 } : undefined,
         emphasis: { focus: "series" },
-        markLine: i === 0 && thresholds.length ? {
+        markLine: i === 0 && (thresholds.length || marks?.length) ? {
           symbol: "none", silent: true,
-          data: thresholds.map((t) => ({ yAxis: t.value, label: { formatter: t.label, color: axis, fontSize: 10, position: "insideEndTop" }, lineStyle: { color: t.color ?? "#dc3c3d", type: "dashed", width: 1 } })),
+          data: [
+            ...thresholds.map((t) => ({ yAxis: t.value, label: { formatter: t.label, color: axis, fontSize: 10, position: "insideEndTop" }, lineStyle: { color: t.color ?? "#dc3c3d", type: "dashed", width: 1 } })),
+            ...(marks ?? []).map((m) => ({ xAxis: m.t, label: { show: false }, lineStyle: { color: m.color, type: "solid", width: 1.5, opacity: 0.55 } })),
+          ],
         } : undefined,
       })),
     };
-  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, xMin, xMax, !!onPick, dots, stackTotal, connect]); // eslint-disable-line
+  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, xMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
 
   // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
   const onReady = useCallback((chart: any) => {
+    // drag to choose a range: shaded while dragging, reported on release; a short click stays a point pick
+    let dragFrom: number | null = null, dragged = false;
+    const gridRect = () => chart.getModel().getComponent("grid")?.coordinateSystem?.getRect?.();
+    const timeAt = (x: number, y: number) => { const raw = chart.convertFromPixel({ gridIndex: 0 }, [x, y]); return Array.isArray(raw) ? Number(raw[0]) : Number(raw); };
+    const shade = (x1: number | null, x2 = 0) => {
+      const g = gridRect();
+      chart.setOption({ graphic: x1 == null || !g ? [{ id: "sel", $action: "remove" }] : [{ id: "sel", type: "rect", silent: true, z: 100,
+        shape: { x: Math.min(x1, x2), y: g.y, width: Math.abs(x2 - x1), height: g.height }, style: { fill: "rgba(37,125,224,0.15)", stroke: "rgba(37,125,224,0.6)" } }] });
+    };
+    chart.getZr().on("mousedown", (e: any) => {
+      if (!rangeRef.current || !chart.containPixel("grid", [e.offsetX, e.offsetY])) return;
+      dragFrom = e.offsetX; dragged = false;
+    });
+    chart.getZr().on("mousemove", (e: any) => {
+      if (dragFrom == null) return;
+      if (Math.abs(e.offsetX - dragFrom) > 6) { dragged = true; shade(dragFrom, e.offsetX); }
+    });
+    chart.getZr().on("mouseup", (e: any) => {
+      if (dragFrom == null) return;
+      const x1 = dragFrom; dragFrom = null;
+      if (!dragged) return;
+      shade(null);
+      const a = timeAt(x1, e.offsetY), b = timeAt(e.offsetX, e.offsetY);
+      if (Number.isFinite(a) && Number.isFinite(b) && rangeRef.current) rangeRef.current(Math.min(a, b), Math.max(a, b));
+      setTimeout(() => { dragged = false; }, 0);
+    });
     chart.getZr().on("click", (e: any) => {
       const pick = pickRef.current;
-      if (!pick) return;
+      if (!pick || dragged) return;
       const pt = [e.offsetX, e.offsetY];
       if (!chart.containPixel("grid", pt)) return;
       // the grid finder returns [x, y] (an axis finder returns null on a time axis)

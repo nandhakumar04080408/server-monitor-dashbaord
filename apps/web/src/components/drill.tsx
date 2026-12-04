@@ -8,7 +8,7 @@ import type { Paged } from "../lib/types";
 import { Modal, Segmented, Spinner } from "./ui";
 import { Pager } from "./Pager";
 import { dateTime, ms, num } from "../lib/format";
-import { AppLogAt } from "./clients";
+import { AppLogAt, RequestResponse } from "./clients";
 
 const RED = "#dc3c3d", ORANGE = "#f18a59", GREY = "#9c9c9c", GREEN = "#0aac23";
 export const statusColor = (s: number) => (s >= 500 ? RED : s >= 400 ? ORANGE : s >= 300 ? GREY : GREEN);
@@ -230,9 +230,11 @@ function ApiCalls({ apis, window: w, onOpen }: { apis: { id: number; name: strin
 }
 
 /** CPU / memory point of a process clicked: that moment + the requests its APIs handled (or why there are none). */
-export function ProcPointModal({ processId, t, bin, onClose }: { processId: number; t: number; bin: number; onClose: () => void }) {
-  const { data, isLoading } = useQuery<any>({ queryKey: ["proc-point", processId, t, bin], queryFn: () => api(`/api/processes/${processId}/point?t=${t}&bin=${bin}`) });
+export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClose }: { processId: number; t?: number; bin?: number; from?: number; to?: number; onClose: () => void }) {
+  const qs = rFrom != null && rTo != null ? `from=${rFrom}&to=${rTo}` : `t=${t}&bin=${bin}`;
+  const { data, isLoading } = useQuery<any>({ queryKey: ["proc-point", processId, qs], queryFn: () => api(`/api/processes/${processId}/point?${qs}`) });
   const [drill, setDrill] = useState<number | null>(null);
+  const win = data ? (data.api_window ?? { from: data.from, to: data.to }) : null;
   return (
     <Modal wide="xl" title={data ? `${data.process.display_name} · ${windowLabel(data.from, data.to)}` : "Loading…"} onClose={onClose}>
       {isLoading || !data ? <Spinner /> : <div className="space-y-4">
@@ -242,17 +244,60 @@ export function ProcPointModal({ processId, t, bin, onClose }: { processId: numb
         </div>
         {!data.metrics?.samples && <div className="text-xs text-muted">No sample was recorded in this interval (process samples are taken every 60 s).</div>}
         {data.requests ? <>
-          <div className="text-sm font-medium">Requests handled by {data.apis.map((a: any) => a.name).join(", ")} in this interval</div>
+          <div className="text-sm font-medium">Requests handled by {data.apis.map((a: any) => a.name).join(", ")} · {windowLabel(win.from, win.to)}</div>
           <SummaryGrid s={data.requests} />
           <div className="grid md:grid-cols-2 gap-4">
-            <div><div className="text-xs font-medium mb-1">Status codes</div><CodeTable codes={data.requests.codes} /></div>
+            <div><div className="text-xs font-medium mb-1">Status codes (what Apache answered)</div><CodeTable codes={data.requests.codes} /></div>
             <div><div className="text-xs font-medium mb-1">Top endpoints</div>{data.requests.endpoints.map((e: any) => <div key={e.endpoint} className="flex text-xs gap-2"><span className="font-mono truncate flex-1">{e.endpoint}</span><span className="tabular-nums">{num(e.total)}</span></div>)}</div>
           </div>
-          <ApiCalls apis={data.apis} window={{ from: data.from, to: data.to }} onOpen={setDrill} />
-        </> : <div className="rounded-lg bg-panel2 px-3 py-2 text-sm text-muted">Request-level metrics are not available: no API is mapped to this process. Map one in API Visualization → Edit API → "Runs on".</div>}
+          <div className="rounded-lg border border-line p-3">
+            <div className="flex flex-wrap items-center gap-2 mb-2">
+              <span className="text-sm font-medium">API calls with this process's CPU / memory at that moment</span>
+              <span className="text-[11px] text-muted">expand a call: Apache's answer next to what the app logged — e.g. the app returned 200 but Apache answered 404</span>
+              {data.apis.length === 1 && <button className="btn text-xs ml-auto" onClick={() => setDrill(data.apis[0].id)}><ExternalLink size={12} />Status codes and endpoints</button>}
+            </div>
+            <ProcRequestsTable processId={processId} from={win.from} to={win.to} />
+          </div>
+        </> : <div className="rounded-lg bg-panel2 px-3 py-2 text-sm text-muted">Request-level metrics are not available: no API is mapped to this process. Map one in API Visualization → Edit API → "Runs on", or use "Reverse proxies" below the graphs.</div>}
       </div>}
-      {drill && data && <IntervalModal serviceId={drill} from={data.from} to={data.to} onClose={() => setDrill(null)} />}
+      {drill && win && <IntervalModal serviceId={drill} from={win.from} to={win.to} onClose={() => setDrill(null)} />}
     </Modal>
+  );
+}
+
+/** The API calls a process served in a window (pages of 10), with its CPU / memory at each call; a row expands to request + response. */
+export function ProcRequestsTable({ processId, from, to }: { processId: number; from: number; to: number }) {
+  const [status, setStatus] = useState("all");
+  const [page, setPage] = useState(1);
+  const [open, setOpen] = useState<string | null>(null);
+  const p = new URLSearchParams({ from: String(from), to: String(to), page: String(page), pageSize: "10" });
+  if (status !== "all") p.set("status", status);
+  const { data, isLoading } = useQuery<any>({ queryKey: ["proc-requests", processId, p.toString()], queryFn: () => api(`/api/processes/${processId}/requests?${p}`), placeholderData: keepPreviousData });
+  return (
+    <div>
+      <Segmented value={status} onChange={(v) => { setStatus(v); setPage(1); }} options={STATUS_TABS} />
+      {isLoading ? <Spinner /> : (
+        <div className="overflow-x-auto mt-2"><table className="w-full text-xs">
+          <thead><tr>{["", "Time", "API", "Method", "Request", "Apache answered", "Time taken", "Process CPU", "Process memory"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <tbody>{(data?.rows ?? []).map((r: any) => {
+            const k = `${r.service_id}-${r.ts}-${r.seq}`;
+            return [
+              <tr key={k} className="hover:bg-panel2/60 cursor-pointer" onClick={() => setOpen(open === k ? null : k)} title="Show the request and the response">
+                <td className="td w-5 text-muted">{open === k ? "▾" : "▸"}</td>
+                <td className="td whitespace-nowrap">{dateTime(r.ts)}</td><td className="td">{r.api}</td><td className="td font-mono">{r.method}</td>
+                <td className="td font-mono break-all max-w-md">{r.path}</td>
+                <td className="td"><b style={{ color: statusColor(r.status) }}>{r.status}</b></td>
+                <td className="td">{ms(r.duration_ms)}</td>
+                <td className="td tabular-nums">{r.cpu != null ? `${r.cpu}%` : "—"}</td><td className="td tabular-nums">{r.mem_mb != null ? `${num(r.mem_mb)} MB` : "—"}</td>
+              </tr>,
+              open === k && <tr key={`${k}-o`}><td colSpan={9} className="px-3 pb-3"><RequestResponse r={{ ...r, ip: r.client_ip }} serviceId={r.service_id} /></td></tr>,
+            ];
+          })}</tbody>
+        </table></div>
+      )}
+      {!isLoading && !data?.rows?.length && <div className="text-xs text-muted py-3 text-center">No API calls in this window.</div>}
+      <Pager page={data?.page ?? 1} total={data?.total ?? 0} onPage={setPage} noun="calls" />
+    </div>
   );
 }
 
@@ -269,11 +314,12 @@ export function ServerPointModal({ serverId, t, bin, onClose }: { serverId: numb
           <Box k="RAM peak" v={m.ram_max != null ? `${m.ram_max}%` : "—"} /><Box k="Disk" v={m.disk != null ? `${m.disk}%` : "—"} /><Box k="Load" v={m.load1 ?? "—"} />
         </div>
         <div>
-          <div className="text-sm font-medium mb-1">Processes using the most CPU / memory then</div>
+          <div className="text-sm font-medium mb-1">Processes using the most CPU / memory then <span className="text-xs text-muted font-normal">sorted by average CPU, then memory · click one to open it</span></div>
           {!data.top.length ? <div className="text-xs text-muted">No process samples in this interval (PM2 apps and monitored processes are sampled every 60 s).</div> : (
             <table className="w-full text-xs"><thead><tr>{["Process", "CPU avg", "CPU peak", "Memory avg", "Memory peak"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
               <tbody>{data.top.map((p: any) => { const I = KIND_ICON[p.kind] ?? Boxes; return (
-                <tr key={p.id}><td className="td"><span className="inline-flex items-center gap-1.5"><I size={12} />{p.display_name}{p.space === "sudo" && <span className="text-[10px] text-serious">sudo</span>}</span></td>
+                <tr key={p.id} className="hover:bg-panel2/60"><td className="td"><Link to={`/servers/${serverId}?proc=${p.id}&kind=${p.kind}&name=${encodeURIComponent(p.display_name)}`} onClick={onClose}
+                  className="inline-flex items-center gap-1.5 hover:text-accent hover:underline" title={`Open ${p.display_name}`}><I size={12} />{p.display_name}{p.space === "sudo" && <span className="text-[10px] text-serious">sudo</span>}</Link></td>
                   <td className="td tabular-nums">{p.cpu ?? "—"}%</td><td className="td tabular-nums">{p.cpu_max != null ? `${p.cpu_max}%` : "—"}</td>
                   <td className="td tabular-nums">{p.mem_mb ?? "—"} MB</td><td className="td tabular-nums">{p.mem_max != null ? `${p.mem_max} MB` : "—"}</td></tr>); })}</tbody></table>
           )}

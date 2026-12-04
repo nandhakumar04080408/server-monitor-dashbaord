@@ -4,11 +4,13 @@ import { q, one, nowS } from "../db/index.js";
 import { encrypt } from "../crypto.js";
 import { manager } from "../monitor/manager.js";
 import { Transport } from "../ssh/transport.js";
-import { tailers, logFilesOf } from "../omn/tailer.js";
+import { tailers, logFilesOf, parseAccessLine } from "../omn/tailer.js";
 import { findLogLine } from "./misc.js";
 import { methodSql } from "../omn/endpoint.js";
 import { windowOf, fillSeries, barBin, lineBin, type Window } from "./range.js";
 import { windowSummary, statusCodes, endpointTable } from "../omn/analytics.js";
+import { parseApacheProxyRoutes } from "../omn/proxy.js";
+import { shQuote } from "../ssh/transport.js";
 export { rangeOf } from "./range.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
@@ -201,6 +203,74 @@ export async function serverRoutes(app: FastifyInstance) {
       const [t, size, path] = l.split("\t");
       return { path, size: Number(size), mtime: Math.round(Number(t) * 1000), type: guessLogType(path ?? "") };
     }).filter((f) => f.path);
+  });
+
+  /** Apache reverse-proxy routes whose backend port is owned by a selected PM2 app or tmux pane. */
+  app.get<{ Params: { id: string }; Querystring: { processId?: string; logPaths?: string } }>("/api/servers/:id/proxy-mappings", async (req, reply) => {
+    const serverId = Number(req.params.id), processId = Number(req.query.processId);
+    const proc = one<any>("SELECT id, server_id, kind, state FROM processes WHERE id=$1 AND server_id=$2 AND kind IN ('pm2','tmux')", [processId, serverId]);
+    if (!proc) return reply.code(404).send({ error: "PM2 app or tmux pane not found on this server" });
+    const agent = manager.get(serverId);
+    if (!agent) return reply.code(409).send({ error: "Server is not connected" });
+
+    const state = typeof proc.state === "string" ? JSON.parse(proc.state || "{}") : (proc.state ?? {});
+    const roots = new Set<number>();
+    if (proc.kind === "pm2" && Number(state.pid) > 0) roots.add(Number(state.pid));
+    if (proc.kind === "tmux") for (const child of state.processes ?? []) if (Number(child.pid) > 0) roots.add(Number(child.pid));
+    const command = [
+      "printf '@@LISTEN\\n'; if command -v ss >/dev/null 2>&1; then ss -ltnpH 2>&1; else echo '@@NO_SS'; fi",
+      "printf '\\n@@PROCS\\n'; ps -eo pid=,ppid= 2>/dev/null",
+      "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true",
+    ].join("; ");
+    const output = (await agent.exec(command, 30000)).stdout;
+    const sections = new Map<string, string[]>();
+    let section = "";
+    for (const line of output.split("\n")) {
+      const marker = line.match(/^@@(LISTEN|PROCS|APACHE|NO_SS)$/);
+      if (marker) { section = marker[1]; sections.set(section, []); continue; }
+      if (section) sections.get(section)!.push(line);
+    }
+    if (sections.has("NO_SS")) return reply.code(409).send({ error: "The server needs `ss` (iproute2) to discover process listening ports" });
+
+    const ppid = new Map<number, number>();
+    for (const line of sections.get("PROCS") ?? []) {
+      const [pid, parent] = line.trim().split(/\s+/).map(Number);
+      if (pid > 0 && parent >= 0) ppid.set(pid, parent);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [pid, parent] of ppid) if (roots.has(parent) && !roots.has(pid)) { roots.add(pid); changed = true; }
+    }
+    const ports = new Set<number>();
+    for (const line of sections.get("LISTEN") ?? []) {
+      const local = line.match(/^\s*LISTEN\s+\S+\s+\S+\s+(\S+)\s+/)?.[1];
+      const port = Number(local?.slice(local.lastIndexOf(":") + 1));
+      if (port > 0 && [...line.matchAll(/pid=(\d+)/g)].some((m) => roots.has(Number(m[1])))) ports.add(port);
+    }
+
+    const logPaths = (req.query.logPaths ?? "").split("\n").filter((path) => path.startsWith("/"));
+    let logHasVhost = false;
+    if (logPaths.length) {
+      const sampleCommand = logPaths.map((path, i) => `echo "@@LOG ${i}"; tail -n 30 -- ${shQuote(path)} 2>/dev/null`).join("; ");
+      const samples = (await agent.exec(sampleCommand, 20000)).stdout.split("\n");
+      const withVhost = new Set<number>();
+      let current = -1;
+      for (const line of samples) {
+        const marker = line.match(/^@@LOG (\d+)$/);
+        if (marker) { current = Number(marker[1]); continue; }
+        if (current >= 0 && parseAccessLine(line)?.vhost) withVhost.add(current);
+      }
+      logHasVhost = logPaths.every((_, i) => withVhost.has(i));
+    }
+    const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports);
+    const proxies = routes.map((route) => {
+      const apiVhost = logHasVhost ? route.vhost : "";
+      const existing = one<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND process_id=$2 AND path_regex=$3 AND vhost=$4 LIMIT 1",
+        [serverId, processId, route.path_regex, apiVhost]);
+      return { ...route, api_vhost: apiVhost, configured: existing ?? null };
+    });
+    return { ports: [...ports].sort((a, b) => a - b), log_has_vhost: logHasVhost, proxies };
   });
 
   app.post<{ Params: { id: string } }>("/api/servers/:id/reconnect", { preHandler: app.adminOnly }, async (req) => {
@@ -416,16 +486,53 @@ export async function serverRoutes(app: FastifyInstance) {
       FROM process_metrics WHERE process_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from, w.to])
       : q(`SELECT (ts / ${B}) * ${B} AS t, round(sum(cpu_sum) * 0.1 / sum(n), 1) AS cpu, NULL AS cpu_max, round(sum(mem_sum) * 1.0 / sum(n), 1) AS mem_mb, NULL AS mem_max, max(restarts) AS restarts
       FROM process_metrics_5m WHERE process_id = $1 AND ts >= $2 AND ts <= $3 GROUP BY 1 ORDER BY 1`, [id, w.from - (w.from % 300), w.to]);
-    return { ...ms(w), points };
+    // requests to the APIs this process serves, per slot — marked on its CPU / memory graphs
+    const sids = q<{ id: number }>("SELECT id FROM omn_services WHERE process_id=$1", [id]).map((s) => s.id);
+    const requests = sids.length ? q(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total, sum(err_4xx + err_5xx + empty_200) AS failed
+      FROM api_stats WHERE service_id IN (${sids.join(",")}) AND bucket >= $1 AND bucket <= $2 GROUP BY 1 HAVING sum(total) > 0 ORDER BY 1`, [w.from - (w.from % B), w.to]) : [];
+    return { ...ms(w), points, requests, has_api: sids.length > 0 };
+  });
+
+  /** How the process was started, and every change of it (newest first). */
+  app.get<{ Params: { id: string } }>("/api/processes/:id/launches", async (req) =>
+    q<any>("SELECT ts, launch AS lj FROM process_launches WHERE process_id=$1 ORDER BY ts DESC LIMIT 50", [Number(req.params.id)])
+      .map((r) => { let l: any = {}; try { l = JSON.parse(r.lj); } catch { /* keep */ } return { ts: r.ts, ...l }; }));
+
+  /** Requests to the APIs this process serves in a window, each with the process's CPU / memory at that moment (nearest 60 s sample). */
+  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string; status?: string; page?: string; pageSize?: string } }>("/api/processes/:id/requests", async (req, reply) => {
+    const id = Number(req.params.id);
+    const from = Math.floor(Number(req.query.from) / 1000), to = Math.ceil(Number(req.query.to) / 1000);
+    if (!from || !to || to <= from) return reply.code(400).send({ error: "from and to are required" });
+    const sids = q<{ id: number }>("SELECT id FROM omn_services WHERE process_id=$1", [id]).map((s) => s.id);
+    if (!sids.length) return { rows: [], total: 0, page: 1, pageSize: 10, has_api: false };
+    const st = req.query.status;
+    const cond = st === "ok" ? "AND r.status < 400" : st === "4xx" ? "AND r.status BETWEEN 400 AND 499" : st === "5xx" ? "AND r.status >= 500" : st === "failed" ? "AND r.status >= 400" : "";
+    const base = `FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id LEFT JOIN omn_services o ON o.id = r.service_id
+      WHERE r.service_id IN (${sids.join(",")}) AND r.ts >= $1 AND r.ts < $2 ${cond}`;
+    const total = one<{ n: number }>(`SELECT count(*) AS n ${base}`, [from, to])?.n ?? 0;
+    const pageSize = Math.min(100, Number(req.query.pageSize) || 10);
+    const page = Math.min(Math.max(1, Math.ceil(total / pageSize)), Math.max(1, Number(req.query.page) || 1));
+    const rows = q(`SELECT r.service_id, o.name AS api, r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint,
+        r.client_ip, r.vhost, r.duration_ms, r.bytes,
+        -- the process sample nearest the request: the last one at / before it (within 90 s), else the first one after it
+        COALESCE((SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts BETWEEN r.ts - 90 AND r.ts ORDER BY m.ts DESC LIMIT 1),
+                 (SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS cpu,
+        COALESCE((SELECT m.mem_mb FROM process_metrics m WHERE m.process_id = ${id} AND m.ts BETWEEN r.ts - 90 AND r.ts ORDER BY m.ts DESC LIMIT 1),
+                 (SELECT m.mem_mb FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS mem_mb
+      ${base} ORDER BY r.ts DESC, r.seq DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, [from, to]);
+    return { rows, total, page, pageSize, has_api: true };
   });
 
   /** One CPU / memory point clicked: the process at that time + the requests its APIs handled in that interval (if it serves any). */
-  app.get<{ Params: { id: string }; Querystring: { t?: string; bin?: string } }>("/api/processes/:id/point", async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { t?: string; bin?: string; from?: string; to?: string } }>("/api/processes/:id/point", async (req, reply) => {
     const id = Number(req.params.id);
     const p = one<any>("SELECT id, server_id, kind, display_name, space FROM processes WHERE id=$1", [id]);
     if (!p) return reply.code(404).send({ error: "Not found" });
-    const from = Math.floor(Number(req.query.t) / 1000), bin = Math.max(60, Math.floor(Number(req.query.bin) / 1000) || 60), to = from + bin;
-    if (!from) return reply.code(400).send({ error: "t is required" });
+    // a clicked moment (t + bin) or a chosen / dragged range (from + to, epoch ms)
+    const ranged = !!(req.query.from && req.query.to);
+    const from = Math.floor(Number(ranged ? req.query.from : req.query.t) / 1000);
+    const bin = ranged ? Math.max(60, Math.ceil(Number(req.query.to) / 1000) - from) : Math.max(60, Math.floor(Number(req.query.bin) / 1000) || 60), to = from + bin;
+    if (!from) return reply.code(400).send({ error: "t or from / to is required" });
     const raw = from > nowS() - 47 * 3600;
     const m = raw ? one(`SELECT count(*) AS samples, round(avg(cpu)/10.0,1) AS cpu, round(max(cpu)/10.0,1) AS cpu_max, round(avg(mem_mb),1) AS mem_mb, max(mem_mb) AS mem_max, max(restarts) AS restarts
         FROM process_metrics WHERE process_id=$1 AND ts >= $2 AND ts < $3`, [id, from, to])
@@ -433,8 +540,9 @@ export async function serverRoutes(app: FastifyInstance) {
         FROM process_metrics_5m WHERE process_id=$1 AND ts >= $2 AND ts < $3`, [id, from - (from % 300), to]);
     const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE process_id=$1", [id]);
     const ids = svcs.map((s) => s.id);
-    const requests = ids.length ? { ...windowSummary(ids, from, to), codes: statusCodes(ids, from, to), endpoints: endpointTable(ids, from, to, { limit: 5 }).rows } : null;
-    return { process: p, from: from * 1000, to: to * 1000, metrics: m, apis: svcs, requests };
+    const apiFrom = Math.floor(from / 60) * 60, apiTo = Math.max(apiFrom + 60, Math.ceil(to / 60) * 60);
+    const requests = ids.length ? { ...windowSummary(ids, apiFrom, apiTo), codes: statusCodes(ids, apiFrom, apiTo), endpoints: endpointTable(ids, apiFrom, apiTo, { limit: 5 }).rows } : null;
+    return { process: p, from: from * 1000, to: to * 1000, api_window: { from: apiFrom * 1000, to: apiTo * 1000 }, metrics: m, apis: svcs, requests };
   });
 
   app.get<{ Params: { id: string } }>("/api/processes/:id/snapshot", async (req, reply) => {

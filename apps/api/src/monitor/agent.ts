@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { q, run, tx, nowS } from "../db/index.js";
+import { q, one, run, tx, nowS } from "../db/index.js";
 import { decrypt } from "../crypto.js";
 import { Transport, RemoteStream, shQuote } from "../ssh/transport.js";
 import { parseFrame, tmuxPaneState, pm2State, svcState, type Frame } from "./frame.js";
@@ -28,6 +28,34 @@ interface ProcMem {
   id: number; kind: string; key: string; display_name: string; space: string; monitored: boolean; hidden: boolean;
   status: string; raw_status?: string; restarts: number; cpu?: number; mem_mb?: number; state: any; last_capture: string | null;
   sig?: string; writtenAt?: number;
+  /** how it was started: JSON {cmd, cwd, user} — the last one seen while it ran (kept when it stops / vanishes) */
+  launch?: string | null;
+}
+
+const SHELLS = /^(-?(ba|z|da|k|fi)?sh|tmux|login|sudo|su)$/;
+const listOf = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v ? [v] : []);
+/** The exact command + folder a process runs with (null when it is not running / not known). */
+function launchOf(o: { kind: string; space: string; state: any }, loginUser: string): string | null {
+  const st = o.state ?? {};
+  let cmd = "", cwd = "", user = "";
+  if (o.kind === "pm2") {
+    if (!st.script) return null;
+    const interp = st.interpreter && st.interpreter !== "none" ? String(st.interpreter) : "";
+    cmd = [interp, ...listOf(st.node_args), st.script, ...listOf(st.args)].filter(Boolean).join(" ");
+    cwd = st.cwd ?? "";
+    user = o.space === "sudo" ? "root" : loginUser;
+  } else if (o.kind === "tmux") {
+    // the program running in the pane (not the shell around it), oldest first
+    const procs = [...(st.processes ?? [])].filter((p: any) => !SHELLS.test(String(p.comm ?? ""))).sort((a: any, b: any) => (b.etimes ?? 0) - (a.etimes ?? 0));
+    cmd = procs[0]?.args || (st.command && !SHELLS.test(st.command) ? st.command : "");
+    if (!cmd) return null;
+    cwd = st.path ?? "";
+    user = st.owner ?? "";
+  } else if (o.kind === "systemd") {
+    if (!st.execStart) return null;
+    cmd = st.execStart; cwd = st.workDir ?? ""; user = "";
+  } else return null;
+  return JSON.stringify({ cmd: String(cmd).slice(0, 2000), cwd: String(cwd).slice(0, 500), user });
 }
 
 // Only rows whose meaningful state changed are written; others are refreshed once a minute.
@@ -410,10 +438,18 @@ export class ServerAgent {
             o.status, o.raw_status, o.restarts, o.cpu, o.mem_mb, o.state])[0];
           id = r.id; monitored = r.monitored; writtenAt = now;
         }
+        // the exact start command / folder: recorded when first seen and on every change (kept when it stops — no command then)
+        // in memory once seen; processes preloaded at start-up carry no launch yet → read the stored one (no duplicate history entry)
+        const known = prev && prev.launch !== undefined ? prev.launch : (one<{ lj: string | null }>("SELECT launch AS lj FROM processes WHERE id=$1", [id])?.lj ?? null);
+        const launch = launchOf(o, this.row.username);
+        if (launch && launch !== known) {
+          run("UPDATE processes SET launch=$2 WHERE id=$1", [id, launch]);
+          run("INSERT OR REPLACE INTO process_launches(process_id, ts, launch) VALUES ($1,$2,$3)", [id, now, launch]);
+        }
         const cur: ProcMem = {
           id: id!, kind: o.kind, key: o.key, display_name: o.display_name, space: o.space, monitored, hidden: prev?.hidden ?? false,
           status: o.status, raw_status: o.raw_status, restarts: o.restarts, cpu: o.cpu, mem_mb: o.mem_mb, state: o.state,
-          last_capture: prev?.last_capture ?? null, sig, writtenAt,
+          last_capture: prev?.last_capture ?? null, sig, writtenAt, launch: launch ?? known,
         };
         if (o.kind === "tmux") {
           const capKey = `${o.state.socket}|${o.state.session}:${o.state.window}.${o.state.pane}`;

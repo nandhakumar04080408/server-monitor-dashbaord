@@ -5,6 +5,7 @@ export interface Pm2Proc {
   uptime: number; created_at: number; exec_mode: string; instances: number; cpu: number; memory: number;
   out_log?: string; err_log?: string; exit_code?: number; script?: string; cwd?: string; version?: string;
   node_version?: string; autorestart?: boolean; watch?: boolean;
+  args?: string[] | string; interpreter?: string; node_args?: string[] | string;
 }
 export interface TtyProc { pid: number; ppid: number; stat: string; cpu: number; mem: number; rssKb: number; etimes: number; comm: string; args: string }
 export interface TmuxPane {
@@ -13,7 +14,7 @@ export interface TmuxPane {
   processes: TtyProc[];
 }
 export interface SvcUnit { unit: string; load: string; active: string; sub: string; description: string }
-export interface SvcDetail { unit: string; restarts: number; mainPid: number; exitStatus: number; memoryBytes: number | null; activeSince: number; cpuNs: number | null }
+export interface SvcDetail { unit: string; restarts: number; mainPid: number; exitStatus: number; memoryBytes: number | null; activeSince: number; cpuNs: number | null; execStart?: string; workDir?: string }
 export interface Disk { mount: string; fs: string; total: number; used: number; avail: number }
 
 export interface Frame {
@@ -87,6 +88,7 @@ export function parseFrame(lines: string[]): Frame | null {
           memoryBytes: /^\d+$/.test(c[4] ?? "") ? Number(c[4]) : null, activeSince: num(c[5]),
           // total CPU time of the unit's processes (systemd CPU accounting); "[not set]" when accounting is off
           cpuNs: /^\d+$/.test(c[6] ?? "") ? Number(c[6]) : null,
+          execStart: (c[7] ?? "").trim() || undefined, workDir: (c[8] ?? "").trim() || undefined,
         };
         break;
     }

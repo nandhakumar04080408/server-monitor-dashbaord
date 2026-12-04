@@ -8,7 +8,7 @@ import type { LogFile } from "../lib/types";
 import { LogSearch } from "./LogSearch";
 import { TimeChart, seriesColor } from "./Chart";
 
-export interface LogLine { t: number; text: string }
+export interface LogLine { t: number; text: string; /** when it reached this page (live matching uses one clock for both sides) */ at?: number }
 type Source = { processId?: number; serviceId?: number; file?: string; apiOnly?: boolean };
 
 const MONTHS: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
@@ -48,7 +48,7 @@ export function useLogStream(src: Source | null, paused = false) {
       const now = Date.now();
       setLines((prev) => {
         let next = prev.slice();
-        for (const l of data.lines as string[]) { if (l === "@@CLEAR") next = []; else next.push({ t: lineTime(l, now), text: l }); }
+        for (const l of data.lines as string[]) { if (l === "@@CLEAR") next = []; else next.push({ t: lineTime(l, now), text: l, at: now }); }
         return next.slice(-5000);
       });
     }
