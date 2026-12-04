@@ -57,6 +57,7 @@ function launchOf(o: { kind: string; space: string; state: any }, loginUser: str
   } else return null;
   return JSON.stringify({ cmd: String(cmd).slice(0, 2000), cwd: String(cwd).slice(0, 500), user });
 }
+interface PaneCapture { ts: number; screen: string }
 
 // Only rows whose meaningful state changed are written; others are refreshed once a minute.
 const UPSERT_PROC = `INSERT INTO processes(server_id, kind, key, display_name, space, monitored, status, raw_status, restarts, cpu, mem_mb, state, last_seen)
@@ -102,6 +103,7 @@ export class ServerAgent {
   private stream: RemoteStream | null = null;
   private lines: string[] = [];
   private procs = new Map<string, ProcMem>();
+  private paneCaptures = new Map<number, PaneCapture[]>();
   private stopped = false;
   private backoff = 5000;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -454,9 +456,17 @@ export class ServerAgent {
         if (o.kind === "tmux") {
           const capKey = `${o.state.socket}|${o.state.session}:${o.state.window}.${o.state.pane}`;
           const cap = f.captures[capKey];
-          if (cap !== undefined && cap !== cur.last_capture) {
-            cur.last_capture = cap;
-            run("UPDATE processes SET last_capture=$2 WHERE id=$1", [cur.id, cap]);
+          if (cap !== undefined) {
+            const history = this.paneCaptures.get(cur.id) ?? [];
+            if (history[history.length - 1]?.ts !== f.ts) {
+              history.push({ ts: f.ts, screen: cap.slice(-6000) });
+              while (history.length > 31 || (history[0]?.ts ?? f.ts) < f.ts - 900) history.shift();
+              this.paneCaptures.set(cur.id, history);
+            }
+            if (cap !== cur.last_capture) {
+              cur.last_capture = cap;
+              run("UPDATE processes SET last_capture=$2 WHERE id=$1", [cur.id, cap]);
+            }
           }
         }
         this.procs.set(k, cur);
@@ -514,6 +524,14 @@ export class ServerAgent {
   liveProc(id: number) {
     for (const p of this.procs.values()) if (p.id === id) return p;
     return null;
+  }
+
+  /** The closest pane screens before and after a request, retained in memory for up to 15 minutes. */
+  tmuxScreensAt(processId: number, tsMs: number): PaneCapture[] {
+    const target = Math.floor(tsMs / 1000), history = this.paneCaptures.get(processId) ?? [];
+    const before = [...history].reverse().find((x) => x.ts <= target && target - x.ts <= 90);
+    const after = history.find((x) => x.ts >= target && x.ts - target <= 90);
+    return [before, after].filter((x, i, a): x is PaneCapture => !!x && a.indexOf(x) === i);
   }
 
   private async detectTransition(prev: ProcMem, cur: ProcMem) {

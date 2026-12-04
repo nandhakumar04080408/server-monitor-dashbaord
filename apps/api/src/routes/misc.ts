@@ -273,6 +273,8 @@ export async function miscRoutes(app: FastifyInstance) {
     if (req.body?.rebuild) {
       if ((req.user as any)?.role !== "admin") return reply.code(403).send({ error: "Only an admin can rebuild an API's data" });
       await tailers.reload([id]);
+      // answer once the log has been read back (at most 2 minutes), so the page refetches complete numbers
+      await Promise.race([tailers.whenIdle(id), new Promise((r) => setTimeout(r, 120000))]);
       return { ok: true, rebuilt: true, at: Date.now() };
     }
     await tailers.flushNow();

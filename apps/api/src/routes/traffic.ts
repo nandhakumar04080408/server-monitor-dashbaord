@@ -19,12 +19,13 @@ const LINE_CAP = 20000;   // lines read from the log per request (newest kept)
 
 /** Clients (IPs) of a scope in a window, exact, from the hourly client_stats. */
 function clientTable(scope: string, args: unknown[], from: number, to: number, opts: { page: number; pageSize: number; sort?: string; q?: string; scans?: boolean }) {
-  const a = [...args, Math.floor(from / 3600) * 3600, to];
+  const a = [...args, Math.floor(from / 3600) * 3600, to, from, to];
   let f = "";
   if (opts.q) { a.push(`%${opts.q}%`); f += ` AND ip LIKE $${a.length}`; }
   const base = `SELECT ip, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx, max(paths) AS paths,
       min(first_ts) AS first_ts, max(last_ts) AS last_ts
-    FROM client_stats WHERE ${scope} AND hour >= $${args.length + 1} AND hour < $${args.length + 2} ${f} GROUP BY ip`;
+    FROM client_stats WHERE ${scope} AND hour >= $${args.length + 1} AND hour < $${args.length + 2}
+      AND last_ts >= $${args.length + 3} AND first_ts < $${args.length + 4} ${f} GROUP BY ip`;
   const all = q<any>(base, a).map((c) => ({ ...c, first: c.first_ts * 1000, last: c.last_ts * 1000, scan: c.ip !== "(other)" && isScan(c) }));
   const list = opts.scans ? all.filter((c) => c.scan) : all;
   const key = opts.sort === "failed" ? (c: any) => c.err_4xx + c.err_5xx : opts.sort === "paths" ? (c: any) => c.paths : (c: any) => c.total;
@@ -243,7 +244,14 @@ export async function trafficRoutes(app: FastifyInstance) {
     const agent = manager.get(svc.server_id);
     if (!agent) return reply.code(409).send({ error: "Server is not connected" });
     const proc = { id: p.id, name: p.display_name, kind: p.kind };
-    if (p.kind === "tmux") return { process: proc, lines: [], note: "tmux screens carry no timestamps, so the lines of that moment cannot be picked out — open the process Screen / Search instead." };
+    if (p.kind === "tmux") {
+      const captures = agent.tmuxScreensAt(p.id, ts);
+      return {
+        process: proc,
+        lines: captures.map((c) => `=== tmux screen sampled ${new Date(c.ts * 1000).toISOString()} ===\n${c.screen}`),
+        note: captures.length ? null : "No timestamped tmux screen was captured within 90 seconds of this request. Pane screens are kept in memory for 15 minutes while monitoring is connected.",
+      };
+    }
     let out = "";
     if (p.kind === "systemd") {
       const r = await agent.exec(`journalctl -u ${shQuote(p.key)} --since @${Math.floor(ts / 1000) - 3} --until @${Math.floor(ts / 1000) + 4} -o short-iso --no-pager 2>&1 | tail -n 80 | cut -c1-2000`, 20000);

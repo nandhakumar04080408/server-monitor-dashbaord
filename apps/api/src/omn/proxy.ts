@@ -3,7 +3,7 @@
 export interface ProxyRoute {
   /** ServerName of the <VirtualHost> the route is in ("" = main server config) */
   vhost: string;
-  /** URL path as written in ProxyPass ("/neapi/v2/"), or the ProxyPassMatch regex */
+  /** URL path as written in ProxyPass ("/neapi/v2/"), or the fixed start of a ProxyPassMatch regex ("/tiles/") */
   path: string;
   /** the API endpoint filter for it: "^/neapi/v2/" (ProxyPass) or the anchored ProxyPassMatch regex */
   path_regex: string;
@@ -17,6 +17,22 @@ export interface ProxyRoute {
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The fixed text a regex starts with: "^/v2/items/([0-9]+)$" → "/v2/items/" (escaped characters kept as text). */
+function literalPrefix(re: string): string {
+  let out = "";
+  for (let i = re.startsWith("^") ? 1 : 0; i < re.length; i++) {
+    const ch = re[i];
+    if (ch === "\\" && i + 1 < re.length && !/[A-Za-z0-9]/.test(re[i + 1])) { out += re[++i]; continue; }
+    if (/[.*+?()[\]{}|$\\]/.test(ch)) {
+      // a quantifier binds to the character before it: "^/items?" → "/item"
+      if (/[*?{]/.test(ch)) out = out.slice(0, -1);
+      break;
+    }
+    out += ch;
+  }
+  return out;
+}
 
 /** Port of a backend URL: explicit, or 80 / 443 from the scheme. */
 function portOf(url: string): number | null {
@@ -54,13 +70,17 @@ export function parseApacheProxyRoutes(lines: string[], ports: Set<number>): Pro
     }
     const pp = text.match(/^ProxyPass(Match)?\s+(\S+)\s+(\S+)/i);
     if (!pp) continue;
-    const [, isMatch, path, target] = pp;
-    if (target === "!") continue;   // exclusion rule, not a backend
+    const [, isMatch, rawPath, target] = pp;
+    if (target === "!" || rawPath === "!") continue;   // exclusion rule, not a backend
     const port = portOf(target);
     if (port == null || !ports.has(port)) continue;
     let path_regex: string;
-    if (isMatch) path_regex = path.startsWith("^") ? path : `^${path.replace(/^\.\*/, "")}`;
-    else path_regex = `^${escapeRe(path.replace(/\/+$/, "") || "/")}${path.endsWith("/") && path !== "/" ? "/" : ""}`;
+    if (isMatch) path_regex = rawPath.startsWith("^") ? rawPath : `^${rawPath.replace(/^\.\*/, "")}`;
+    else path_regex = `^${escapeRe(rawPath.replace(/\/+$/, "") || "/")}${rawPath.endsWith("/") && rawPath !== "/" ? "/" : ""}`;
+    // shown as its literal start: "^/v2/items/([0-9]+)$" → "/v2/items/"
+    const path = isMatch ? literalPrefix(path_regex) : rawPath;
+    // the whole site proxied ("/", "^/", "^/.*"): that is not one API
+    if (/^\/*$/.test(path)) continue;
     const route: ProxyRoute = { vhost: vhostOf.get(file) ?? "", path, path_regex, target, port, file, line: Number(lineS), match: !!isMatch };
     out.push(route);
     if (vhostOf.has(file)) pending.get(file)!.push(route);

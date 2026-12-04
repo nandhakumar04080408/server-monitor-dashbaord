@@ -7,8 +7,9 @@ type Listener = () => void;
 const liveMap = new Map<number, Live>();
 let liveSnapshot: Record<number, Live> = {};
 const listeners = new Set<Listener>();
-let connected = false;
+let hasConnected = false;
 let ws: WebSocket | null = null;
+let connectionStatus: "connecting" | "connected" | "reconnecting" = "connecting";
 const msgHandlers = new Set<(type: string, data: any) => void>();
 const toastListeners = new Set<(a: Alert) => void>();
 
@@ -20,11 +21,13 @@ function emit() { if (!emitTimer) emitTimer = setTimeout(flush, 250); }
 export function connectLive(qc: QueryClient) {
   if (ws || !tokenStore.get()) return;
   let retry = 1000;
+  connectionStatus = hasConnected ? "reconnecting" : "connecting";
+  emit();
   const open = () => {
     ws = new WebSocket(wsUrl());
-    ws.onopen = () => { connected = true; retry = 1000; emit(); };
+    ws.onopen = () => { hasConnected = true; connectionStatus = "connected"; retry = 1000; emit(); };
     ws.onclose = () => {
-      connected = false; ws = null; emit();
+      ws = null; connectionStatus = hasConnected ? "reconnecting" : "connecting"; emit();
       if (tokenStore.get()) setTimeout(open, retry), (retry = Math.min(retry * 2, 15000));
     };
     ws.onmessage = (ev) => {
@@ -45,7 +48,14 @@ export function connectLive(qc: QueryClient) {
   };
   open();
 }
-export function disconnectLive() { const w = ws; ws = null; w?.close(); }
+export function disconnectLive() {
+  const w = ws;
+  ws = null;
+  hasConnected = false;
+  connectionStatus = "connecting";
+  emit();
+  w?.close();
+}
 
 export function send(msg: unknown) { if (ws?.readyState === 1) ws.send(JSON.stringify(msg)); }
 
@@ -56,8 +66,8 @@ export function useLive(): Record<number, Live> {
 export function useServerLive(id: number): Live | undefined {
   return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => liveSnapshot[id]);
 }
-export function useConnected(): boolean {
-  return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => connected);
+export function useConnectionStatus(): "connecting" | "connected" | "reconnecting" {
+  return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => connectionStatus);
 }
 export function useWsMessages(handler: (type: string, data: any) => void, deps: unknown[] = []) {
   useEffect(() => { msgHandlers.add(handler); return () => { msgHandlers.delete(handler); }; }, deps); // eslint-disable-line

@@ -190,7 +190,7 @@ export default function ServiceDetail() {
 
       <div className="card p-4"><ClientsTable base={`/api/omn-services/${id}`} range={range} title="Clients of this API" hint="only requests to this API's endpoints — click an IP for what it asked and got back" /></div>
 
-      <PeakHours peaks={peaks} range={range} onPick={(h, ep) => setInterval_({ from: h.hour_start, to: h.hour_end, title: `${ep ? `${ep} · ` : ""}${hourLabel(h.hour_start)} — ${num(h.total)} requests` })} />
+      <PeakHours peaks={peaks} range={range} onPick={(h) => setInterval_({ from: h.hour_start, to: h.hour_end, title: `${hourLabel(h.hour_start)} — ${num(h.total)} requests` })} />
 
       <div className="card">
         <div className="px-4 py-3 border-b border-line font-semibold">Requests <span className="text-xs text-muted font-normal">last {range} · newest first · click one for its access-log line</span></div>
@@ -215,25 +215,22 @@ const hourLabel = (t: number) => {
   return `${a.toLocaleDateString(undefined, { month: "short", day: "2-digit" })} ${f(a)}–${f(b)}`;
 };
 
-function PeakHours({ peaks, range, onPick }: { peaks: any; range: string; onPick: (h: any, endpoint?: string) => void }) {
-  const [tab, setTab] = useState<"hours" | "endpoints">("hours");
+function PeakHours({ peaks, range, onPick }: { peaks: any; range: string; onPick: (h: any) => void }) {
   const [page, setPage] = useState(1);
-  const list: any[] = (tab === "hours" ? peaks?.hours : peaks?.endpoints) ?? [];
+  const list: any[] = peaks?.hours ?? [];
   const rows = list.slice((page - 1) * 10, page * 10);
-  const top = peaks?.hours?.[0];
+  const top = list[0];
   return (
     <div className="card">
       <div className="px-4 py-3 border-b border-line flex flex-wrap items-center gap-2">
         <div className="font-semibold">Peak hours</div>
         {top && <span className="text-xs text-muted">busiest: <b className="text-ink">{hourLabel(top.hour_start)} — {num(top.total)} requests</b></span>}
-        <div className="ml-auto"><Segmented value={tab} onChange={(t) => { setTab(t); setPage(1); }} options={[{ id: "hours", label: "Busiest hours" }, { id: "endpoints", label: "Per endpoint" }]} /></div>
       </div>
       {!list.length ? <div className="text-sm text-muted px-4 py-4">No requests in the last {range}.</div> : (
         <div className="overflow-x-auto"><table className="w-full">
-          <thead><tr>{[...(tab === "endpoints" ? ["Endpoint"] : []), "Hour", "Requests", "Avg / min", "Max / min", "Successful", "Failed", "Average", "Slowest"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <thead><tr>{["Hour", "Requests", "Avg / min", "Max / min", "Successful", "Failed", "Average", "Slowest"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
           <tbody>{rows.map((h) => (
-            <tr key={`${h.endpoint ?? ""}${h.hour_start}`} className="hover:bg-panel2/60 cursor-pointer" onClick={() => onPick(h, h.endpoint)} title="Open the requests of this hour">
-              {tab === "endpoints" && <td className="td font-mono text-xs break-all">{h.endpoint}<div className="text-[10px] text-muted font-sans">{num(h.range_total)} in the last {range}</div></td>}
+            <tr key={h.hour_start} className="hover:bg-panel2/60 cursor-pointer" onClick={() => onPick(h)} title="Open the requests of this hour">
               <td className="td text-xs whitespace-nowrap font-medium">{hourLabel(h.hour_start)}</td>
               <td className="td tabular-nums font-medium">{num(h.total)}</td><td className="td tabular-nums">{h.avg_rpm}</td><td className="td tabular-nums">{num(h.max_rpm)}</td>
               <td className="td tabular-nums">{num(h.ok)}</td><td className={clsx("td tabular-nums", h.failed && "text-crit")}>{num(h.failed)}</td>
@@ -242,7 +239,7 @@ function PeakHours({ peaks, range, onPick }: { peaks: any; range: string; onPick
           ))}</tbody>
         </table></div>
       )}
-      {list.length > 0 && <Pager page={page} total={list.length} onPage={setPage} noun={tab === "hours" ? "hours" : "endpoints"} />}
+      {list.length > 0 && <Pager page={page} total={list.length} onPage={setPage} noun="hours" />}
     </div>
   );
 }
@@ -256,54 +253,35 @@ const Tile = ({ k, v, sub, color, onClick }: { k: React.ReactNode; v: string; su
   </button>
 );
 
-const LAT_COLORS = ["#257de0", "#7c5cff", "#e86f2d", "#00a3bf", "#c2478f", "#d4a72c", "#5b8c5a", "#9c9c9c"];
-/** Response time: the slowest request of each endpoint per time slot (lines), and when each endpoint's slowest request happened —
- *  with how many requests that endpoint, this API and the whole web server handled in that minute. */
+/** Response time of the API as a whole (its general path, e.g. /gtfsroutes): the slowest request per time slot as one line,
+ *  and its slowest moments with how many requests this API and the whole web server handled then. */
 function Latency({ id, range, refreshMs, onPick, files, label }: { id: number; range: string; refreshMs: number | false; onPick: (t: number) => void; files: string[]; label: string }) {
   const logs = files.length ? files.join(", ") : "the access log";
-  // one line for the whole API by default; one per endpoint on demand
-  const [per, setPer] = useState<"api" | "endpoint">("api");
   const { data } = useQuery<any>({ queryKey: ["svc-latency", id, range], queryFn: () => api(`/api/omn-services/${id}/latency?range=${range}`), refetchInterval: refreshMs, placeholderData: keepPreviousData });
-  const series = useMemo(() => per === "api"
-    ? [{ name: label, data: (data?.api_points ?? []).map((p: any) => [p.t, p.max_ms] as [number, number | null]), color: LAT_COLORS[0] }]
-    : (data?.endpoints ?? []).map((e: any, i: number) => ({ name: e.endpoint, data: e.points.map((p: any) => [p.t, p.max_ms] as [number, number | null]), color: LAT_COLORS[i % LAT_COLORS.length] })), [data, per, label]);
-  // whole API: its slowest moments, with the API's and the whole server's requests in that slot
+  const series = useMemo(() => [{ name: label, data: (data?.api_points ?? []).map((p: any) => [p.t, p.max_ms] as [number, number | null]), color: "#257de0" }], [data, label]);
   const slowest = useMemo(() => (data?.api_points ?? []).filter((p: any) => p.max_ms != null).sort((a: any, b: any) => b.max_ms - a.max_ms).slice(0, 8)
     .map((p: any) => ({ ...p, server: (data?.server_points ?? []).find((x: any) => x.t === p.t)?.total ?? 0 })), [data]);
   const extra = (t: number) => {
     if (!data) return "";
-    const eps = per === "api" ? [] : data.endpoints.map((e: any) => ({ n: e.endpoint, c: e.points.find((p: any) => p.t === t)?.total ?? 0 })).filter((x: any) => x.c > 0);
     const api_ = data.api_points.find((p: any) => p.t === t)?.total ?? 0, srv = data.server_points.find((p: any) => p.t === t)?.total ?? 0;
-    return (eps.length ? eps.map((x: any) => `${x.n}: <b>${num(x.c)}</b> requests`).join("<br/>") + "<br/>" : "") + `This API: <b>${num(api_)}</b> · whole server: <b>${num(srv)}</b> requests`;
+    return `This API: <b>${num(api_)}</b> · whole server: <b>${num(srv)}</b> requests`;
   };
   return (
     <div className="card p-4">
       <div className="flex flex-wrap items-center gap-2 mb-1">
-        <span className="font-semibold">Response time</span>
-        <span className="text-xs text-muted">slowest request {per === "api" ? "of the API" : "per endpoint"}, per {data ? slot(data.bin) : "slot"} — slots without a timed request are bridged by the line</span>
-        <div className="ml-auto"><Segmented value={per} onChange={setPer} options={[{ id: "api", label: `Whole API (${label})` }, { id: "endpoint", label: "Per endpoint" }]} /></div>
+        <span className="font-semibold">Response time <span className="font-mono text-sm">{label}</span></span>
+        <span className="text-xs text-muted">slowest request of the API, per {data ? slot(data.bin) : "slot"} — slots without a timed request are bridged by the line</span>
       </div>
       {!data ? <Spinner /> : !data.timed ? <Empty title="No response times yet">None of the lines read from {logs} end with a response time. Apache adds it with <code>%D</code> as the last field of the LogFormat (e.g. <code>{'LogFormat "%h %l %u %t \\"%r\\" %>s %b \\"%{Referer}i\\" \\"%{User-Agent}i\\" %D"'}</code>) — and the API must read the file that CustomLog writes with that format (Edit API → Log files).</Empty> : <>
         <TimeChart dots connect unit=" ms" valueFormat={msFmt} series={series} xMin={data.from} xMax={data.to} onPick={onPick} tooltipExtra={extra} />
-        {per === "api" ? (
-          <div className="overflow-x-auto mt-3"><table className="w-full text-xs">
-            <thead><tr>{["Slowest moments", "Slowest request", "Requests to this API then", "Requests to the whole server then"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
-            <tbody>{slowest.map((p: any) => (
-              <tr key={p.t} className="hover:bg-panel2/60 cursor-pointer" onClick={() => onPick(p.t)} title="Open the requests of that slot">
-                <td className="td whitespace-nowrap">{new Date(p.t).toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td>
-                <td className="td font-semibold">{ms(p.max_ms)}</td><td className="td tabular-nums">{num(p.total)}</td><td className="td tabular-nums">{num(p.server)}</td>
-              </tr>))}</tbody>
-          </table></div>
-        ) : <div className="overflow-x-auto mt-3"><table className="w-full text-xs">
-          <thead><tr>{["Endpoint", "Slowest request", "When", "Requests to this endpoint then", "Requests to this API then", "Requests to the whole server then"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
-          <tbody>{data.endpoints.map((e: any, i: number) => (
-            <tr key={e.endpoint} className="hover:bg-panel2/60 cursor-pointer" onClick={() => e.peak && onPick(e.peak.t)} title="Open the requests of that minute">
-              <td className="td font-mono whitespace-nowrap"><span className="inline-block h-2 w-2 rounded-full mr-1.5" style={{ background: LAT_COLORS[i % LAT_COLORS.length] }} />{e.endpoint}</td>
-              <td className="td font-semibold">{ms(e.max_ms)}</td>
-              <td className="td whitespace-nowrap">{e.peak ? new Date(e.peak.t).toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—"}</td>
-              <td className="td tabular-nums">{num(e.peak?.endpoint_requests)}</td><td className="td tabular-nums">{num(e.peak?.api_requests)}</td><td className="td tabular-nums">{num(e.peak?.server_requests)}</td>
+        <div className="overflow-x-auto mt-3"><table className="w-full text-xs">
+          <thead><tr>{["Slowest moments", "Slowest request", "Requests to this API then", "Requests to the whole server then"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <tbody>{slowest.map((p: any) => (
+            <tr key={p.t} className="hover:bg-panel2/60 cursor-pointer" onClick={() => onPick(p.t)} title="Open the requests of that slot">
+              <td className="td whitespace-nowrap">{new Date(p.t).toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td>
+              <td className="td font-semibold">{ms(p.max_ms)}</td><td className="td tabular-nums">{num(p.total)}</td><td className="td tabular-nums">{num(p.server)}</td>
             </tr>))}</tbody>
-        </table></div>}
+        </table></div>
       </>}
     </div>
   );

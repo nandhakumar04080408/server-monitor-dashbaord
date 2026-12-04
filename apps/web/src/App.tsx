@@ -5,7 +5,7 @@ import clsx from "clsx";
 import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Sun, Moon, Menu, Wifi, WifiOff } from "lucide-react";
 import { tokenStore, currentUser, api } from "./lib/api";
 import { confirmDialog } from "./lib/confirm";
-import { connectLive, disconnectLive, useConnected, onAlertToast } from "./lib/live";
+import { connectLive, disconnectLive, useConnectionStatus, onAlertToast } from "./lib/live";
 import type { Alert, Product } from "./lib/types";
 import { AlertsPane, useActiveAlerts, AlertDetail } from "./components/alerts";
 import { Severity, STATUS_META, ConfirmHost } from "./components/ui";
@@ -50,7 +50,8 @@ function Shell() {
   const [pane, setPane] = useState(() => window.innerWidth > 1280);
   const [nav, setNav] = useState(false);
   const [dark, setDark] = useState(document.documentElement.classList.contains("dark"));
-  const connected = useConnected();
+  const connectionStatus = useConnectionStatus();
+  const connected = connectionStatus === "connected";
   const { data: alerts = [] } = useActiveAlerts();
   const openCount = alerts.length; // active = not acknowledged yet, same number everywhere
   const navigate = useNavigate();
@@ -128,8 +129,8 @@ function Shell() {
       <div className="flex-1 flex flex-col min-w-0">
         <header className="h-14 border-b border-line bg-panel flex items-center gap-3 px-4 shrink-0">
           <button className="lg:hidden text-muted" onClick={() => setNav(true)}><Menu size={20} /></button>
-          <div className={clsx("flex items-center gap-1.5 text-xs", connected ? "text-good" : "text-serious")} title={connected ? "Receiving live updates" : "Reconnecting…"}>
-            {connected ? <Wifi size={14} /> : <WifiOff size={14} />}{connected ? "Live" : "Reconnecting…"}
+          <div className={clsx("flex items-center gap-1.5 text-xs", connected ? "text-good" : "text-serious")} title={connected ? "Receiving live updates" : connectionStatus === "connecting" ? "Connecting to live updates" : "Reconnecting to live updates"}>
+            {connected ? <Wifi size={14} /> : <WifiOff size={14} />}{connected ? "Live" : connectionStatus === "connecting" ? "Connecting…" : "Reconnecting…"}
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button className="btn px-2" onClick={toggleTheme} title="Light / dark">{dark ? <Sun size={15} /> : <Moon size={15} />}</button>

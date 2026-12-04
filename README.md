@@ -22,7 +22,7 @@ WebSocket. Data is kept for **7 days**, and charts load in milliseconds even wit
 | **systemd** | Every service unit. Common stack units (apache2, nginx, mysql, postgres, redis, docker, ssh, cron, pm2-*, omn*, martin, valhalla…) are monitored automatically, and you can switch any other unit on. Shows the restart counter (`NRestarts`) and a live `journalctl -f`. |
 | **Monitor flags** | Per server: watch PM2, tmux and systemd on or off. **Per individual process:** a *Monitor* toggle that decides whether it raises alerts. Bulk on/off is available. |
 | **Evidence before a stop** | When a monitored process **stops, fails or restarts**, the dashboard captures what happened just before: the last 120 error + 80 output log lines (PM2), `journalctl` (systemd) or the last captured screen + processes (tmux, captured every ~30 s). It also records the last known CPU, memory, restarts and exit code. All of this is attached to the alert. |
-| **OMN services** | Search, Offline, Route, Tile and any custom service. Each one is defined by *server + access-log path + URL regex* and **tails the log live over SSH**. Charts: a **line chart** of response time (average and 95th percentile), a traffic line chart, and a **stacked bar chart** of failed counts (4xx / 5xx / empty-200). There is also a searchable failed-request log; tokens are masked before storage. |
+| **OMN services** | Search, Offline, Route, Tile and any custom service. Each one is defined by *server + access-log path + URL regex* and **tails the log live over SSH**. Map it to a PM2 app or tmux pane to compare API request counts with that process's CPU, memory and logs; timestamped tmux screen captures near recent requests are shown when available. API setup can discover Apache `ProxyPass` routes for ports owned by the selected process and create visualizations for checked routes. Charts: a **line chart** of response time (average and 95th percentile), a traffic line chart, and a **stacked bar chart** of failed counts (4xx / 5xx / empty-200). There is also a searchable failed-request log; tokens are masked before storage. |
 | **Alerts pane** | Always available on the right side and filtered by **Stopped · Failed · Restarted · CPU/RAM/Disk · Failed requests · Offline**. Shows toasts, a browser-tab badge, Acknowledge / Resolve, and the captured logs. Alerts resolve themselves when the problem clears. |
 | **Alert rules** | Rules can apply to everyone, a group, one server, one OMN service or one process. **The most specific rule wins**, so CPU can alert at 70 % on one busy server while the rest alert at 90 %. You can set a "must last N seconds" duration, a severity, and an anti-spam push cooldown. On every CPU/RAM/Disk tile, the **Set alert** button creates a server-specific rule in one click. |
 | **Push (FCM)** | Upload the Firebase service account JSON (your existing `service-account.json` works). Add subscriber devices (FCM tokens), choose the minimum severity each device receives, and send a test push to one device or all. |
@@ -153,8 +153,10 @@ tmux kill-session -t server-monitor    # stop
 tmux does not restart the app if it crashes; PM2 does. Prefer PM2 for long-term running.
 
 ### Behind Apache (same as /omn-analytics)
-See `deploy/apache-server-monitor.conf` (WebSocket proxy included). Set `BASE_PATH=/server-monitor` in `.env` and
-build with the same value. Memory use is about 80–120 MB.
+See `deploy/apache-server-monitor.conf` (WebSocket proxy included). Set `BASE_PATH=/server-monitor` in the
+repository `.env`, then run `npm run build`. The web build reads that value and emits sub-path asset URLs; the API
+serves both its UI and API routes beneath `/server-monitor`. Preserve that prefix in the Apache proxy mapping.
+Memory use is about 80–120 MB.
 
 **Backup:** `sqlite3 data/server-monitor.db ".backup /backup/server-monitor-$(date +%F).db"` is safe while the
 app is running. Back up `.env` as well: without `ENCRYPTION_KEY`, the stored passwords and keys can't be decrypted.

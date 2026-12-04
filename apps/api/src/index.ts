@@ -51,17 +51,17 @@ app.setErrorHandler((err: any, _req, reply) => {
   reply.code((err as any).statusCode ?? 500).send({ error: err.message });
 });
 
-app.get("/api/health", async () => {
+app.get(`${config.basePath}/api/health`, async () => {
   return { ok: true, agents: manager.agents.size, ws: hub.count(), db: dbStats() };
 });
 
-await app.register(serverRoutes);
-await app.register(miscRoutes);
-await app.register(logRoutes);
-await app.register(trafficRoutes);
+await app.register(serverRoutes, { prefix: config.basePath });
+await app.register(miscRoutes, { prefix: config.basePath });
+await app.register(logRoutes, { prefix: config.basePath });
+await app.register(trafficRoutes, { prefix: config.basePath });
 
 // ---------------- WebSocket: live updates + log streaming ----------------
-app.get<{ Querystring: { token?: string } }>("/api/ws", { websocket: true }, async (socket, req) => {
+app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { websocket: true }, async (socket, req) => {
   let user: any;
   try { user = app.jwt.verify(req.query.token ?? ""); } catch { socket.close(4401, "unauthorized"); return; }
   const client = hub.add(socket as any, user.username);

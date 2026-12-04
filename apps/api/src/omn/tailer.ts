@@ -87,6 +87,9 @@ interface Req { sid: number; ts: number; status: number; method: string; path: s
 interface Fail { logId: number; ts: number; status: number; method: string; path: string; vhost: string; ip: string; bytes: number; tzo: number }
 interface Compiled { svc: Svc; match: (path: string, vhost: string) => boolean }
 interface Sink { buckets: Map<string, Bucket>; reqs: Req[]; clients: Map<string, Cl> }
+/** Which collected data a read-back writes: the per-minute counts, the sampled request rows, the client IPs. */
+interface Parts { counts: boolean; reqs: boolean; clients: boolean }
+const ALL_PARTS: Parts = { counts: true, reqs: true, clients: true };
 /** Requests of one client IP in one hour (per API, or service 0 = whole log); counters are cumulative, f* = already written. */
 interface Cl { total: number; ok: number; e4: number; e5: number; ft: number; fok: number; f4: number; f5: number; eps: Set<string>; first: number; last: number }
 const MAX_CLIENTS_PER_HOUR = 5000, MAX_PATHS_PER_CLIENT = 1000;
@@ -156,12 +159,17 @@ class TailerManager {
   private clients = new Map<string, Cl>();      // `${svcId or 0}|${logId}|${hour}|${ip}`
   private epIds = new Map<string, number>();    // `${svcId}|${endpoint}` → api_endpoints.id
   private flushTimer: NodeJS.Timeout | null = null;
-  private backfilling = new Set<number>();
+  private backfillRuns = new Map<number, Promise<void>>();   // the read-back queue of each API
+  private generation = new Map<number, number>();            // bumped by purge()
 
   constructor() { retentionHooks.push(() => this.epIds.clear()); }
 
-  async startAll() {
+  /** `skip`: APIs the caller reads back itself (reload). */
+  async startAll(skip: Set<number> = new Set()) {
     const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND server_id IS NOT NULL");
+    // decided (and an inconsistent API cleared) before any tail runs; `since` too: a line is either read back or tailed, never both
+    const plan = svcs.filter((s) => !skip.has(s.id)).map((s) => ({ id: s.id, parts: this.missingParts(s.id) })).filter((p): p is { id: number; parts: Parts } => !!p.parts);
+    const since = Date.now();
     const groups = new Map<string, Compiled[]>();
     for (const s of svcs) {
       const c: Compiled = { svc: s, match: apiMatcher(s) };
@@ -172,10 +180,23 @@ class TailerManager {
       }
     }
     for (const [k, list] of groups) await this.startTail(k, list);
-    // client IPs of an API: read the recent log back once for an API that has none stored yet (e.g. right after the upgrade)
-    const since = Date.now();
-    for (const s of svcs) if (!one("SELECT 1 AS x FROM client_stats WHERE service_id=$1 LIMIT 1", [s.id])) void this.backfillClients(s, since).catch(() => undefined);
+    // read back what an API is missing (new API, or after an upgrade): lines before `since` only, the tails count the rest
+    for (const { id, parts } of plan) void this.backfill(id, since, undefined, parts).catch((e) => console.error("tailer backfill", e));
     this.flushTimer ??= setInterval(() => void this.flush().catch((e) => console.error("tailer flush", e)), 15000);
+  }
+
+  /** What an API is missing. Counts, request rows and client IPs come from the same log lines, so they are only ever
+   *  filled together — except request rows / IPs alone for an API whose counts are complete (e.g. after an upgrade).
+   *  Request rows or IPs WITHOUT counts (left by an older re-read) mean the API is collected again as a whole. */
+  private missingParts(id: number): Parts | null {
+    const has = (t: string) => !!one(`SELECT 1 AS x FROM ${t} WHERE service_id=$1 LIMIT 1`, [id]);
+    const counts = has("api_stats"), reqs = has("api_requests"), clients = has("client_stats");
+    if (counts && reqs && clients) return null;
+    if (!counts) {
+      if (reqs || clients) this.purge(id);
+      return ALL_PARTS;
+    }
+    return { counts: false, reqs: !reqs, clients: !clients };
   }
 
   /** Restart every tail with the current API settings. `resetIds`: APIs whose log files / endpoint filter changed —
@@ -186,14 +207,22 @@ class TailerManager {
     this.tails.clear();
     for (const id of resetIds) this.purge(id);
     const since = Date.now();
-    await this.startAll();
+    // these APIs are read back right below, in full: the start-up check must not start a second, partial read for them
+    await this.startAll(new Set([...resetIds, ...added.map((a) => a.id)]));
     for (const id of resetIds) void this.backfill(id, since).catch((e) => console.error("tailer backfill", e));
     // an access log ADDED to an API: keep what was collected, read only the new file's recent lines
     for (const a of added) void this.backfill(a.id, since, a.files).catch((e) => console.error("tailer backfill", e));
   }
 
+  /** Resolves when the read-backs queued for an API so far are done (used by "Re-read log" to answer with the data in place). */
+  whenIdle(serviceId: number): Promise<void> {
+    return (this.backfillRuns.get(serviceId) ?? Promise.resolve()).catch(() => undefined);
+  }
+
   /** Forget all collected data of one API (database rows + what is still in memory). */
   purge(serviceId: number) {
+    // a read-back still running for this API belongs to the data being deleted: it drops its lines when it finishes
+    this.generation.set(serviceId, (this.generation.get(serviceId) ?? 0) + 1);
     for (const k of [...this.buckets.keys()]) if (Number(k.split("|")[0]) === serviceId) this.buckets.delete(k);
     this.reqs = this.reqs.filter((r) => r.sid !== serviceId);
     for (const k of [...this.clients.keys()]) if (Number(k.split("|")[0]) === serviceId) this.clients.delete(k);
@@ -204,14 +233,23 @@ class TailerManager {
     });
   }
 
-  /** Read the last BACKFILL_LINES lines of the API's access logs once (lines written before `before`), count them for this API only. */
-  async backfill(serviceId: number, before: number, only?: string[]) {
+  /** Read the last BACKFILL_LINES lines of the API's access logs once (lines written before `before`), count them for this API only.
+   *  One read-back per API at a time: a second one waits for the first instead of being skipped. */
+  backfill(serviceId: number, before: number, only?: string[], parts: Parts = ALL_PARTS): Promise<void> {
+    const prev = this.backfillRuns.get(serviceId) ?? Promise.resolve();
+    const job = prev.catch(() => undefined).then(() => this.readBackInto(serviceId, before, only, parts));
+    this.backfillRuns.set(serviceId, job);
+    job.catch(() => undefined).finally(() => { if (this.backfillRuns.get(serviceId) === job) this.backfillRuns.delete(serviceId); });
+    return job;
+  }
+
+  private async readBackInto(serviceId: number, before: number, only: string[] | undefined, parts: Parts) {
     const s = one<Svc>("SELECT * FROM omn_services WHERE id=$1 AND enabled AND server_id IS NOT NULL", [serviceId]);
-    if (!s || !BACKFILL_LINES || this.backfilling.has(serviceId)) return;
-    this.backfilling.add(serviceId);
+    if (!s || !BACKFILL_LINES) return;
+    const gen = this.generation.get(serviceId) ?? 0;
     const transport = await manager.transportFor(s.server_id).catch(() => null);
+    if (!transport) return;
     try {
-      if (!transport) return;
       const c: Compiled = { svc: s, match: apiMatcher(s) };
       const sink: Sink = { buckets: new Map(), reqs: [], clients: new Map() };
       for (const f of logFilesOf(s).filter((x) => x.type === "access" && (!only || only.includes(x.path)))) {
@@ -221,38 +259,19 @@ class TailerManager {
           if (a && a.when < before && c.match(a.path, a.vhost)) this.count(sink, s, a, logId);
         });
       }
+      if ((this.generation.get(serviceId) ?? 0) !== gen) return;   // the API's data was deleted while reading
       // merge in one go (no flush can see half a minute); minutes that only hold re-read lines never raise alerts
-      for (const [k, b] of sink.buckets) {
+      if (parts.counts) for (const [k, b] of sink.buckets) {
         const cur = this.buckets.get(k);
         if (!cur) { b.quiet = true; this.buckets.set(k, b); continue; }
         mergeBucket(cur, b);
       }
-      this.reqs.push(...sink.reqs);
-      mergeClients(this.clients, sink.clients);
+      if (parts.reqs) this.reqs.push(...sink.reqs);
+      if (parts.clients) mergeClients(this.clients, sink.clients);   // only lines before the live tail started: nothing counted twice
       await this.flush();
     } finally {
-      transport?.close();
-      this.backfilling.delete(serviceId);
+      transport.close();
     }
-  }
-
-  /** Client IPs of one API from the recent log lines (written before `before`), counted only for this API. */
-  private async backfillClients(s: Svc, before: number) {
-    if (!BACKFILL_LINES || this.backfilling.has(s.id)) return;
-    const transport = await manager.transportFor(s.server_id).catch(() => null);
-    if (!transport) return;
-    try {
-      const match = apiMatcher(s), clients = new Map<string, Cl>();
-      for (const f of logFilesOf(s).filter((x) => x.type === "access")) {
-        const logId = logSourceId(s.server_id, f.path);
-        await readBack(transport, f.path, (l) => {
-          const a = parseAccessLine(l);
-          if (a && a.when < before && match(a.path, a.vhost)) countClient(clients, s.id, logId, a, normalizeEndpoint(a.path));
-        });
-      }
-      mergeClients(this.clients, clients);   // only lines before the live tail started: nothing counted twice
-      await this.flush();
-    } finally { transport.close(); }
   }
 
   /** First time a log is watched: read its recent failed requests back (the web-server view would start empty otherwise). */

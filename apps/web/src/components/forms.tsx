@@ -252,6 +252,13 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     queryKey: ["processes", f.server_id, "map"], queryFn: () => api(`/api/servers/${f.server_id}/processes`), enabled: !!f.server_id,
   });
   const mappable = procs.filter((p) => (p.kind === "pm2" || p.kind === "tmux") && !p.hidden);
+  const accessLogs = f.log_files.filter((x) => x.type === "access").map((x) => x.path);
+  const proxies = useQuery<{ ports: number[]; log_has_vhost: boolean; proxies: { id: string; port: number; path: string; path_regex: string; vhost: string; file: string; target: string; api_vhost: string; configured: { id: number; name: string } | null }[] }>({
+    queryKey: ["proxy-mappings", f.server_id, f.process_id, accessLogs.join("\n")],
+    queryFn: () => api(`/api/servers/${f.server_id}/proxy-mappings?processId=${f.process_id}&logPaths=${encodeURIComponent(accessLogs.join("\n"))}`),
+    enabled: !!f.server_id && !!f.process_id, retry: false,
+  });
+  const [selectedProxies, setSelectedProxies] = useState<string[]>([]);
   // which requests belong to the API changes → the server deletes what was collected and collects again from the chosen log files
   const accessOf = (l: LogFile[]) => l.filter((x) => x.type === "access").map((x) => x.path).sort().join("\n");
   const anchored = (v: string) => (/^\/[\w\-./:~%]*$/.test(v.trim()) ? `^${v.trim()}` : v.trim());
@@ -269,6 +276,34 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
         : addedFiles.length ? `Add ${addedFiles.join(", ")} to ${f.name}? The data collected so far is kept; the recent lines of the new file are read in now and new ones as they come.`
         : `Save changes to ${f.name}?` }),
     onSuccess: () => { qc.invalidateQueries(); onClose(); },
+    onError: (e: any) => setErr(e),
+  });
+  const createProxyApis = useMutation({
+    mutationFn: async () => {
+      const selected = (proxies.data?.proxies ?? []).filter((p) => selectedProxies.includes(p.id) && !p.configured);
+      const accessFiles = f.log_files.filter((x) => x.type === "access");
+      const outcomes = await Promise.allSettled(selected.map((p) => api("/api/omn-services", {
+        method: "POST",
+        confirm: false,
+        body: {
+          name: `${p.vhost ? `${p.vhost} ` : ""}${p.path}`.slice(0, 80),
+          kind: "custom", icon: "activity", product_id: f.product_id, server_id: f.server_id, process_id: f.process_id,
+          log_path: accessFiles[0].path, log_files: f.log_files, path_regex: p.path_regex, exclude_regex: "",
+          vhost: p.api_vhost, empty_200_bytes: 0, latency_unit: "us", enabled: true, sort_order: 0, refresh_sec: 15,
+        },
+      })));
+      return {
+        created: outcomes.filter((x) => x.status === "fulfilled").length,
+        failures: outcomes.flatMap((x, i) => x.status === "rejected" ? [{ id: selected[i].id, message: String(x.reason?.message ?? x.reason) }] : []),
+      };
+    },
+    onSuccess: ({ created, failures }) => {
+      qc.invalidateQueries();
+      void proxies.refetch();
+      setSelectedProxies(failures.map((f) => f.id));
+      if (failures.length) setErr(`Created ${created} API visualization${created === 1 ? "" : "s"}. Failed: ${failures.map((f) => f.message).join("; ")}`);
+      else onClose();
+    },
     onError: (e: any) => setErr(e),
   });
   const hasAccess = f.log_files.some((x) => x.type === "access");
@@ -295,7 +330,7 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
             </select>
           </Field>
           <Field label="Runs on (PM2 / tmux)">
-            <select className="input" value={f.process_id ?? ""} disabled={!f.server_id} onChange={(e) => set({ process_id: e.target.value ? Number(e.target.value) : null })}>
+            <select className="input" value={f.process_id ?? ""} disabled={!f.server_id} onChange={(e) => { set({ process_id: e.target.value ? Number(e.target.value) : null }); setSelectedProxies([]); }}>
               <option value="">— not mapped —</option>
               {(["pm2", "tmux"] as const).map((k) => {
                 const list = mappable.filter((p) => p.kind === k);
@@ -305,6 +340,36 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
               })}
             </select>
           </Field>
+          {!!f.process_id && <div className="rounded-lg border border-line p-3 space-y-2">
+            <div className="text-sm font-medium">Apache reverse proxies</div>
+            <div className="text-[11px] text-muted">Finds listening ports owned by this process and matching Apache ProxyPass routes. Select routes to create API visualizations.</div>
+            {proxies.isLoading ? <div className="text-xs text-muted">Checking process ports and Apache configuration…</div>
+              : proxies.error ? <div className="text-xs text-crit">{String((proxies.error as Error).message)}</div>
+                : proxies.data && <>
+                  <div className="text-xs text-muted">Listening ports: {proxies.data.ports.length ? proxies.data.ports.join(", ") : "none detected"}{accessLogs.length && proxies.data.log_has_vhost ? " · access log records virtual hosts" : ""}</div>
+                  {!proxies.data.proxies.length ? <div className="text-xs text-muted">No Apache ProxyPass route points to this process.</div>
+                    : <div className="space-y-1">
+                      {proxies.data.proxies.map((p) => (
+                        <label key={p.id} className="flex items-start gap-2 text-xs">
+                          <input type="checkbox" className="mt-0.5 accent-accent" disabled={!!p.configured || !accessLogs.length}
+                            checked={!!p.configured || selectedProxies.includes(p.id)}
+                            onChange={(e) => setSelectedProxies((current) => e.target.checked ? [...current, p.id] : current.filter((id) => id !== p.id))} />
+                          <span className="min-w-0 flex-1">
+                            <span className="font-medium">{p.vhost ? `${p.vhost} ` : ""}{p.path}</span>
+                            <span className="text-muted"> → :{p.port} · {p.file}</span>
+                            {p.configured && <span className="text-good"> · already visualized as {p.configured.name}</span>}
+                          </span>
+                        </label>
+                      ))}
+                    </div>}
+                  {!accessLogs.length && <div className="text-[11px] text-serious">Select an access log above before creating API visualizations.</div>}
+                  {!!selectedProxies.length && <button type="button" className="btn-primary text-xs" disabled={!accessLogs.length || createProxyApis.isPending}
+                    onClick={() => createProxyApis.mutate()}>
+                    {createProxyApis.isPending ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
+                    Create {selectedProxies.length} selected API visualization{selectedProxies.length === 1 ? "" : "s"}
+                  </button>}
+                </>}
+          </div>}
         </div>
         <div className="space-y-3">
           <div>
@@ -489,8 +554,11 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
           <Field label="Category and metric" hint={meta.plain}>
             <select className="input" value={f.metric} disabled={system} onChange={(e) => pickMetric(e.target.value)}>
               {(Object.keys(CAT_LABEL) as MetricCat[]).map((c) => {
-                const list = Object.entries(METRICS).filter(([k, m]) => m.cat === c && (m.scopes.includes(f.scope_type) || k === f.metric));
-                return list.length ? <optgroup key={c} label={CAT_LABEL[c]}>{list.map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}</optgroup> : null;
+                const list = Object.entries(METRICS).filter(([k, m]) => k !== "latency_p95" && m.cat === c && (m.scopes.includes(f.scope_type) || k === f.metric));
+                return list.length ? <optgroup key={c} label={CAT_LABEL[c]}>
+                  {f.metric === "latency_p95" && <option value="latency_p95" disabled>95th percentile (existing rule; no longer offered)</option>}
+                  {list.map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+                </optgroup> : null;
               })}
             </select>
           </Field>

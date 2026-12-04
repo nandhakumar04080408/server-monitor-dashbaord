@@ -85,7 +85,11 @@ export function AppLogAt({ serviceId, ts, tzo }: { serviceId: number; ts: number
   if (error) return <div className="text-[11px] text-crit">{(error as any).message}</div>;
   return (
     <div>
-      <div className="text-[11px] text-muted mb-1">What {data.process ? <b className="text-ink">{data.process.name}</b> : "the app"} logged within ±3 s{data.process ? ` (${data.process.kind} log)` : ""}:</div>
+      <div className="text-[11px] text-muted mb-1">
+        {data.process?.kind === "tmux"
+          ? <>Timestamped screen captures near this request from <b className="text-ink">{data.process.name}</b> (they show pane output, not a response-specific log):</>
+          : <>What {data.process ? <b className="text-ink">{data.process.name}</b> : "the app"} logged within ±3 s{data.process ? ` (${data.process.kind} log)` : ""}:</>}
+      </div>
       {data.lines.length ? <pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all max-h-60 overflow-auto">{data.lines.join("\n")}</pre>
         : <div className="text-[11px] text-muted">{data.note}</div>}
     </div>
