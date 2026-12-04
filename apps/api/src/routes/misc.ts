@@ -347,19 +347,23 @@ export async function miscRoutes(app: FastifyInstance) {
   });
 
   /** Exact request count per HTTP status code + totals for the window (the "Requests" tile). */
-  app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/omn-services/:id/status-codes", async (req) => {
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { failed?: string } }>("/api/omn-services/:id/status-codes", async (req) => {
     const id = Number(req.params.id), w = windowOf(req.query, 60);
-    return { from: w.from * 1000, to: w.to * 1000, summary: windowSummary([id], w.from, w.to + 60), codes: statusCodes([id], w.from, w.to + 60) };
+    return { from: w.from * 1000, to: w.to * 1000, summary: windowSummary([id], w.from, w.to + 60), codes: statusCodes([id], w.from, w.to + 60),
+      // the failed calls view lists the endpoints with failures
+      ...(req.query.failed === "1" ? { endpoints: endpointTable([id], w.from, w.to + 60, { limit: 10, sort: "failed" }).rows.filter((e: any) => e.failed > 0) } : {}) };
   });
 
   /** One chart point / minute / hour clicked: everything about that interval. */
-  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string } }>("/api/omn-services/:id/interval", async (req, reply) => {
+  /** `failed=1`: the failed calls view — endpoints ranked by their failures (only those with failures). */
+  app.get<{ Params: { id: string }; Querystring: { from?: string; to?: string; failed?: string } }>("/api/omn-services/:id/interval", async (req, reply) => {
     const id = Number(req.params.id);
     const from = Math.floor(Number(req.query.from) / 1000), to = Math.floor(Number(req.query.to) / 1000);
     if (!from || !to || to <= from) return reply.code(400).send({ error: "from and to are required" });
     const af = Math.floor(from / 60) * 60, at = Math.max(af + 60, Math.ceil(to / 60) * 60);
-    const perMinute = q(`SELECT bucket AS t, total, ok, err_4xx, err_5xx, empty_200, avg_ms, p95_ms, max_ms FROM api_stats WHERE service_id=$1 AND bucket >= $2 AND bucket < $3 ORDER BY bucket`, [id, af, at]);
-    return { from: af * 1000, to: at * 1000, summary: windowSummary([id], af, at), codes: statusCodes([id], af, at), endpoints: endpointTable([id], af, at, { limit: 10 }).rows, perMinute };
+    const failed = req.query.failed === "1";
+    const endpoints = endpointTable([id], af, at, { limit: 10, sort: failed ? "failed" : undefined }).rows.filter((e: any) => !failed || e.failed > 0);
+    return { from: af * 1000, to: at * 1000, summary: windowSummary([id], af, at), codes: statusCodes([id], af, at), endpoints };
   });
 
   /** Individual requests (paginated): status class or exact code, endpoint, method, path text, any window. */

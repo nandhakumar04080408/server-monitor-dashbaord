@@ -31,7 +31,7 @@ export default function ServiceDetail() {
   const [epQ, setEpQ] = useState("");
   const [rule, setRule] = useState<string | null>(null);
   const [edit, setEdit] = useState(false);
-  const [interval, setInterval_] = useState<{ from: number; to: number; title?: string } | null>(null);
+  const [interval, setInterval_] = useState<{ from: number; to: number; title?: string; failedOnly?: boolean } | null>(null);
   const [tile, setTile] = useState<{ status: string; title: string } | null>(null);
   const qc = useQueryClient();
   const { data: services = [] } = useQuery<OmnService[]>({ queryKey: ["omn-services"], queryFn: () => api("/api/omn-services") });
@@ -92,6 +92,8 @@ export default function ServiceDetail() {
   const S = stats.summary;
   const bin = stats.bin;
   const pick = (t: number) => setInterval_({ from: t, to: t + bin });
+  // the Failed calls chart opens only the failed calls of the point clicked
+  const pickFailed = (t: number) => setInterval_({ from: t, to: t + bin, failedOnly: true });
   const PI = svc.process_kind === "tmux" ? TerminalSquare : Boxes;
   const hasTraffic = pts.some((p) => p.total > 0) || S.total > 0;
   const catchAll = (svc.path_regex === "^/" || svc.path_regex === "^/.*" || svc.path_regex === ".*") && !svc.vhost;
@@ -146,8 +148,8 @@ export default function ServiceDetail() {
 
       {!hasTraffic ? <div className="card"><Empty title={`No requests for this API in the last ${range}`}>{catchAll ? "" : `Only requests matching ${svc.path_regex}${svc.vhost ? ` on ${svc.vhost}` : ""} are counted.`}</Empty></div> : <>
         <div className="card p-4">
-          <div className="flex items-center mb-1"><div className="font-semibold">Failed calls <span className="text-xs text-muted font-normal">per {slot(bin)}</span></div><span className="ml-auto text-[11px] text-muted inline-flex items-center gap-1"><MousePointerClick size={12} />click a point for its requests</span></div>
-          <TimeChart stackTotal height={240} valueFormat={countFmt} series={charts.failed} xMin={stats.from} xMax={stats.to} onPick={pick} />
+          <div className="flex items-center mb-1"><div className="font-semibold">Failed calls <span className="text-xs text-muted font-normal">per {slot(bin)}</span></div><span className="ml-auto text-[11px] text-muted inline-flex items-center gap-1"><MousePointerClick size={12} />click a point for its failed calls</span></div>
+          <TimeChart stackTotal height={240} valueFormat={countFmt} series={charts.failed} xMin={stats.from} xMax={stats.to} onPick={pickFailed} />
         </div>
         <div className="card p-4"><div className="font-semibold mb-1">Traffic <span className="text-xs text-muted font-normal">requests per {slot(bin)} — 2xx / 3xx, 4xx, 5xx stacked · click a bar for its requests</span></div>
           <TimeChart stackTotal valueFormat={countFmt} series={charts.traffic} xMin={stats.from} xMax={stats.to} onPick={pick} /></div>
@@ -202,7 +204,7 @@ export default function ServiceDetail() {
         <LogSearch source={{ serviceId: id }} files={svc.log_files ?? []} apiScoped />
       </div>
 
-      {interval && <IntervalModal serviceId={id} from={interval.from} to={interval.to} title={interval.title} onClose={() => setInterval_(null)} />}
+      {interval && <IntervalModal serviceId={id} from={interval.from} to={interval.to} title={interval.title} failedOnly={interval.failedOnly} onClose={() => setInterval_(null)} />}
       {tile && <RequestsModal serviceId={id} range={range} status={tile.status} title={tile.title} onClose={() => setTile(null)} />}
       {rule && <RuleForm preset={{ metric: rule, scope_type: "service", scope_id: id, threshold: 20, duration_sec: 0 } as any} onClose={() => setRule(null)} />}
       {edit && <ServiceForm service={svc} onClose={() => setEdit(false)} />}

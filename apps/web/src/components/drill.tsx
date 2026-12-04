@@ -2,10 +2,10 @@ import { useState, type ReactNode } from "react";
 import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import clsx from "clsx";
-import { Info, FileText, Loader2, Boxes, TerminalSquare, Cog, ExternalLink } from "lucide-react";
+import { Info, FileText, Loader2, Boxes, TerminalSquare, Cog, ExternalLink, CheckCheck } from "lucide-react";
 import { api } from "../lib/api";
 import type { Paged } from "../lib/types";
-import { Modal, Segmented, Spinner } from "./ui";
+import { Modal, Segmented, Spinner, Empty } from "./ui";
 import { Pager } from "./Pager";
 import { dateTime, ms, num } from "../lib/format";
 import { AppLogAt, RequestResponse } from "./clients";
@@ -74,10 +74,12 @@ export function CodeTable({ codes, onPick, exact = true }: { codes: { status: nu
 }
 
 const STATUS_TABS = [{ id: "all", label: "All" }, { id: "ok", label: "Successful" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }, { id: "failed", label: "All failed" }];
+/** The failed calls view never lists successful requests. */
+const FAILED_TABS = [{ id: "failed", label: "All failed" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }];
 
 /** Individual API requests (server-side pages of 10). Click a row → its raw access-log line. */
-export function RequestsTable({ serviceId, window: w, range, status: initialStatus = "all", endpoint: initialEndpoint = "", lockEndpoint }: {
-  serviceId: number; window?: { from: number; to: number } | null; range?: string; status?: string; endpoint?: string; lockEndpoint?: boolean;
+export function RequestsTable({ serviceId, window: w, range, status: initialStatus = "all", endpoint: initialEndpoint = "", lockEndpoint, failedOnly }: {
+  serviceId: number; window?: { from: number; to: number } | null; range?: string; status?: string; endpoint?: string; lockEndpoint?: boolean; failedOnly?: boolean;
 }) {
   const [status, setStatus] = useState(initialStatus);
   const [endpoint, setEndpoint] = useState(initialEndpoint);
@@ -94,11 +96,13 @@ export function RequestsTable({ serviceId, window: w, range, status: initialStat
     refetchInterval: w ? false : 30000,
   });
   const isCode = /^\d{3}$/.test(status);
+  const tabs = failedOnly ? (status === "empty_200" ? [...FAILED_TABS, { id: "empty_200", label: "Empty 200" }] : FAILED_TABS) : STATUS_TABS;
+  const base = failedOnly ? "failed" : "all";
   return (
     <div>
       <div className="flex flex-wrap items-center gap-2 mb-2">
-        <Segmented value={isCode ? "all" : status} onChange={(v) => { setStatus(v); setPage(1); }} options={STATUS_TABS} />
-        {isCode && <span className="text-xs rounded bg-accent/10 px-2 py-1">HTTP {status} <button className="ml-1 text-muted" onClick={() => setStatus("all")}>×</button></span>}
+        <Segmented value={isCode ? base : status} onChange={(v) => { setStatus(v); setPage(1); }} options={tabs} />
+        {isCode && <span className="text-xs rounded bg-accent/10 px-2 py-1">HTTP {status} <button className="ml-1 text-muted" onClick={() => setStatus(base)}>×</button></span>}
         {endpoint && <span className="text-xs rounded bg-accent/10 px-2 py-1 font-mono">{endpoint}{!lockEndpoint && <button className="ml-1 text-muted" onClick={() => { setEndpoint(""); setPage(1); }}>×</button>}</span>}
         <input className="input py-1 w-52 text-xs ml-auto" placeholder="Path contains…" value={qtext} onChange={(e) => { setQ(e.target.value); setPage(1); }} />
       </div>
@@ -154,16 +158,62 @@ export function LogEntryModal({ serviceId, ts, seq, url, onClose }: { serviceId?
 }
 const KV = ({ k, v, mono }: { k: string; v: ReactNode; mono?: boolean }) => <div><div className="text-muted text-[11px]">{k}</div><div className={clsx("font-medium truncate", mono && "font-mono")}>{v ?? "—"}</div></div>;
 
-/** A chart point / minute / peak hour clicked: exact totals, status codes, top endpoints, per-minute and the requests themselves. */
-export function IntervalModal({ serviceId, from, to, title, onClose }: { serviceId: number; from: number; to: number; title?: string; onClose: () => void }) {
-  const { data, isLoading } = useQuery<any>({ queryKey: ["svc-interval", serviceId, from, to], queryFn: () => api(`/api/omn-services/${serviceId}/interval?from=${from}&to=${to}`) });
+/** One clickable number of a summary. */
+const Stat = ({ k, v, color, st, onPick }: { k: ReactNode; v: ReactNode; color?: string; st?: string; onPick?: (status: string) => void }) => (
+  <button disabled={!onPick || !st} onClick={() => st && onPick?.(st)} className={clsx("rounded-lg bg-panel2 px-3 py-2 text-left", onPick && st && "hover:ring-1 hover:ring-accent")}>
+    <div className="text-[11px] text-muted inline-flex items-center gap-1">{k}</div><div className="font-semibold tabular-nums" style={{ color }}>{v}</div>
+  </button>
+);
+
+/** The failed calls of a period and nothing else: how many failed (and their share of all requests), the failing status codes,
+ *  the endpoints that failed and the failed requests themselves. */
+function FailedView({ serviceId, data, window: w, range }: { serviceId: number; data: any; window?: { from: number; to: number }; range?: string }) {
+  const [st, setSt] = useState("failed");
+  const [endpoint, setEndpoint] = useState("");
+  const s: Summary = data.summary;
+  const codes = (data.codes ?? []).filter((c: any) => c.status >= 400);
+  const eps: any[] = data.endpoints ?? [];
+  if (!s.failed) return <Empty icon={CheckCheck} title="No failed calls in this period">{s.total ? `All ${num(s.total)} requests succeeded.` : "There were no requests."}</Empty>;
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm">
+        <Stat k="Failed calls" v={num(s.failed)} color={RED} st="failed" onPick={setSt} />
+        <Stat k="4xx (client errors)" v={num(s.err_4xx)} color={s.err_4xx ? ORANGE : undefined} st="4xx" onPick={setSt} />
+        <Stat k="5xx (server errors)" v={num(s.err_5xx)} color={s.err_5xx ? RED : undefined} st="5xx" onPick={setSt} />
+        {s.empty_200 > 0 && <Stat k="Empty 200" v={num(s.empty_200)} st="empty_200" onPick={setSt} />}
+        <Stat k="Share of all requests" v={`${(s.error_rate ?? 0).toFixed(1)}% of ${num(s.total)}`} />
+      </div>
+      <div className="grid lg:grid-cols-2 gap-4">
+        <div><div className="text-sm font-medium mb-1">Failing status codes</div><CodeTable codes={codes} onPick={setSt} /></div>
+        <div>
+          <div className="text-sm font-medium mb-1">Endpoints that failed</div>
+          {!eps.length ? <div className="text-xs text-muted">None.</div> : <table className="w-full text-xs">
+            <thead><tr><th className="text-left text-muted font-normal pb-1">Endpoint</th><th className="text-right text-muted font-normal pb-1">Failed</th><th className="text-right text-muted font-normal pb-1">4xx</th><th className="text-right text-muted font-normal pb-1">5xx</th></tr></thead>
+            <tbody>{eps.map((e: any) => (
+              <tr key={e.endpoint} className={clsx("hover:bg-panel2 cursor-pointer", endpoint === e.endpoint && "bg-accent/10")} onClick={() => setEndpoint(endpoint === e.endpoint ? "" : e.endpoint)} title="List only this endpoint's failed calls">
+                <td className="py-1 font-mono break-all">{e.endpoint}</td><td className="py-1 text-right tabular-nums" style={{ color: RED }}>{num(e.failed)}</td>
+                <td className="py-1 text-right tabular-nums">{num(e.err_4xx)}</td><td className="py-1 text-right tabular-nums">{num(e.err_5xx)}</td>
+              </tr>))}</tbody></table>}
+        </div>
+      </div>
+      <div>
+        <div className="text-sm font-medium mb-1">Failed requests</div>
+        <RequestsTable key={`${st}|${endpoint}`} serviceId={serviceId} window={w} range={range} status={st} endpoint={endpoint} failedOnly />
+      </div>
+    </div>
+  );
+}
+
+/** A chart point / peak hour clicked: one time window for everything in it. `failedOnly` (Failed calls chart): only the failed calls. */
+export function IntervalModal({ serviceId, from, to, title, failedOnly, onClose }: { serviceId: number; from: number; to: number; title?: string; failedOnly?: boolean; onClose: () => void }) {
+  const { data, isLoading } = useQuery<any>({ queryKey: ["svc-interval", serviceId, from, to, !!failedOnly], queryFn: () => api(`/api/omn-services/${serviceId}/interval?from=${from}&to=${to}${failedOnly ? "&failed=1" : ""}`) });
   const [status, setStatus] = useState("all");
   const [endpoint, setEndpoint] = useState("");
-  const [win, setWin] = useState<{ from: number; to: number } | null>(null);
-  const w = win ?? (data ? { from: data.from, to: data.to } : { from, to });
+  const w = data ? { from: data.from, to: data.to } : { from, to };
+  const head = failedOnly ? "Failed calls" : title ?? "Requests";
   return (
-    <Modal wide="xl" title={title ?? `Requests ${windowLabel(w.from, w.to)}`} onClose={onClose}>
-      {isLoading ? <Spinner /> : data && <div className="space-y-4">
+    <Modal wide="xl" title={`${head} · ${windowLabel(w.from, w.to)}`} onClose={onClose}>
+      {isLoading ? <Spinner /> : data && (failedOnly ? <FailedView serviceId={serviceId} data={data} window={w} /> : <div className="space-y-4">
         <SummaryGrid s={data.summary} onStatus={(s) => setStatus(s)} />
         <div className="grid lg:grid-cols-2 gap-4">
           <div><div className="text-sm font-medium mb-1">HTTP status codes</div><CodeTable codes={data.codes} onPick={setStatus} /></div>
@@ -176,36 +226,28 @@ export function IntervalModal({ serviceId, from, to, title, onClose }: { service
               </tr>))}</tbody></table>}
           </div>
         </div>
-        {data.perMinute.length > 1 && <div>
-          <div className="text-sm font-medium mb-1">Per minute <span className="text-xs text-muted font-normal">(click a minute to list only its requests)</span></div>
-          <div className="flex flex-wrap gap-1">{data.perMinute.map((m: any) => (
-            <button key={m.t} onClick={() => setWin(win?.from === m.t ? null : { from: m.t, to: m.t + 60000 })}
-              className={clsx("rounded border px-2 py-1 text-[11px] text-left", win?.from === m.t ? "border-accent bg-accent/10" : "border-line hover:bg-panel2")}>
-              <div className="font-medium">{new Date(m.t).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</div>
-              <div className="tabular-nums">{m.total} req{m.err_4xx + m.err_5xx + m.empty_200 ? <span style={{ color: RED }}> · {m.err_4xx + m.err_5xx + m.empty_200} failed</span> : null}</div>
-            </button>))}</div>
-        </div>}
         <div>
-          <div className="text-sm font-medium mb-1">Requests {win && windowLabel(win.from, win.to)}</div>
-          <RequestsTable key={`${status}|${endpoint}|${w.from}`} serviceId={serviceId} window={w} status={status} endpoint={endpoint} />
+          <div className="text-sm font-medium mb-1">Requests <span className="text-xs text-muted font-normal">{windowLabel(w.from, w.to)} — the same period as the numbers above</span></div>
+          <RequestsTable key={`${status}|${endpoint}`} serviceId={serviceId} window={w} status={status} endpoint={endpoint} />
         </div>
-      </div>}
+      </div>)}
     </Modal>
   );
 }
 
-/** Requests tile / Successful / Failed clicked: status codes + list, for the selected range. */
+/** Requests tile / Successful / Failed clicked: status codes + list, for the selected range. Failed → only the failed calls. */
 export function RequestsModal({ serviceId, range, window: w, status = "all", title, onClose }: { serviceId: number; range: string; window?: { from: number; to: number }; status?: string; title: string; onClose: () => void }) {
-  const qs = w ? `from=${w.from}&to=${w.to}` : `range=${range}`;
+  const failedOnly = status === "failed";
+  const qs = (w ? `from=${w.from}&to=${w.to}` : `range=${range}`) + (failedOnly ? "&failed=1" : "");
   const { data } = useQuery<any>({ queryKey: ["svc-codes", serviceId, qs], queryFn: () => api(`/api/omn-services/${serviceId}/status-codes?${qs}`) });
   const [st, setSt] = useState(status);
   return (
     <Modal wide="xl" title={title} onClose={onClose}>
-      <div className="space-y-4">
+      {failedOnly ? (data ? <FailedView serviceId={serviceId} data={data} window={w} range={range} /> : <Spinner />) : <div className="space-y-4">
         <SummaryGrid s={data?.summary} onStatus={setSt} />
         <div><div className="text-sm font-medium mb-1">HTTP status codes</div>{data ? <CodeTable codes={data.codes} onPick={setSt} /> : <Spinner />}</div>
         <RequestsTable key={st} serviceId={serviceId} range={range} window={w} status={st} />
-      </div>
+      </div>}
     </Modal>
   );
 }

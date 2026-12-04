@@ -7,7 +7,8 @@ export function normalizeEndpoint(path: string): string {
     .replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(?=\/|$)/gi, "/:id")
     .replace(/\/[0-9a-f]{16,}(?=\/|$)/gi, "/:id")
     .replace(/\/-?\d+(\.\d+)?(?=\/|$)/g, "/:id");   // numbers are ids too: /routes/0001 and /routes/f11_66 → one endpoint
-  return p.split("/").map((seg) => (seg && !seg.startsWith(":") && ID_SEG.test(seg) ? ":id" : seg)).join("/").slice(0, 200);
+  // ":n" = the number placeholder of older versions: one placeholder only, so old and new names merge
+  return p.split("/").map((seg) => (seg === ":n" || (seg && !seg.startsWith(":") && ID_SEG.test(seg)) ? ":id" : seg)).join("/").slice(0, 200);
 }
 
 /** Path group of a request: its first path segment, plus a version / "api" segment right after it.
