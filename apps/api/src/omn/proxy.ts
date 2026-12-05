@@ -14,6 +14,10 @@ export interface ProxyRoute {
   file: string;
   line: number;
   match: boolean;
+  /** CustomLog access log path for this <VirtualHost> (if found in the Apache config) */
+  access_log?: string;
+  /** ErrorLog path for this <VirtualHost> (if found in the Apache config) */
+  error_log?: string;
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -42,30 +46,55 @@ function portOf(url: string): number | null {
   return /^(https|wss):/i.test(url) ? 443 : /^ajp:/i.test(url) ? 8009 : 80;
 }
 
+function resolveLogPath(raw: string, file: string): string {
+  const unquoted = raw.replace(/^["']|["']$/g, "");
+  if (unquoted.startsWith("|")) return ""; // piped log
+  const logDir = file.startsWith("/etc/httpd") ? "/var/log/httpd" : "/var/log/apache2";
+  const resolved = unquoted.replace(/\$\{APACHE_LOG_DIR\}/g, logDir);
+  if (resolved.startsWith("/")) return resolved;
+  return `${logDir}/${resolved}`;
+}
+
 /**
- * `lines`: "file:line:content" (grep -R -n) of <VirtualHost …>, </VirtualHost>, ServerName, ProxyPass, ProxyPassMatch.
+ * `lines`: "file:line:content" (grep -R -n) of <VirtualHost …>, </VirtualHost>, ServerName, CustomLog, ProxyPass, ProxyPassMatch.
  * `ports`: backend ports owned by the selected PM2 app / tmux pane — only routes to those ports are returned.
  */
 export function parseApacheProxyRoutes(lines: string[], ports: Set<number>): ProxyRoute[] {
   const out: ProxyRoute[] = [];
   const vhostOf = new Map<string, string>();   // file → ServerName of the open <VirtualHost>
-  const pending = new Map<string, ProxyRoute[]>();   // routes seen before their block's ServerName
+  const logOf = new Map<string, string>();     // file → CustomLog of the open <VirtualHost>
+  const errLogOf = new Map<string, string>();  // file → ErrorLog of the open <VirtualHost>
+  const pending = new Map<string, ProxyRoute[]>();   // routes seen before their block's ServerName / CustomLog / ErrorLog
   for (const raw of lines) {
     const m = raw.match(/^(.+?):(\d+):(.*)$/);
     if (!m) continue;
     const [, file, lineS, content] = m;
     const text = content.trim();
-    if (/^<VirtualHost[\s>]/i.test(text)) { vhostOf.set(file, ""); pending.set(file, []); continue; }
+    if (/^<VirtualHost[\s>]/i.test(text)) { vhostOf.set(file, ""); logOf.set(file, ""); errLogOf.set(file, ""); pending.set(file, []); continue; }
     if (/^<\/VirtualHost/i.test(text)) {
       const name = vhostOf.get(file) ?? "";
-      for (const r of pending.get(file) ?? []) r.vhost = name;
-      vhostOf.delete(file); pending.delete(file);
+      const log = logOf.get(file) ?? "";
+      const errLog = errLogOf.get(file) ?? "";
+      for (const r of pending.get(file) ?? []) { r.vhost = name; if (log) r.access_log = log; if (errLog) r.error_log = errLog; }
+      vhostOf.delete(file); logOf.delete(file); errLogOf.delete(file); pending.delete(file);
       continue;
     }
     const sn = text.match(/^ServerName\s+(\S+)/i);
     if (sn) {
       const name = sn[1].replace(/^https?:\/\//i, "").replace(/:\d+$/, "").toLowerCase();
       if (vhostOf.has(file)) vhostOf.set(file, name);
+      continue;
+    }
+    const cl = text.match(/^CustomLog\s+("[^"]+"|'[^']+'|\S+)/i);
+    if (cl) {
+      const lp = resolveLogPath(cl[1], file);
+      if (lp && logOf.has(file)) logOf.set(file, lp);
+      continue;
+    }
+    const el = text.match(/^ErrorLog\s+("[^"]+"|'[^']+'|\S+)/i);
+    if (el) {
+      const lp = resolveLogPath(el[1], file);
+      if (lp && errLogOf.has(file)) errLogOf.set(file, lp);
       continue;
     }
     const pp = text.match(/^ProxyPass(Match)?\s+(\S+)\s+(\S+)/i);
@@ -81,7 +110,7 @@ export function parseApacheProxyRoutes(lines: string[], ports: Set<number>): Pro
     const path = isMatch ? literalPrefix(path_regex) : rawPath;
     // the whole site proxied ("/", "^/", "^/.*"): that is not one API
     if (/^\/*$/.test(path)) continue;
-    const route: ProxyRoute = { vhost: vhostOf.get(file) ?? "", path, path_regex, target, port, file, line: Number(lineS), match: !!isMatch };
+    const route: ProxyRoute = { vhost: vhostOf.get(file) ?? "", path, path_regex, target, port, file, line: Number(lineS), match: !!isMatch, access_log: logOf.get(file) || undefined, error_log: errLogOf.get(file) || undefined };
     out.push(route);
     if (vhostOf.has(file)) pending.get(file)!.push(route);
   }

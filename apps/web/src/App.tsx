@@ -15,6 +15,7 @@ import { Spinner } from "./components/ui";
 // Secondary pages are split into their own chunks and loaded on first visit
 const ServersPage = lazy(() => import("./pages/Servers"));
 const ServerDetail = lazy(() => import("./pages/ServerDetail"));
+const ProcessDetail = lazy(() => import("./pages/ProcessDetail"));
 const ServicesPage = lazy(() => import("./pages/Services"));
 const ServiceDetail = lazy(() => import("./pages/ServiceDetail"));
 const ComparePage = lazy(() => import("./pages/Compare"));
@@ -147,6 +148,7 @@ function Shell() {
                 <Route path="/" element={<Overview />} />
                 <Route path="/servers" element={<ServersPage />} />
                 <Route path="/servers/:id" element={<ServerDetail />} />
+                <Route path="/servers/:id/processes/:processId" element={<ProcessDetail />} />
                 <Route path="/api-viz" element={<ServicesPage />} />
                 <Route path="/api-viz/:id" element={<ServiceDetail />} />
                 <Route path="/api-viz/:id/compare" element={<ComparePage />} />

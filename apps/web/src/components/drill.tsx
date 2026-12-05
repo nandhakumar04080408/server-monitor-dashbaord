@@ -238,7 +238,7 @@ function ApiCalls({ apis, window: w, onOpen }: { apis: { id: number; name: strin
     <div className="rounded-lg border border-line p-3">
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <span className="text-sm font-medium">API calls {windowLabel(w.from, w.to)}</span>
-        {apis.length > 1 && <Segmented value={String(sel)} onChange={(v) => setSel(Number(v))} options={apis.map((a) => ({ id: String(a.id), label: `${a.name}${a.total != null ? ` (${num(a.total)})` : ""}` }))} />}
+        {apis.length > 1 && <div className="max-w-full overflow-x-auto"><Segmented value={String(sel)} onChange={(v) => setSel(Number(v))} options={apis.map((a) => ({ id: String(a.id), label: `${a.name}${a.total != null ? ` (${num(a.total)})` : ""}` }))} /></div>}
         <button className="btn text-xs ml-auto" onClick={() => onOpen(sel)}><ExternalLink size={12} />Status codes</button>
       </div>
       <RequestsTable key={sel} serviceId={sel} window={w} />
@@ -275,7 +275,7 @@ export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClos
             </div>
             <ProcRequestsTable processId={processId} from={win.from} to={win.to} />
           </div>
-        </> : <div className="rounded-lg bg-panel2 px-3 py-2 text-sm text-muted">Request-level metrics are not available: no API is mapped to this process. Map one in API Visualization → Edit API → "Runs on", or use "Reverse proxies" below the graphs.</div>}
+        </> : null}
       </div>}
       {drill && win && <IntervalModal serviceId={drill} from={win.from} to={win.to} onClose={() => setDrill(null)} />}
     </Modal>
@@ -283,8 +283,8 @@ export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClos
 }
 
 /** The API calls a process served in a window (pages of 10), with its CPU / memory at each call; a row expands to request + response. */
-export function ProcRequestsTable({ processId, from, to }: { processId: number; from: number; to: number }) {
-  const [status, setStatus] = useState("all");
+export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }: { processId: number; from: number; to: number; initialStatus?: string }) {
+  const [status, setStatus] = useState(initialStatus);
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState<string | null>(null);
   const p = new URLSearchParams({ from: String(from), to: String(to), page: String(page), pageSize: "10" });

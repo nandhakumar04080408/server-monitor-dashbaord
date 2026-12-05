@@ -13,17 +13,21 @@ echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendCompone
 const css = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 export const seriesColor = (i: number) => css(`--series-${i}`);
 
-export interface Series { name: string; data: [string | number, number | null][]; color?: string; type?: "line" | "bar"; stack?: string; area?: boolean;
+export interface Series { name: string; data: [string | number, number | null][]; color?: string; type?: "line" | "bar"; stack?: string; area?: boolean; dashed?: boolean;
   /** draw only points (no line) — e.g. the moments with API requests on a CPU line */
   points?: boolean }
 interface Props {
   series: Series[]; height?: number; unit?: string; yMax?: number;
+  /** Y-axis scaling: "zero" = 0..yMax (default), "auto" = 0..dataMax, "tight" = fits around dataMin..dataMax so small variations stand out */
+  yScale?: "zero" | "auto" | "tight";
+  /** Force integer ticks on Y-axis (useful for request/error counts) */
+  intY?: boolean;
   thresholds?: { value: number; label: string; color?: string }[];
   valueFormat?: (v: number) => string; legend?: boolean;
   /** The x-axis always spans exactly this window (epoch ms) — the selected 1h / 6h / … range, not just where data exists. */
   xMin?: number; xMax?: number;
-  /** Click anywhere on the plot: called with the time of the nearest data point. */
-  onPick?: (t: number) => void;
+  /** Click anywhere on the plot: called with the time of the nearest data point (and clicked series name when directly clicked). */
+  onPick?: (t: number, seriesName?: string) => void;
   /** Mark every point that has a value above 0 with a dot (each dot = something to click on). */
   dots?: boolean;
   /** Stacked counts: the tooltip lists only the series with a value at that point, plus their total. */
@@ -40,7 +44,7 @@ interface Props {
 
 /** Time-series chart (line or stacked bar). Single y-axis, crosshair tooltip, recessive grid.
  *  Legend = checkboxes: tick to show / hide a series, click a name to show only that one (click again: all). */
-export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect, marks, onRange }: Props) {
+export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, yScale = "zero", intY, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect, marks, onRange }: Props) {
   const dark = document.documentElement.classList.contains("dark");
   const pickRef = useRef(onPick);
   pickRef.current = onPick;
@@ -77,6 +81,36 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
   const option = useMemo(() => {
     const axis = css("--chart-axis"), grid = css("--chart-grid"), surface = css("--chart-surface");
     const fmt = valueFormat ?? ((v: number) => `${Math.round(v * 10) / 10}${unit}`);
+    const yAxisCfg = (() => {
+      if (yScale === "tight") {
+        let lo = Infinity, hi = -Infinity;
+        for (const s of series) {
+          if (hidden.has(s.name)) continue;
+          for (const [, v] of s.data) {
+            if (v != null && Number.isFinite(Number(v))) {
+              const n = Number(v);
+              if (n < lo) lo = n;
+              if (n > hi) hi = n;
+            }
+          }
+        }
+        if (Number.isFinite(lo) && Number.isFinite(hi)) {
+          const span = hi - lo;
+          const pad = span > 0 ? Math.max(span * 0.15, hi * 0.02) : Math.max(1, hi * 0.1);
+          const minV = Math.max(0, Math.floor((lo - pad) * 10) / 10);
+          const maxV = yMax != null ? Math.min(yMax, Math.ceil((hi + pad) * 10) / 10) : Math.ceil((hi + pad) * 10) / 10;
+          return { type: "value" as const, min: minV, max: maxV > minV ? maxV : minV + 1, minInterval: intY ? 1 : undefined, axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmt(v) }, splitLine: { lineStyle: { color: grid } } };
+        }
+      }
+      return {
+        type: "value" as const,
+        min: 0,
+        max: yScale === "auto" ? undefined : yMax,
+        minInterval: intY || (valueFormat && !unit) ? 1 : undefined,
+        axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmt(v) },
+        splitLine: { lineStyle: { color: grid } },
+      };
+    })();
     return {
       animation: false,
       grid: { left: 8, right: 16, top: 14, bottom: 8, containLabel: true },
@@ -100,7 +134,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         },
       },
       xAxis: { type: "time", min: fitMin, max: xMax, axisLine: { lineStyle: { color: grid } }, axisLabel: { color: axis, fontSize: 11, hideOverlap: true }, splitLine: { show: false } },
-      yAxis: { type: "value", min: 0, max: yMax, minInterval: valueFormat && !unit ? 1 : undefined, axisLabel: { color: axis, fontSize: 11, formatter: (v: number) => fmt(v) }, splitLine: { lineStyle: { color: grid } } },
+      yAxis: yAxisCfg,
       series: series.map((s, i) => ({
         name: s.name, type: s.type ?? "line", stack: s.stack, data: s.data,
         // dots: a marker on every non-zero point (all points kept: no down-sampling, so no dot is dropped)
@@ -108,9 +142,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         symbolSize: s.points ? (v: any) => (Array.isArray(v) && v[1] != null ? 9 : 0) : dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
         sampling: s.type === "bar" || dots ? undefined : "lttb", connectNulls: !!connect, smooth: false, barMaxWidth: 18,
         color: colorOf(s, i),
-        lineStyle: { width: s.points ? 0 : 2 },
+        lineStyle: { width: s.points ? 0 : 2, type: s.dashed ? "dashed" : "solid" },
         itemStyle: s.type === "bar" ? { borderRadius: s.stack ? 0 : [4, 4, 0, 0], borderColor: surface, borderWidth: s.stack ? 1 : 0 } : undefined,
-        areaStyle: s.area ? { opacity: 0.08 } : undefined,
+        areaStyle: s.area ? { opacity: 0.14 } : undefined,
         emphasis: { focus: "series" },
         markLine: i === 0 && (thresholds.length || marks?.length) ? {
           symbol: "none", silent: true,
@@ -121,12 +155,16 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         } : undefined,
       })),
     };
-  }, [series, hidden, unit, yMax, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
+  }, [series, hidden, unit, yMax, yScale, intY, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
 
   // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
   const onReady = useCallback((chart: any) => {
     // drag to choose a range: shaded while dragging, reported on release; a short click stays a point pick
     let dragFrom: number | null = null, dragged = false;
+    let clickedSeries: { name: string; at: number } | null = null;
+    chart.on("click", (params: any) => {
+      if (params?.seriesName) clickedSeries = { name: String(params.seriesName), at: Date.now() };
+    });
     const gridRect = () => chart.getModel().getComponent("grid")?.coordinateSystem?.getRect?.();
     const timeAt = (x: number, y: number) => { const raw = chart.convertFromPixel({ gridIndex: 0 }, [x, y]); return Array.isArray(raw) ? Number(raw[0]) : Number(raw); };
     const shade = (x1: number | null, x2 = 0) => {
@@ -165,7 +203,11 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         const d = Math.abs(Number(t) - x);
         if (d < dist) { dist = d; best = Number(t); }
       }
-      if (best != null) pick(best);
+      if (best != null) {
+        const sName = clickedSeries && Date.now() - clickedSeries.at < 100 ? clickedSeries.name : undefined;
+        clickedSeries = null;
+        pick(best, sName);
+      }
     });
     chart.getZr().on("mousemove", (e: any) => {
       if (!pickRef.current) return;

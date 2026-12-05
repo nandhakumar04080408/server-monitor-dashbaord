@@ -56,6 +56,13 @@ export default function ServerDetail() {
   useEffect(() => { if (focus && ["pm2", "tmux", "systemd"].includes(focus.kind)) setTab(focus.kind); }, [sp.toString()]); // eslint-disable-line
   const [edit, setEdit] = useState(false);
   const [ruleFor, setRuleFor] = useState<string | null>(null);
+  const [showFailed, setShowFailed] = useState(false);
+  const { data: failedSum } = useQuery<any>({
+    queryKey: ["server-failed-summary", id, range],
+    queryFn: () => api(`/api/servers/${id}/failed-summary?range=${range}`),
+    refetchInterval: 30000,
+    enabled: id > 0,
+  });
   const [confirmDel, setConfirmDel] = useState(false);
   const del = useMutation({ mutationFn: () => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }), onSuccess: () => { qc.invalidateQueries(); nav("/"); } });
   const reconnect = useMutation({ mutationFn: () => api(`/api/servers/${id}/reconnect`, { body: {}, confirm: `Reconnect to ${s?.name ?? "this server"}?` }) });
@@ -140,7 +147,7 @@ export default function ServerDetail() {
       </div>
 
       {/* Resource tiles */}
-      <div className="grid md:grid-cols-3 gap-3">
+      <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-3">
         {([["cpu", "CPU", live?.cpu, live ? `${live.cores} cores · load ${live.load1}` : ""], ["ram", "Memory (RAM)", live?.ram, live ? `${live.ramUsedGb} of ${live.ramTotalGb} GB used` : ""], ["disk", "Disk", live?.disk, live ? `${live.diskUsedGb} of ${live.diskTotalGb} GB used` : ""]] as const).map(([k, label, v, sub]) => {
           const lim = limitFor(k);
           return (
@@ -155,7 +162,70 @@ export default function ServerDetail() {
             </div>
           );
         })}
+        <button
+          type="button"
+          onClick={() => setShowFailed((v) => !v)}
+          className={clsx("card p-4 text-left transition-colors hover:border-accent/60 cursor-pointer", showFailed && "border-accent", (failedSum?.failed ?? 0) > 0 && "border-crit/40")}
+        >
+          <div className="flex items-center">
+            <span className="text-sm text-muted">Failed APIs ({range})</span>
+            <span className={clsx("ml-auto text-2xl font-semibold tabular-nums", (failedSum?.failed ?? 0) > 0 ? "text-crit" : "text-good")}>
+              {num(failedSum?.failed ?? 0)}
+            </span>
+          </div>
+          <div className="mt-2 text-xs text-muted flex items-center gap-3">
+            <span>4xx: <b className="text-ink tabular-nums">{num(failedSum?.err_4xx ?? 0)}</b></span>
+            <span>5xx: <b className={clsx("tabular-nums", (failedSum?.err_5xx ?? 0) > 0 ? "text-crit" : "text-ink")}>{num(failedSum?.err_5xx ?? 0)}</b></span>
+          </div>
+          <div className="mt-3 text-xs text-muted flex items-center justify-between">
+            <span>{failedSum?.by_process?.length ? `${failedSum.by_process.length} service${failedSum.by_process.length > 1 ? "s" : ""} with errors` : "No failed requests"}</span>
+            <span className="text-accent">{showFailed ? "Hide" : "View services →"}</span>
+          </div>
+        </button>
       </div>
+
+      {showFailed && (
+        <div className="card p-4 space-y-2 border-accent/40">
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-semibold">Services with failed API requests ({range})</div>
+            <button className="btn text-xs px-2 py-1" onClick={() => setShowFailed(false)}><X size={12} /> Close</button>
+          </div>
+          {!failedSum?.by_process?.length ? (
+            <div className="text-xs text-muted py-3 text-center">No services have failed API requests in the last {range}.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr>
+                    <th className="th">Service / Process</th>
+                    <th className="th">Type</th>
+                    <th className="th text-right">Total requests</th>
+                    <th className="th text-right">4xx</th>
+                    <th className="th text-right">5xx</th>
+                    <th className="th text-right">Failed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {failedSum.by_process.map((r: any) => (
+                    <tr
+                      key={r.process_id}
+                      onClick={() => nav(`/servers/${id}/processes/${r.process_id}?filter=failed&range=${range}`)}
+                      className="hover:bg-panel2/70 cursor-pointer"
+                    >
+                      <td className="td font-medium text-accent hover:underline">{r.process_name}</td>
+                      <td className="td uppercase text-[10px] text-muted">{r.process_kind}</td>
+                      <td className="td text-right tabular-nums">{num(r.total)}</td>
+                      <td className="td text-right tabular-nums text-serious">{num(r.err_4xx)}</td>
+                      <td className="td text-right tabular-nums text-crit">{num(r.err_5xx)}</td>
+                      <td className="td text-right tabular-nums font-semibold text-crit">{num(r.failed)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="card p-4">
         <div className="flex items-center mb-2">
@@ -163,7 +233,33 @@ export default function ServerDetail() {
           <div className="ml-auto"><Segmented value={range} onChange={setRange} options={RANGES as any} /></div>
         </div>
         {metrics.length ? (
-          <TimeChart unit="%" yMax={100} thresholds={uniqThresholds} series={resourceSeries} xMin={range === "1h" ? Date.now() - 3600_000 : mres?.from} xMax={range === "1h" ? Date.now() : mres?.to} onPick={setPoint} />
+          <div className="grid md:grid-cols-2 gap-4">
+            <div>
+              <div className="text-xs text-muted mb-1">CPU %</div>
+              <TimeChart
+                height={210}
+                unit="%"
+                yScale="auto"
+                series={[{ name: "CPU", data: metrics.map((p) => [p.t, p.cpu] as [number, number]), color: seriesColor(1), area: true }]}
+                xMin={range === "1h" ? Date.now() - 3600_000 : mres?.from}
+                xMax={range === "1h" ? Date.now() : mres?.to}
+                onPick={setPoint}
+              />
+            </div>
+            <div>
+              <div className="text-xs text-muted mb-1">Memory (RAM %)</div>
+              <TimeChart
+                height={210}
+                unit="%"
+                yMax={100}
+                yScale="tight"
+                series={[{ name: "RAM", data: metrics.map((p) => [p.t, p.ram] as [number, number]), color: seriesColor(2), area: true }]}
+                xMin={range === "1h" ? Date.now() - 3600_000 : mres?.from}
+                xMax={range === "1h" ? Date.now() : mres?.to}
+                onPick={setPoint}
+              />
+            </div>
+          </div>
         ) : <Empty title="No history yet" />}
         {spikes.length > 0 && (
           <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
@@ -201,7 +297,16 @@ export default function ServerDetail() {
 
       {point != null && <ServerPointModal serverId={id} t={point} bin={mres?.bin ?? 60000} onClose={() => setPoint(null)} />}
       {edit && <ServerForm server={s} onClose={() => { setEdit(false); qc.invalidateQueries({ queryKey: ["server", id] }); }} />}
-      {ruleFor && <RuleForm preset={{ metric: ruleFor, scope_type: "server", scope_id: id, threshold: limitFor(ruleFor)[0]?.threshold ?? 85, duration_sec: ruleFor === "disk" ? 0 : 60, severity: "warning" } as any} onClose={() => setRuleFor(null)} />}
+      {ruleFor && (() => {
+        const existing = limitFor(ruleFor).find((r) => r.scope_type === "server");
+        return (
+          <RuleForm
+            rule={existing}
+            preset={existing ? undefined : { metric: ruleFor, scope_type: "server", scope_id: id, threshold: limitFor(ruleFor)[0]?.threshold ?? 85, duration_sec: ruleFor === "disk" ? 0 : 60, severity: "warning" } as any}
+            onClose={() => setRuleFor(null)}
+          />
+        );
+      })()}
       {confirmDel && (
         <Modal title={`Delete ${s.name}?`} onClose={() => setConfirmDel(false)}
           footer={<><button className="btn" onClick={() => setConfirmDel(false)}>Cancel</button><button className="btn-danger" onClick={() => del.mutate()}>Yes, delete</button></>}>
@@ -334,7 +439,8 @@ const ProcRow = memo(function ProcRow({ p, kind, open, onExpand, onToggle, onLog
       <tr id={`proc-${p.id}`} className={clsx("hover:bg-panel2/60", ["failed", "missing"].includes(p.status) && p.monitored && "bg-crit/5")}>
         <td className="td"><button onClick={() => onExpand(p.id)} className="text-muted" title="Details and performance">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button></td>
         <td className="td">
-          <div className="font-medium flex items-center gap-1.5 cursor-pointer" onClick={() => onExpand(p.id)}>{p.display_name}
+          <div className="font-medium flex items-center gap-1.5">
+            <Link to={`/servers/${p.server_id}/processes/${p.id}`} className="hover:text-accent hover:underline">{p.display_name}</Link>
             {p.space === "sudo" && <span className="text-[10px] rounded bg-serious/15 text-serious px-1">{kind === "tmux" ? "root" : "sudo"}</span>}
             {!!p.active_alerts && <Link to={`/alerts?processId=${p.id}`} onClick={(e) => e.stopPropagation()} className="text-[10px] rounded-full bg-crit text-white px-1.5 inline-flex items-center gap-0.5" title="Active alerts for this process"><BellRing size={10} />{p.active_alerts}</Link>}
             {p.apis?.map((a) => <Link key={a.id} to={`/api-viz/${a.id}`} onClick={(e) => e.stopPropagation()} className="text-[10px] rounded bg-accent/15 text-accent px-1.5 hover:underline" title="API served by this process">API: {a.name}</Link>)}
@@ -352,7 +458,7 @@ const ProcRow = memo(function ProcRow({ p, kind, open, onExpand, onToggle, onLog
         <td className="td text-right whitespace-nowrap">
           {p.hidden ? (isAdmin() && <button className="btn text-xs px-2 py-1" onClick={() => onHide(p.id, false)} title="Bring it back to the dashboard"><Eye size={12} />Show again</button>) : <>
             {p.status === "missing" ? (isAdmin() && <button className="btn text-xs px-2 py-1" onClick={() => onForget(p.id)}><X size={12} />Forget</button>) : <>
-              <button className="btn text-xs px-2 py-1" onClick={() => onLogs(p)}><FileText size={12} />{kind === "tmux" ? "Screen" : "Logs"}</button>
+              <Link className="btn text-xs px-2 py-1 inline-flex items-center gap-1" to={`/servers/${p.server_id}/processes/${p.id}`}><FileText size={12} />{kind === "tmux" ? "Screen & Graphs" : "Logs & Graphs"}</Link>
               <button className="btn text-xs px-2 py-1 ml-1" onClick={() => onLogs(p, "search")} title="Search the logs (grep)"><Search size={12} /></button>
             </>}
             {isAdmin() && <button className="btn text-xs px-2 py-1 ml-1" onClick={() => onHide(p.id, true)} title="Hide from the dashboard (also stops alerts). Find it again under 'Hidden'."><EyeOff size={12} /></button>}
@@ -397,41 +503,42 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
     ...(reqs.length ? [{ name: "API requests", points: true, data: atReq("mem_mb"), color: "#0aac23" }] : [])], [pts, reqs]); // eslint-disable-line
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-        <Kv k="First seen" v={dateTime(p.first_seen)} /><Kv k="Last update" v={ago(p.last_seen)} />
-        {kind === "pm2" && <><Kv k="PID / pm_id" v={`${st.pid} / ${st.pm_id}`} /><Kv k="Last exit code" v={st.exit_code ?? "—"} />
-          <Kv k="Node" v={st.node_version} /><Kv k="Auto-restart" v={String(st.autorestart)} /><Kv k="Out log" v={st.out_log} mono /><Kv k="Error log" v={st.err_log} mono /></>}
-        {kind === "systemd" && <><Kv k="Main PID" v={st.mainPid ?? "—"} /><Kv k="Active / sub" v={`${st.active} / ${st.sub}`} /></>}
-        {kind === "tmux" && <><Kv k="Socket" v={st.socket} mono /><Kv k="Attached" v={st.attached ? "yes (someone is connected)" : "no"} /></>}
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-muted">
+        {kind === "pm2" && (
+          <>
+            <span>PID <b className="text-ink font-mono">{st.pid ?? "—"}</b></span>
+            {st.node_version && <span>Node <b className="text-ink">{st.node_version}</b></span>}
+            {st.exit_code != null && st.exit_code !== 0 && <span>Exit code <b className="text-serious">{st.exit_code}</b></span>}
+          </>
+        )}
+        {kind === "systemd" && (
+          <>
+            <span>Main PID <b className="text-ink font-mono">{st.mainPid ?? "—"}</b></span>
+            <span>State <b className="text-ink">{st.active} / {st.sub}</b></span>
+          </>
+        )}
+        {kind === "tmux" && (
+          <span>Attached <b className="text-ink">{st.attached ? "yes" : "no"}</b></span>
+        )}
+        {isAdmin() && (
+          <div className="ml-auto flex items-center gap-1.5">
+            <button className="btn text-xs px-2 py-0.5" onClick={() => setAlertFor("process_cpu")}><BellPlus size={12} />Alert on CPU</button>
+            <button className="btn text-xs px-2 py-0.5" onClick={() => setAlertFor("process_mem")}><BellPlus size={12} />Alert on memory</button>
+          </div>
+        )}
       </div>
-      <LaunchInfo p={p} kind={kind} />
       {kind === "tmux" && st.processes?.length > 0 && (
         <table className="w-full text-xs"><thead><tr>{["PID", "Command", "State", "CPU", "Mem", "Running for"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
           <tbody>{st.processes.map((x: any) => <tr key={x.pid}><td className="td font-mono">{x.pid}</td><td className="td font-mono truncate max-w-md" title={x.args}>{x.args || x.comm}</td><td className="td">{x.stat}</td><td className="td">{x.cpu}%</td><td className="td">{(x.rssKb / 1024).toFixed(0)} MB</td><td className="td">{duration(x.etimes)}</td></tr>)}</tbody></table>
       )}
-      {isAdmin() && (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-muted">Alerts for this {kind === "systemd" ? "service" : "process"}:</span>
-          <button className="btn text-xs px-2 py-1" onClick={() => setAlertFor("process_cpu")}><BellPlus size={12} />Alert on CPU</button>
-          <button className="btn text-xs px-2 py-1" onClick={() => setAlertFor("process_mem")}><BellPlus size={12} />Alert on memory</button>
-          {!p.monitored && <span className="text-serious">turn Monitor on — alerts and graphs only run for monitored {kind === "systemd" ? "services" : "processes"}</span>}
-        </div>
-      )}
-      {kind !== "pm2" && !p.monitored && <div className="text-xs text-muted">CPU and memory graphs are recorded for monitored {kind === "systemd" ? "services" : "panes"} only — switch Monitor on in the list to start collecting (every 60 s).</div>}
+      {kind !== "pm2" && !p.monitored && <div className="text-xs text-muted">Turn Monitor on to collect CPU and memory graphs.</div>}
       {(kind === "pm2" || p.monitored) && (
         <div>
-          <div className="flex flex-wrap items-center gap-2 mb-1">
-            <span className="text-xs font-medium inline-flex items-center gap-1"><LineChart size={13} />Performance <span className="text-muted font-normal">· click a point, or drag across a graph for a time range{data?.has_api ? " — green / red marks = API requests (red: some failed)" : ""}</span></span>
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            <span className="text-xs font-medium inline-flex items-center gap-1"><LineChart size={13} />Performance</span>
             <div className="ml-auto"><Segmented value={range} onChange={setRange} options={RANGES as any} /></div>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-xs mb-1">
-            <span className="text-muted">Time range:</span>
-            <input type="datetime-local" className="input py-1 w-auto text-xs" value={fromS} onChange={(e) => setFromS(e.target.value)} />
-            <span className="text-muted">→</span>
-            <input type="datetime-local" className="input py-1 w-auto text-xs" value={toS} onChange={(e) => setToS(e.target.value)} />
-            <button className="btn text-xs py-1" disabled={!fromS || !toS || new Date(toS).getTime() <= new Date(fromS).getTime()} onClick={() => setSel({ from: new Date(fromS).getTime(), to: new Date(toS).getTime() })}>Show this range</button>
-          </div>
-          {pts.length < 2 ? <div className="text-xs text-muted py-4">Collecting samples (every 60 s){kind === "systemd" ? " — CPU and memory come from systemd's accounting of the unit" : ""}…</div> : (
+          {pts.length < 2 ? <div className="text-xs text-muted py-4">Collecting samples…</div> : (
             <div className="grid md:grid-cols-2 gap-3">
               <div><div className="text-[11px] text-muted">CPU %</div><TimeChart height={160} unit="%" series={cpuSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} onRange={(f, t) => setSel({ from: f, to: t })} marks={marks} tooltipExtra={reqAt} /></div>
               <div><div className="text-[11px] text-muted">Memory MB</div><TimeChart height={160} unit=" MB" series={memSeries} xMin={data?.from} xMax={data?.to} onPick={setPoint} onRange={(f, t) => setSel({ from: f, to: t })} marks={marks} tooltipExtra={reqAt} /></div>
@@ -442,7 +549,6 @@ function ProcDetail({ p, kind }: { p: Proc; kind: string }) {
           </div>}
         </div>
       )}
-      {(kind === "pm2" || kind === "tmux") && isAdmin() && <ProxyMappings p={p} />}
       {point != null && <ProcPointModal processId={p.id} t={point} bin={data?.bin ?? 60000} onClose={() => setPoint(null)} />}
       {sel && <ProcPointModal processId={p.id} from={sel.from} to={sel.to} onClose={() => setSel(null)} />}
       {alertFor && <RuleForm preset={{ metric: alertFor, scope_type: "process", scope_id: p.id, scope_server_id: p.server_id, threshold: alertFor === "process_cpu" ? 80 : Math.max(256, Math.ceil(((p.mem_mb ?? 0) * 1.5) / 64) * 64),

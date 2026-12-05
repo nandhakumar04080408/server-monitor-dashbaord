@@ -232,13 +232,16 @@ export async function miscRoutes(app: FastifyInstance) {
   });
 
   // ---------------- API services ----------------
-  app.get("/api/omn-services", async () =>
-    q(`SELECT o.*, s.name AS server_name, pr.name AS product_name,
+  app.get<{ Querystring: { includeAuto?: string } }>("/api/omn-services", async (req) => {
+    const includeAuto = req.query.includeAuto === "1" || req.query.includeAuto === "true";
+    return q(`SELECT o.*, s.name AS server_name, pr.name AS product_name,
          p.display_name AS process_name, p.kind AS process_kind, p.space AS process_space, p.status AS process_status,
          (SELECT count(*) FROM omn_services x WHERE x.server_id = o.server_id AND x.id <> o.id AND x.log_path = o.log_path) AS shares_log
        FROM omn_services o LEFT JOIN servers s ON s.id=o.server_id LEFT JOIN products pr ON pr.id=o.product_id
        LEFT JOIN processes p ON p.id=o.process_id
-       ORDER BY pr.sort_order, pr.name, o.sort_order, o.name`));
+       ${includeAuto ? "" : "WHERE o.kind <> 'auto_proxy'"}
+       ORDER BY pr.sort_order, pr.name, o.sort_order, o.name`);
+  });
   const saveSvc = async (id: number | null, raw: unknown) => {
     const b = svcBody.parse(raw);
     const old = id == null ? null : one<any>("SELECT * FROM omn_services WHERE id=$1", [id]);
@@ -298,6 +301,7 @@ export async function miscRoutes(app: FastifyInstance) {
         max(a.bucket) AS last_bucket
       FROM omn_services o LEFT JOIN servers s ON s.id = o.server_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket > $2
+      WHERE o.kind <> 'auto_proxy'
       GROUP BY o.id ORDER BY o.sort_order, o.name`, [since15, now - 1800]);
     const spark = q<{ service_id: number; total: number }>(`
       SELECT service_id, (bucket / 300) * 300 AS t, sum(total) AS total FROM api_stats

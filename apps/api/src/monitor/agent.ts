@@ -7,11 +7,12 @@ import { Transport, RemoteStream, shQuote } from "../ssh/transport.js";
 import { parseFrame, tmuxPaneState, pm2State, svcState, type Frame } from "./frame.js";
 import { hub } from "../realtime.js";
 import * as alerts from "../alerts/engine.js";
+import { syncServerProxies } from "../omn/auto-proxy.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PROBE_PATH = [join(here, "../probe/omn-probe.sh"), resolve(here, "../../../../probe/omn-probe.sh"), resolve(process.cwd(), "../../probe/omn-probe.sh")]
   .find((p) => existsSync(p))!;
-const PROBE_SRC = readFileSync(PROBE_PATH, "utf8");
+const PROBE_SRC = readFileSync(PROBE_PATH, "utf8").replace(/\r\n/g, "\n");
 
 // systemd units that are monitored by default the first time they are seen
 const DEFAULT_SYSTEMD = /^(apache2|httpd|nginx|mysql|mysqld|mariadb|postgresql.*|redis.*|mongod|docker|ssh|sshd|cron|pm2-.*|omn.*|martin.*|valhalla.*|otp.*|tileserver.*|php.*-fpm)\.service$/;
@@ -264,6 +265,7 @@ export class ServerAgent {
     if (this.busy) return;            // drop a frame rather than pile up if DB is slow
     this.busy = true;
     try {
+      const firstFrame = !this.gotFrame;
       this.gotFrame = true;
       this.lastFrameAt = Date.now();
       this.backoff = 5000;
@@ -285,6 +287,10 @@ export class ServerAgent {
       const GB = 1024 ** 3;
 
       await this.syncProcesses(f);
+      if (firstFrame) {
+        void syncServerProxies(this.row.id, (cmd, ms) => this.exec(cmd, ms))
+          .catch((e) => console.error(`[${this.row.name}] auto-proxy sync error`, e));
+      }
 
       const counts: LiveState["counts"] = {};
       for (const p of this.procs.values()) {

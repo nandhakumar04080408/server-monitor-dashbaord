@@ -113,7 +113,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const r: any = await one(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE s.id=$1`, [Number(req.params.id)]);
     if (!r) return reply.code(404).send({ error: "Not found" });
     const apis = q(`SELECT o.id, o.name, o.process_id, pr.name AS product_name FROM omn_services o LEFT JOIN products pr ON pr.id=o.product_id
-                    WHERE o.server_id=$1 ORDER BY o.name`, [r.id]);
+                    WHERE o.server_id=$1 AND o.kind <> 'auto_proxy' ORDER BY o.name`, [r.id]);
     return { ...r, apis, live: manager.get(r.id)?.live ?? null };
   });
 
@@ -312,6 +312,36 @@ export async function serverRoutes(app: FastifyInstance) {
     return { ...ms(w), points };
   });
 
+  /** Summary of failed API requests on this server, grouped by process (PM2 / tmux). */
+  app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/servers/:id/failed-summary", async (req) => {
+    const id = Number(req.params.id);
+    const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
+    const rows = q<{ process_id: number; process_name: string; process_kind: string; total: number; failed: number; err_4xx: number; err_5xx: number }>(`
+      SELECT p.id AS process_id, p.display_name AS process_name, p.kind AS process_kind,
+        COALESCE(sum(a.total), 0) AS total,
+        COALESCE(sum(a.err_4xx + a.err_5xx + a.empty_200), 0) AS failed,
+        COALESCE(sum(a.err_4xx), 0) AS err_4xx,
+        COALESCE(sum(a.err_5xx), 0) AS err_5xx
+      FROM omn_services o
+      JOIN processes p ON p.id = o.process_id
+      LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
+      WHERE o.server_id = $1 AND o.process_id IS NOT NULL
+      GROUP BY p.id
+      HAVING failed > 0
+      ORDER BY failed DESC, total DESC
+    `, [id, w.from, w.to]);
+    const totals = one<{ total: number; failed: number; err_4xx: number; err_5xx: number }>(`
+      SELECT COALESCE(sum(a.total), 0) AS total,
+        COALESCE(sum(a.err_4xx + a.err_5xx + a.empty_200), 0) AS failed,
+        COALESCE(sum(a.err_4xx), 0) AS err_4xx,
+        COALESCE(sum(a.err_5xx), 0) AS err_5xx
+      FROM omn_services o
+      LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
+      WHERE o.server_id = $1 AND o.process_id IS NOT NULL
+    `, [id, w.from, w.to]) ?? { total: 0, failed: 0, err_4xx: 0, err_5xx: 0 };
+    return { ...ms(w), ...totals, by_process: rows };
+  });
+
   /** One chart point clicked: resources in that bucket, the processes that used the most, and the APIs served meanwhile. */
   app.get<{ Params: { id: string }; Querystring: { t?: string; bin?: string } }>("/api/servers/:id/point", async (req, reply) => {
     const id = Number(req.params.id);
@@ -328,7 +358,7 @@ export async function serverRoutes(app: FastifyInstance) {
         FROM process_metrics m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC, mem_mb DESC LIMIT 10`, [id, pf, to])
       : q(`SELECT p.id, p.kind, p.display_name, p.space, round(sum(m.cpu_sum)*0.1/sum(m.n),1) AS cpu, NULL AS cpu_max, round(sum(m.mem_sum)*1.0/sum(m.n)) AS mem_mb, NULL AS mem_max
         FROM process_metrics_5m m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC LIMIT 10`, [id, from - (from % 300), to]);
-    const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1", [id]);
+    const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND kind <> 'auto_proxy'", [id]);
     const af = Math.floor(from / 60) * 60, at = Math.max(af + 60, Math.ceil(to / 60) * 60);
     const apis = svcs.map((s) => ({ ...s, ...windowSummary([s.id], af, at) }));
     return { from: from * 1000, to: to * 1000, metrics: m, top, apis, api_window: { from: af * 1000, to: at * 1000 } };
@@ -437,7 +467,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const sid = Number(req.params.id);
     const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state,
                 first_seen, last_seen, (last_capture IS NOT NULL) AS has_capture,
-                (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id) AS apis,
+                (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id AND o.kind <> 'auto_proxy') AS apis,
                 (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status = 'open') AS active_alerts
               FROM processes WHERE server_id=$1 AND ($2 IS NULL OR kind=$2)
               ORDER BY hidden, monitored DESC, (status IN ('failed','stopped','missing')) DESC, display_name`,
