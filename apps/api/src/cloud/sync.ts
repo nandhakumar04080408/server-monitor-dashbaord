@@ -7,6 +7,7 @@
 import { one, run, tx } from "../db/index.js";
 import { envNum } from "../config.js";
 import { azureConfig, azureMissing, costApi, dayOf, AzureError } from "./azure.js";
+import { checkBudget } from "./budget.js";
 
 const DAY = 86400000;
 const HISTORY_MONTHS = Math.min(36, Math.max(1, envNum("AZURE_COST_HISTORY_MONTHS", 13)));
@@ -116,6 +117,7 @@ export async function syncAzure(forceCurrent = false) {
     }
     for (const s of forecastDue) { await fetchForecast(s, now); syncState.version++; }
     syncState.lastSync = Date.now();
+    await checkBudget();
   } catch (e: any) {
     syncState.error = e instanceof AzureError ? e.message : `Reading Azure costs failed: ${e?.message ?? e}`;
   } finally {
@@ -128,7 +130,7 @@ export function startAzureSync(log: (m: string) => void) {
   if (azureMissing().length) return;
   const last = one<{ t: number }>("SELECT max(fetched_at) AS t FROM azure_cost_months")?.t;
   if (last) syncState.lastSync = last;
-  const tick = () => syncAzure().catch((e) => log(`Azure cost sync: ${e?.message ?? e}`));
+  const tick = () => syncAzure().then(() => checkBudget()).catch((e) => log(`Azure cost sync: ${e?.message ?? e}`));
   setTimeout(tick, 3000);
   setInterval(tick, 5 * 60000).unref();
 }

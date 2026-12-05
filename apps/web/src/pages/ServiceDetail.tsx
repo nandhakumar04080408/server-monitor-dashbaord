@@ -93,7 +93,7 @@ export default function ServiceDetail() {
             <h1 className="text-2xl font-semibold">{svc.name}{svc.product_name && <span className="ml-2 text-sm font-normal text-muted">{svc.product_name}</span>}</h1>
             <div className="text-xs text-muted flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
               {svc.server_id && <Link className="hover:text-ink" to={`/servers/${svc.server_id}`}>{svc.server_name}</Link>}
-              {svc.process_name ? <span className="inline-flex items-center gap-1"><PI size={12} />{svc.process_name}<ProcStatus status={svc.process_status ?? "unknown"} /></span> : <span>not mapped to a process</span>}
+              {svc.process_name ? <span className="inline-flex items-center gap-1"><PI size={12} />{svc.process_name}{svc.process_server_id && svc.process_server_id !== svc.server_id && <span className="text-muted">on {svc.process_server_name}</span>}<ProcStatus status={svc.process_status ?? "unknown"} /></span> : <span>not mapped to a process</span>}
               <span>endpoints <code className="bg-panel2 rounded px-1">{svc.path_regex}</code></span>
               {svc.vhost && <span>host <code className="bg-panel2 rounded px-1">{svc.vhost}</code></span>}
             </div>

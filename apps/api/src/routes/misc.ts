@@ -236,9 +236,10 @@ export async function miscRoutes(app: FastifyInstance) {
     const includeAuto = req.query.includeAuto === "1" || req.query.includeAuto === "true";
     return q(`SELECT o.*, s.name AS server_name, pr.name AS product_name,
          p.display_name AS process_name, p.kind AS process_kind, p.space AS process_space, p.status AS process_status,
+         p.server_id AS process_server_id, ps.name AS process_server_name,
          (SELECT count(*) FROM omn_services x WHERE x.server_id = o.server_id AND x.id <> o.id AND x.log_path = o.log_path) AS shares_log
        FROM omn_services o LEFT JOIN servers s ON s.id=o.server_id LEFT JOIN products pr ON pr.id=o.product_id
-       LEFT JOIN processes p ON p.id=o.process_id
+       LEFT JOIN processes p ON p.id=o.process_id LEFT JOIN servers ps ON ps.id=p.server_id
        ${includeAuto ? "" : "WHERE o.kind <> 'auto_proxy'"}
        ORDER BY pr.sort_order, pr.name, o.sort_order, o.name`);
   });

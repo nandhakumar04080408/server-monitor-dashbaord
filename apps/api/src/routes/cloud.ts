@@ -5,6 +5,7 @@ import { z } from "zod";
 import { q, one, run } from "../db/index.js";
 import { azureConfig, azureMissing, subscriptions, AzureError, DIMENSIONS } from "../cloud/azure.js";
 import { syncState, syncAzure, historyFrom } from "../cloud/sync.js";
+import { getBudget, setBudget, checkBudget } from "../cloud/budget.js";
 
 const DAY = 86400000;
 /** longer periods are shown per month: a bar per day gets unreadable */
@@ -58,7 +59,15 @@ export async function cloudRoutes(app: FastifyInstance) {
     if (missing.length) return { configured: false, missing, subscriptions: [], dimensions: DIMENSIONS };
     const subs = await subscriptions().catch(() => azureConfig.subscriptions.map((id) => ({ id, name: `Subscription …${id.slice(-4)}` })));
     return { configured: true, missing: [], subscriptions: subs, dimensions: DIMENSIONS, cacheMin: azureConfig.cacheMs / 60000,
-      sync: { ...syncState, historyFrom: historyFrom() } };
+      sync: { ...syncState, historyFrom: historyFrom() }, budget: getBudget() };
+  });
+
+  /** The monthly budget (all subscriptions together): an admin sets it, everyone sees it; going over it raises an alert. */
+  app.put("/api/cloud/budget", { preHandler: app.adminOnly }, async (req) => {
+    const b = z.object({ amount: z.number().positive().max(1e12).nullable(), warnForecast: z.boolean().default(true) }).parse(req.body);
+    setBudget(b);
+    await checkBudget();
+    return getBudget();
   });
 
   /** Fetch the current month from Azure now (the page's Refresh; at most once a minute). Returns at once; the page watches status. */

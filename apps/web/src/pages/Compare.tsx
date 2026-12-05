@@ -22,7 +22,9 @@ export default function ComparePage() {
   const id = Number(useParams().id);
   const { data: services = [] } = useQuery<OmnService[]>({ queryKey: ["omn-services"], queryFn: () => api("/api/omn-services") });
   const svc = services.find((s) => s.id === id);
-  const { data: procs = [] } = useQuery<Proc[]>({ queryKey: ["processes", svc?.server_id, "map"], queryFn: () => api(`/api/servers/${svc!.server_id}/processes`), enabled: !!svc?.server_id });
+  // the app may run on another server than the web server whose access logs the API reads
+  const procSrv = svc?.process_server_id ?? svc?.server_id;
+  const { data: procs = [] } = useQuery<Proc[]>({ queryKey: ["processes", procSrv, "map"], queryFn: () => api(`/api/servers/${procSrv}/processes`), enabled: !!procSrv });
   const [procId, setProcId] = useState<number | null>(null);
   const pid = procId ?? svc?.process_id ?? null;
   const [paused, setPaused] = useState(false);

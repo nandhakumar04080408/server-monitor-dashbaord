@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import clsx from "clsx";
-import { BellRing, Check, CheckCheck, X, Square, XOctagon, RotateCcw, Gauge, Globe, WifiOff, FileText, Ban, ExternalLink } from "lucide-react";
+import { BellRing, Check, CheckCheck, X, Square, XOctagon, RotateCcw, Gauge, Globe, WifiOff, FileText, Ban, ExternalLink, Cloud } from "lucide-react";
 import { api } from "../lib/api";
 import type { Alert, Paged } from "../lib/types";
 import { Pager } from "./Pager";
@@ -16,6 +16,7 @@ export const CATEGORIES: Record<string, { label: string; Icon: any; plain: strin
   metric: { label: "CPU / RAM / Disk", Icon: Gauge, plain: "Resource usage crossed your limit" },
   requests: { label: "Failed requests", Icon: Globe, plain: "API errors or slow responses" },
   offline: { label: "Offline", Icon: WifiOff, plain: "Server not reachable" },
+  cost: { label: "Cloud cost", Icon: Cloud, plain: "Azure cost over the monthly budget" },
 };
 
 /** The one source of "active alerts" (not acknowledged yet — acknowledging clears them) — top bar, side pane, Overview, server cards all read this. */
@@ -118,6 +119,8 @@ export function AlertRow({ a, onOpen, onAck }: { a: Alert; onOpen: () => void; o
       nav(`/servers/${a.server_id}/processes/${a.process_id}?alertId=${a.id}${a.category === "requests" ? "&filter=failed" : ""}`);
     } else if (a.service_id) {
       nav(`/api-viz/${a.service_id}?alertId=${a.id}`);
+    } else if (a.category === "cost") {
+      nav("/cloud-cost");
     } else {
       onOpen();
     }

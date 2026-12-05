@@ -87,7 +87,7 @@ function ApiTable({ list, summary, onEdit, onDelete }: { list: OmnService[]; sum
               <div className="text-muted mt-0.5"><code>{s.path_regex}</code>{s.vhost && <> · host <code>{s.vhost}</code></>}</div>
               {catchAll && !!s.shares_log && <div className="text-serious inline-flex items-center gap-1 mt-0.5" title="Several APIs read this access log: set an endpoint prefix so each counts only its own requests"><AlertTriangle size={11} />shares its log — counts every request</div>}
             </td>
-            <td className="td text-xs">{s.process_name ? <span className="inline-flex items-center gap-1.5"><PI size={13} />{s.process_name}{s.process_space === "sudo" && <span className="text-[10px] rounded bg-serious/15 text-serious px-1">sudo</span>}<ProcStatus status={s.process_status ?? "unknown"} /></span> : <span className="text-muted">not mapped</span>}</td>
+            <td className="td text-xs">{s.process_name ? <span className="inline-flex items-center gap-1.5"><PI size={13} />{s.process_name}{s.process_server_id && s.process_server_id !== s.server_id && <span className="text-muted">on {s.process_server_name}</span>}{s.process_space === "sudo" && <span className="text-[10px] rounded bg-serious/15 text-serious px-1">sudo</span>}<ProcStatus status={s.process_status ?? "unknown"} /></span> : <span className="text-muted">not mapped</span>}</td>
             <td className="td">{sum ? <StatusBadge status={omnStatus(sum)} /> : null}</td>
             <td className="td text-right whitespace-nowrap">
               <Link className="btn text-xs mr-1" to={`/api-viz/${s.id}`}><LineChart size={12} />Visualize</Link>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { Cloud, RefreshCw, Plus, X, Settings2, Save, Trash2, Star, Download, ArrowUpRight, ArrowDownRight, AlertTriangle, CheckCircle2, Filter, Loader2 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, isAdmin } from "../lib/api";
 import { ago } from "../lib/format";
 import { Spinner, Empty, Modal, Field, Toggle, Segmented, NumberInput } from "../components/ui";
 import { Pager, usePaged } from "../components/Pager";
@@ -105,7 +105,7 @@ function useStableColors(keys: string[]): (key: string) => string {
 
 // ---------------- API shapes ----------------
 interface SyncState { running: boolean; done: number; total: number; current: string; lastSync: number; error: string | null; version: number; historyFrom: string | null }
-interface Status { configured: boolean; missing: string[]; subscriptions: { id: string; name: string }[]; dimensions: Record<string, string>; cacheMin?: number; sync?: SyncState }
+interface Status { configured: boolean; missing: string[]; subscriptions: { id: string; name: string }[]; dimensions: Record<string, string>; cacheMin?: number; sync?: SyncState; budget?: { amount: number | null; warnForecast: boolean } }
 interface Summary { currency: string; fetchedAt: number; monthStart: string; monthEnd: string; today: string; mtd: number; lastMonth: number; lastMonthSoFar: number;
   forecast: { total: number; method: "azure" | "run-rate" } | null; thisMonth: { date: string; cost: number }[]; previousMonth: { date: string; cost: number }[] }
 interface QueryResult { currency: string; fetchedAt: number | null; historyFrom: string | null; from: string; to: string; prevFrom: string; prevTo: string; total: number; prevTotal: number | null;
@@ -159,6 +159,8 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
   const gran = longPeriod ? "Monthly" : cfg.granularity;   // what is actually shown
   const filtersKey = JSON.stringify(cfg.filters);
   const sync = st.sync;
+  // the budget covers the whole Azure bill: compared only when the page shows everything (no subscription / filter narrowing)
+  const budget = st.budget?.amount && cfg.subscription === "all" && !cfg.filters.length ? st.budget.amount : null;
   const version = sync?.version ?? 0;   // new numbers stored → read again (local, instant)
 
   const summary = useQuery<Summary>({
@@ -182,11 +184,13 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
   const currency = data.data?.currency || summary.data?.currency || "";
   const { money, short } = useMemo(() => moneyFmt(currency), [currency]);
   const color = useStableColors(data.data?.series ?? []);
+  /** a click on an item filters by it; a click on an item that is already filtered takes that filter off again */
   const addFilter = useCallback((dim: string, value: string) => {
     if (value === "Other" || dim === "none") return;
     const rest = cfg.filters.filter((f) => f.dim !== dim);
     const cur = cfg.filters.find((f) => f.dim === dim)?.values ?? [];
-    setCfg({ ...cfg, filters: [...rest, { dim, values: [...new Set([...cur, value])] }] });
+    const values = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
+    setCfg({ ...cfg, filters: values.length ? [...rest, { dim, values }] : rest });
   }, [cfg, setCfg]);
 
   const [customize, setCustomize] = useState(false);
@@ -256,14 +260,14 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
       {sync?.error && !sync.running && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{sync.error}{Number.isFinite(fetchedAt) ? ` — showing the costs read ${ago(fetchedAt)}.` : ""}</div>}
       {err && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{String(err.message ?? err)}</div>}
 
-      {cfg.widgets.kpis && <Kpis s={summary.data} loading={summary.isLoading} money={money} budget={cfg.budget} period={data.data} onBudget={() => setBudgetOpen(true)} />}
+      {cfg.widgets.kpis && <Kpis s={summary.data} loading={summary.isLoading} money={money} budget={budget} period={data.data} onBudget={isAdmin() ? () => setBudgetOpen(true) : undefined} />}
 
       <div className={clsx("grid gap-4", cfg.widgets.trend && cfg.widgets.cumulative && "xl:grid-cols-[3fr_2fr]")}>
         {cfg.widgets.trend && (
           <div className="card p-4 min-w-0">
             <div className="flex items-baseline gap-2 mb-1">
-              <div className="font-semibold">Cost over time</div>
-              <div className="text-xs text-muted">{gran === "Daily" ? "per day" : "per month"} · by {dimLabel(st.dimensions, cfg.groupBy).toLowerCase()} · click a {cfg.chart === "bar" ? "bar" : "point"} to filter by it</div>
+              <div className="font-semibold whitespace-nowrap">Cost over time</div>
+              <div className="text-xs text-muted">{gran === "Daily" ? "per day" : "per month"} · by {dimLabel(st.dimensions, cfg.groupBy).toLowerCase()} · click a {cfg.chart === "bar" ? "bar" : "point"} to show only it, again for all</div>
               {data.isFetching && <Loader2 size={13} className="animate-spin text-muted" />}
             </div>
             {data.isLoading ? <Spinner /> : !data.data?.rows.length ? <Empty title={sync?.running ? "Still reading this period from Azure…" : "No cost in this period"} /> : (
@@ -274,8 +278,8 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
         {cfg.widgets.cumulative && (
           <div className="card p-4 min-w-0">
             <div className="font-semibold">This month vs last month</div>
-            <div className="text-xs text-muted mb-1">Running total{cfg.budget ? " against your monthly budget" : ""}</div>
-            {summary.isLoading ? <Spinner /> : summary.data ? <Cumulative s={summary.data} budget={cfg.budget} short={short} money={money} /> : null}
+            <div className="text-xs text-muted mb-1">Running total{budget ? " against the monthly budget" : ""}</div>
+            {summary.isLoading ? <Spinner /> : summary.data ? <Cumulative s={summary.data} budget={budget} short={short} money={money} /> : null}
           </div>
         )}
       </div>
@@ -287,7 +291,7 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
 
       <p className="text-[11px] text-muted">Azure updates cost data a few times a day, so the latest day is usually incomplete. The dashboard keeps its own copy, read again from Azure every {st.cacheMin ?? 60} minutes; Refresh reads this month now. Dates are UTC.</p>
 
-      {budgetOpen && <BudgetModal value={cfg.budget} onClose={() => setBudgetOpen(false)} onApply={(b) => { set({ budget: b }); setBudgetOpen(false); }} />}
+      {budgetOpen && <BudgetModal value={st.budget ?? { amount: null, warnForecast: true }} onClose={() => setBudgetOpen(false)} onSaved={() => { setBudgetOpen(false); qc.invalidateQueries({ queryKey: ["azure-status"] }); }} />}
       {customize && <CustomizeModal cfg={cfg} onClose={() => setCustomize(false)} onApply={(c) => { setCfg(c); setCustomize(false); }} />}
       {filterOpen && <FilterModal st={st} cfg={cfg} from={from} to={to} onClose={() => setFilterOpen(false)} onApply={(f) => { set({ filters: [...cfg.filters.filter((x) => x.dim !== f.dim), ...(f.values.length ? [f] : [])] }); setFilterOpen(false); }} />}
       {saveOpen && <SaveViewModal mode={saveOpen} current={current} cfg={cfg} onClose={() => setSaveOpen(null)} onSaved={(id) => { setViewId(id); setSaveOpen(null); qc.invalidateQueries({ queryKey: ["cost-views"] }); }} />}
@@ -306,21 +310,30 @@ function Delta({ pct, suffix }: { pct: number | null; suffix: string }) {
   // more cost is the bad direction; the arrow and the words carry it, not the colour alone
   return <span><span className={clsx("inline-flex items-center gap-0.5 whitespace-nowrap", up ? "text-crit" : "text-good")}>{up ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}{Math.abs(pct).toFixed(1)}% {up ? "more" : "less"}</span>{suffix && <span className="text-muted"> {suffix}</span>}</span>;
 }
-function Kpis({ s, loading, money, budget, period, onBudget }: { s?: Summary; loading: boolean; money: (v: number) => string; budget: number | null; period?: QueryResult; onBudget: () => void }) {
+function Kpis({ s, loading, money, budget, period, onBudget }: { s?: Summary; loading: boolean; money: (v: number) => string; budget: number | null; period?: QueryResult; onBudget?: () => void }) {
   if (loading || !s) return <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-3">{[0, 1, 2, 3, 4].map((i) => <div key={i} className="card p-4 h-[92px] animate-pulse" />)}</div>;
   const month = new Date(`${s.monthStart}T00:00:00Z`).toLocaleDateString(undefined, { month: "long", timeZone: "UTC" });
   const fc = s.forecast?.total ?? null;
-  const over = budget && fc != null ? fc - budget : null;
+  const over = budget && fc != null ? fc - budget : null;   // > 0: the month is heading past the budget
+  const left = budget ? budget - s.mtd : null;               // what can still be spent this month
   return (
     <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-3">
-      <Tile label={`${month} so far`} value={money(s.mtd)} sub={<Delta pct={change(s.mtd, s.lastMonthSoFar)} suffix="than the same days last month" />} />
-      <Tile label={`Forecast for ${month}`} value={fc == null ? "—" : money(fc)} sub={s.forecast?.method === "azure" ? "Azure's forecast" : "Estimate from the daily average so far"} />
+      <Tile label={`${month} so far`} value={money(s.mtd)} sub={<>
+        <Delta pct={change(s.mtd, s.lastMonthSoFar)} suffix="than the same days last month" />
+        {left != null && (left >= 0
+          ? <span className="flex items-start gap-1 text-good mt-1"><CheckCircle2 size={13} className="mt-px shrink-0" />{money(left)} available to spend</span>
+          : <span className="flex items-start gap-1 text-crit mt-1"><AlertTriangle size={13} className="mt-px shrink-0" />{money(-left)} spent over budget</span>)}
+      </>} />
+      <Tile label={`Forecast for ${month}`} value={fc == null ? "—" : money(fc)} sub={<>
+        <span>{s.forecast?.method === "azure" ? "Azure's forecast" : "Estimate from the daily average so far"}</span>
+        {over != null && (over > 0
+          ? <span className="flex items-start gap-1 text-crit mt-1"><AlertTriangle size={13} className="mt-px shrink-0" />{money(over)} more than your budget</span>
+          : <span className="flex items-start gap-1 text-good mt-1"><CheckCircle2 size={13} className="mt-px shrink-0" />{money(-over)} below your budget</span>)}
+      </>} />
       <Tile label="Last month" value={money(s.lastMonth)} sub={fc != null ? <Delta pct={change(fc, s.lastMonth)} suffix="forecast vs last month" /> : undefined} />
       <Tile label="Selected period" value={period ? money(period.total) : "—"} sub={period ? <Delta pct={change(period.total, period.prevTotal)} suffix="than the period before" /> : undefined} />
       {budget ? (
-        <Tile label="Monthly budget" value={money(budget)} action={<button className="text-xs text-accent hover:underline" onClick={onBudget}>Change</button>} sub={over != null && over > 0
-          ? <span className="inline-flex items-center gap-1 text-crit"><AlertTriangle size={13} />Forecast {money(over)} over budget</span>
-          : <span className="inline-flex items-center gap-1 text-good"><CheckCircle2 size={13} />Forecast within budget</span>}>
+        <Tile label="Monthly budget" value={money(budget)} action={onBudget && <button className="text-xs text-accent hover:underline" onClick={onBudget}>Change</button>}>
           <div className="mt-2 h-1.5 rounded-full bg-panel2 overflow-hidden" title={`${Math.round((s.mtd / budget) * 100)}% used so far`}>
             <div className={clsx("h-full rounded-full", s.mtd > budget ? "bg-crit" : "bg-accent")} style={{ width: `${Math.min(100, (s.mtd / budget) * 100)}%` }} />
           </div>
@@ -328,7 +341,7 @@ function Kpis({ s, loading, money, budget, period, onBudget }: { s?: Summary; lo
         </Tile>
       ) : (
         <div className="card p-4 flex flex-col justify-center items-start gap-2"><div className="text-xs text-muted">Monthly budget</div>
-          <button className="btn text-xs" onClick={onBudget}><Plus size={13} />Set a budget</button></div>
+          {onBudget ? <button className="btn text-xs" onClick={onBudget}><Plus size={13} />Set a budget</button> : <span className="text-xs text-muted">Not set (an admin sets it)</span>}</div>
       )}
     </div>
   );
@@ -387,7 +400,7 @@ function Breakdown({ d, groupBy, dims, money, color, onPick }: { d: QueryResult;
         {top.map((r) => {
           const l = itemLabel(r.key, groupBy); const c = change(r.cost, r.prev);
           return (
-            <button key={r.key} type="button" onClick={() => groupBy !== "none" && onPick(r.key)} title={groupBy === "none" ? r.key : `Filter by ${r.key}`}
+            <button key={r.key} type="button" onClick={() => groupBy !== "none" && onPick(r.key)} title={groupBy === "none" ? r.key : `Show only ${r.key} (click again for all)`}
               className="w-full grid grid-cols-[minmax(120px,280px)_1fr_auto_auto] items-center gap-3 text-left rounded-md px-1.5 py-1 hover:bg-panel2/70">
               <span className="min-w-0"><span className="block truncate text-sm">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}</span>
               <span className="h-2.5 rounded-r bg-panel2 overflow-hidden"><span className="block h-full rounded-r" style={{ width: `${Math.max(0.5, (r.cost / max) * 100)}%`, background: d.series.includes(r.key) ? color(r.key) : "var(--series-other)" }} /></span>
@@ -431,7 +444,7 @@ function CostTable({ d, groupBy, dims, money, onPick }: { d: QueryResult; groupB
       <div className="overflow-x-auto"><table className="w-full"><thead><tr>{th("key", dimLabel(dims, groupBy))}{th("cost", "Cost", true)}{th("prev", "Period before", true)}{th("change", "Change", true)}<th className="th text-right">Share</th></tr></thead>
         <tbody>{pg.rows.map((r) => { const l = itemLabel(r.key, groupBy); const c = change(r.cost, r.prev); return (
           <tr key={r.key} className="hover:bg-panel2/60">
-            <td className="td max-w-[520px]"><button type="button" className="text-left hover:text-accent min-w-0 max-w-full" title={groupBy === "none" ? r.key : `Filter by ${r.key}`} onClick={() => groupBy !== "none" && onPick(r.key)}>
+            <td className="td max-w-[520px]"><button type="button" className="text-left hover:text-accent min-w-0 max-w-full" title={groupBy === "none" ? r.key : `Show only ${r.key} (click again for all)`} onClick={() => groupBy !== "none" && onPick(r.key)}>
               <span className="block truncate">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}</button></td>
             <td className="td text-right tabular-nums">{money(r.cost)}</td>
             <td className="td text-right tabular-nums text-muted">{r.prev == null ? "—" : money(r.prev)}</td>
@@ -489,15 +502,27 @@ function FilterModal({ st, cfg, from, to, onClose, onApply }: { st: Status; cfg:
   );
 }
 
-function BudgetModal({ value, onClose, onApply }: { value: number | null; onClose: () => void; onApply: (b: number | null) => void }) {
-  const [b, setB] = useState<number | null>(value);
+function BudgetModal({ value, onClose, onSaved }: { value: { amount: number | null; warnForecast: boolean }; onClose: () => void; onSaved: () => void }) {
+  const [b, setB] = useState<number | null>(value.amount);
+  const [warn, setWarn] = useState(value.warnForecast);
+  const m = useMutation({ mutationFn: (amount: number | null) => api("/api/cloud/budget", { method: "PUT", confirm: false, body: { amount, warnForecast: warn } }), onSuccess: onSaved });
   return (
-    <Modal title="Monthly budget" onClose={onClose} footer={<>
-      {value != null && <button className="btn-danger mr-auto" onClick={() => onApply(null)}>Remove budget</button>}
-      <button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!b} onClick={() => onApply(b)}>Save</button></>}>
-      <Field label="Budget per month" hint="Shown as a line on This month vs last month, with how much is used and whether the forecast stays within it. Kept with the view when you save it.">
-        <NumberInput decimals min={0} placeholder="e.g. 5000" value={b} onChange={setB} />
-      </Field>
+    <Modal title="Monthly Azure budget" onClose={onClose} footer={<>
+      {value.amount != null && <button className="btn-danger mr-auto" disabled={m.isPending} onClick={() => m.mutate(null)}>Remove budget</button>}
+      <button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!b || m.isPending} onClick={() => m.mutate(b)}>Save</button></>}>
+      {m.error && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2 mb-3">{String((m.error as any).message)}</div>}
+      <div className="space-y-4">
+        <Field label="Budget per month" hint="For the whole Azure bill (all subscriptions). Everyone sees it on this page.">
+          <NumberInput decimals min={0} placeholder="e.g. 5000" value={b} onChange={setB} />
+        </Field>
+        <div className="text-xs rounded-lg bg-panel2 px-3 py-2 space-y-1">
+          <div><b>Alert when this month's cost goes over the budget</b> — critical, with a push notification. Checked every time costs are read from Azure (hourly).</div>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <div><div className="text-sm">Also warn early</div><div className="text-[11px] text-muted">A warning as soon as the month's forecast goes over the budget, checked hourly from the first days of the month. It can come weeks before the money is actually spent.</div></div>
+          <Toggle checked={warn} onChange={setWarn} />
+        </div>
+      </div>
     </Modal>
   );
 }
@@ -519,7 +544,7 @@ function CustomDates({ from, to, onApply }: { from: string; to: string; onApply:
 function CustomizeModal({ cfg, onClose, onApply }: { cfg: ViewConfig; onClose: () => void; onApply: (c: ViewConfig) => void }) {
   const [c, setC] = useState(cfg);
   return (
-    <Modal title="Customize this page" onClose={onClose} footer={<><button className="btn mr-auto" onClick={() => setC({ ...DEFAULT, budget: c.budget })}>Reset to standard</button>
+    <Modal title="Customize this page" onClose={onClose} footer={<><button className="btn mr-auto" onClick={() => setC(DEFAULT)}>Reset to standard</button>
       <button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" onClick={() => onApply(c)}>Apply</button></>}>
       <div className="space-y-4">
         <div>

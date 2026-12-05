@@ -239,6 +239,10 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     refresh_sec: service?.refresh_sec ?? (null as number | null),
   });
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
+  // the server the PM2 app / tmux pane runs on: null = the same server as the access logs (Apache and the app together)
+  const [procServer, setProcServer] = useState<number | null>(
+    service?.process_server_id && service.process_server_id !== service.server_id ? service.process_server_id : null);
+  const procServerId = procServer ?? f.server_id;
   const [manualPath, setManualPath] = useState("");
   const [more, setMore] = useState(false);
   const { setErr, box } = useErr();
@@ -246,11 +250,11 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     queryKey: ["log-files", f.server_id], queryFn: () => api(`/api/servers/${f.server_id}/log-files`), enabled: !!f.server_id, staleTime: 30000, retry: false,
   });
   const { data: procs = [] } = useQuery<Proc[]>({
-    queryKey: ["processes", f.server_id, "map"], queryFn: () => api(`/api/servers/${f.server_id}/processes`), enabled: !!f.server_id,
+    queryKey: ["processes", procServerId, "map"], queryFn: () => api(`/api/servers/${procServerId}/processes`), enabled: !!procServerId,
   });
   const mappable = procs.filter((p) => (p.kind === "pm2" || p.kind === "tmux") && !p.hidden);
   const accessLogs = f.log_files.filter((x) => x.type === "access").map((x) => x.path);
-  const proxies = useQuery<{ ports: number[]; log_has_vhost: boolean; proxies: { id: string; port: number; path: string; path_regex: string; vhost: string; file: string; target: string; api_vhost: string; configured: { id: number; name: string } | null }[] }>({
+  const proxies = useQuery<{ ports: number[]; log_has_vhost: boolean; remote?: boolean; hosts?: string[]; proxies: { id: string; port: number; path: string; path_regex: string; vhost: string; file: string; target: string; api_vhost: string; configured: { id: number; name: string } | null }[] }>({
     queryKey: ["proxy-mappings", f.server_id, f.process_id, accessLogs.join("\n")],
     queryFn: () => api(`/api/servers/${f.server_id}/proxy-mappings?processId=${f.process_id}&logPaths=${encodeURIComponent(accessLogs.join("\n"))}`),
     enabled: !!f.server_id && !!f.process_id, retry: false,
@@ -319,13 +323,20 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
           </Field>
           <Field label="API name"><input className="input" value={f.name} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Search API" autoFocus /></Field>
           <Field label="Hosted server">
-            <select className="input" value={f.server_id ?? ""} onChange={(e) => set({ server_id: e.target.value ? Number(e.target.value) : null, process_id: null, log_files: service && Number(e.target.value) === service.server_id ? service.log_files ?? [] : [] })}>
+            <select className="input" value={f.server_id ?? ""} onChange={(e) => set({ server_id: e.target.value ? Number(e.target.value) : null, process_id: procServer == null ? null : f.process_id, log_files: service && Number(e.target.value) === service.server_id ? service.log_files ?? [] : [] })}>
               <option value="">— choose —</option>
               {servers.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.host})</option>)}
             </select>
           </Field>
+          <Field label="Process runs on server">
+            <select className="input" value={procServer ?? ""} disabled={!f.server_id} onChange={(e) => { setProcServer(e.target.value && Number(e.target.value) !== f.server_id ? Number(e.target.value) : null); set({ process_id: null }); setSelectedProxies([]); }}>
+              <option value="">Same as the hosted server</option>
+              {servers.filter((s) => s.id !== f.server_id).map((s) => <option key={s.id} value={s.id}>{s.name} ({s.host})</option>)}
+            </select>
+            <div className="text-[11px] text-muted mt-1">When the web server (Apache, access logs) and the app are on different servers, choose the app's server here.</div>
+          </Field>
           <Field label="Runs on (PM2 / tmux)">
-            <select className="input" value={f.process_id ?? ""} disabled={!f.server_id} onChange={(e) => { set({ process_id: e.target.value ? Number(e.target.value) : null }); setSelectedProxies([]); }}>
+            <select className="input" value={f.process_id ?? ""} disabled={!procServerId} onChange={(e) => { set({ process_id: e.target.value ? Number(e.target.value) : null }); setSelectedProxies([]); }}>
               <option value="">— not mapped —</option>
               {(["pm2", "tmux"] as const).map((k) => {
                 const list = mappable.filter((p) => p.kind === k);
@@ -337,12 +348,12 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
           </Field>
           {!!f.process_id && <div className="rounded-lg border border-line p-3 space-y-2">
             <div className="text-sm font-medium">Apache reverse proxies</div>
-            <div className="text-[11px] text-muted">Finds listening ports owned by this process and matching Apache ProxyPass routes. Select routes to create API visualizations.</div>
+            <div className="text-[11px] text-muted">Finds listening ports owned by this process and matching Apache ProxyPass routes{procServer != null ? " on the hosted server that point to the process's server" : ""}. Select routes to create API visualizations.</div>
             {proxies.isLoading ? <div className="text-xs text-muted">Checking process ports and Apache configuration…</div>
               : proxies.error ? <div className="text-xs text-crit">{String((proxies.error as Error).message)}</div>
                 : proxies.data && <>
                   <div className="text-xs text-muted">Listening ports: {proxies.data.ports.length ? proxies.data.ports.join(", ") : "none detected"}{accessLogs.length && proxies.data.log_has_vhost ? " · access log records virtual hosts" : ""}</div>
-                  {!proxies.data.proxies.length ? <div className="text-xs text-muted">No Apache ProxyPass route points to this process.</div>
+                  {!proxies.data.proxies.length ? <div className="text-xs text-muted">No Apache ProxyPass route points to this process{proxies.data.remote && proxies.data.hosts?.length ? ` (looked for targets ${proxies.data.hosts.join(", ")} on these ports)` : ""}. You can still enter the endpoint prefix below by hand.</div>
                     : <div className="space-y-1">
                       {proxies.data.proxies.map((p) => (
                         <label key={p.id} className="flex items-start gap-2 text-xs">

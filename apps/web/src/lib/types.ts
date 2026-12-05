@@ -45,6 +45,8 @@ export interface OmnService {
   path_regex: string; exclude_regex: string; empty_200_bytes: number; latency_unit: string; enabled: boolean; sort_order: number;
   product_id: number | null; product_name?: string | null; process_id: number | null;
   process_name?: string | null; process_kind?: string | null; process_space?: string | null; process_status?: string | null;
+  /** the server the PM2 app / tmux pane runs on: can differ from server_id (the web server with the access logs) */
+  process_server_id?: number | null; process_server_name?: string | null;
   log_files: LogFile[]; vhost: string; shares_log?: number; created_at?: number; refresh_sec?: number;
 }
 export interface LogFile { path: string; type: "access" | "error" | "app" }

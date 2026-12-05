@@ -223,28 +223,36 @@ export async function serverRoutes(app: FastifyInstance) {
     }).filter((f) => f.path);
   });
 
-  /** Apache reverse-proxy routes whose backend port is owned by a selected PM2 app or tmux pane. */
+  /** Apache reverse-proxy routes whose backend port is owned by a selected PM2 app or tmux pane.
+   *  :id is the web server (Apache config, access logs); the app may run on another server: its ports are read there,
+   *  and only ProxyPass targets that point at that server's names / addresses count. */
   app.get<{ Params: { id: string }; Querystring: { processId?: string; logPaths?: string } }>("/api/servers/:id/proxy-mappings", async (req, reply) => {
     const serverId = Number(req.params.id), processId = Number(req.query.processId);
-    const proc = one<any>("SELECT id, server_id, kind, state FROM processes WHERE id=$1 AND server_id=$2 AND kind IN ('pm2','tmux')", [processId, serverId]);
-    if (!proc) return reply.code(404).send({ error: "PM2 app or tmux pane not found on this server" });
+    const proc = one<any>("SELECT id, server_id, kind, state FROM processes WHERE id=$1 AND kind IN ('pm2','tmux')", [processId]);
+    if (!proc) return reply.code(404).send({ error: "PM2 app or tmux pane not found" });
     const agent = manager.get(serverId);
-    if (!agent) return reply.code(409).send({ error: "Server is not connected" });
+    if (!agent) return reply.code(409).send({ error: "The web server is not connected" });
+    const remote = proc.server_id !== serverId;
+    const procAgent = remote ? manager.get(proc.server_id) : agent;
+    if (!procAgent) return reply.code(409).send({ error: "The server the process runs on is not connected" });
 
     const state = typeof proc.state === "string" ? JSON.parse(proc.state || "{}") : (proc.state ?? {});
     const roots = new Set<number>();
     if (proc.kind === "pm2" && Number(state.pid) > 0) roots.add(Number(state.pid));
     if (proc.kind === "tmux") for (const child of state.processes ?? []) if (Number(child.pid) > 0) roots.add(Number(child.pid));
-    const command = [
+    const portsCmd = [
       "printf '@@LISTEN\\n'; if command -v ss >/dev/null 2>&1; then ss -ltnpH 2>&1; else echo '@@NO_SS'; fi",
       "printf '\\n@@PROCS\\n'; ps -eo pid=,ppid= 2>/dev/null",
-      "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true",
-    ].join("; ");
-    const output = (await agent.exec(command, 30000)).stdout;
+      ...(remote ? ["printf '\\n@@NAMES\\n'; hostname 2>/dev/null; hostname -f 2>/dev/null; hostname -I 2>/dev/null | tr ' ' '\\n'"] : []),
+    ];
+    const apacheCmd = "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true";
+    const output = remote
+      ? (await Promise.all([procAgent.exec(portsCmd.join("; "), 30000), agent.exec(apacheCmd, 30000)])).map((r) => r.stdout).join("\n")
+      : (await agent.exec([...portsCmd, apacheCmd].join("; "), 30000)).stdout;
     const sections = new Map<string, string[]>();
     let section = "";
     for (const line of output.split("\n")) {
-      const marker = line.match(/^@@(LISTEN|PROCS|APACHE|NO_SS)$/);
+      const marker = line.match(/^@@(LISTEN|PROCS|APACHE|NO_SS|NAMES)$/);
       if (marker) { section = marker[1]; sections.set(section, []); continue; }
       if (section) sections.get(section)!.push(line);
     }
@@ -281,14 +289,20 @@ export async function serverRoutes(app: FastifyInstance) {
       }
       logHasVhost = logPaths.every((_, i) => withVhost.has(i));
     }
-    const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports);
+    // another server: the ProxyPass target must name it (its host as added here, its hostnames or one of its addresses)
+    let hosts: Set<string> | undefined;
+    if (remote) {
+      const host = one<{ host: string }>("SELECT host FROM servers WHERE id=$1", [proc.server_id])?.host ?? "";
+      hosts = new Set([host, ...(sections.get("NAMES") ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean));
+    }
+    const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports, hosts);
     const proxies = routes.map((route) => {
       const apiVhost = logHasVhost ? route.vhost : "";
       const existing = one<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND process_id=$2 AND path_regex=$3 AND vhost=$4 LIMIT 1",
         [serverId, processId, route.path_regex, apiVhost]);
       return { ...route, api_vhost: apiVhost, configured: existing ?? null };
     });
-    return { ports: [...ports].sort((a, b) => a - b), log_has_vhost: logHasVhost, proxies };
+    return { ports: [...ports].sort((a, b) => a - b), log_has_vhost: logHasVhost, remote, hosts: hosts ? [...hosts] : [], proxies };
   });
 
   app.post<{ Params: { id: string } }>("/api/servers/:id/reconnect", { preHandler: app.adminOnly }, async (req) => {
@@ -312,20 +326,22 @@ export async function serverRoutes(app: FastifyInstance) {
     return { ...ms(w), points };
   });
 
-  /** Summary of failed API requests on this server, grouped by process (PM2 / tmux). */
+  /** Summary of failed API requests on this server, grouped by process (PM2 / tmux): APIs logged here, and APIs served by a process here
+   *  whose web server (access logs) is another server. */
   app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/servers/:id/failed-summary", async (req) => {
     const id = Number(req.params.id);
     const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
     const rows = q<{ process_id: number; process_name: string; process_kind: string; total: number; failed: number; err_4xx: number; err_5xx: number }>(`
-      SELECT p.id AS process_id, p.display_name AS process_name, p.kind AS process_kind,
+      SELECT p.id AS process_id, p.display_name AS process_name, p.kind AS process_kind, p.server_id AS process_server_id, ps.name AS process_server_name,
         COALESCE(sum(a.total), 0) AS total,
         COALESCE(sum(a.err_4xx + a.err_5xx + a.empty_200), 0) AS failed,
         COALESCE(sum(a.err_4xx), 0) AS err_4xx,
         COALESCE(sum(a.err_5xx), 0) AS err_5xx
       FROM omn_services o
       JOIN processes p ON p.id = o.process_id
+      LEFT JOIN servers ps ON ps.id = p.server_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
-      WHERE o.server_id = $1 AND o.process_id IS NOT NULL
+      WHERE (o.server_id = $1 OR p.server_id = $1)
       GROUP BY p.id
       HAVING failed > 0
       ORDER BY failed DESC, total DESC
@@ -336,8 +352,9 @@ export async function serverRoutes(app: FastifyInstance) {
         COALESCE(sum(a.err_4xx), 0) AS err_4xx,
         COALESCE(sum(a.err_5xx), 0) AS err_5xx
       FROM omn_services o
+      JOIN processes p ON p.id = o.process_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
-      WHERE o.server_id = $1 AND o.process_id IS NOT NULL
+      WHERE (o.server_id = $1 OR p.server_id = $1)
     `, [id, w.from, w.to]) ?? { total: 0, failed: 0, err_4xx: 0, err_5xx: 0 };
     return { ...ms(w), ...totals, by_process: rows };
   });

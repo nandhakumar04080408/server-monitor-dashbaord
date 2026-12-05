@@ -209,10 +209,10 @@ export default function ServerDetail() {
                   {failedSum.by_process.map((r: any) => (
                     <tr
                       key={r.process_id}
-                      onClick={() => nav(`/servers/${id}/processes/${r.process_id}?filter=failed&range=${range}`)}
+                      onClick={() => nav(`/servers/${r.process_server_id ?? id}/processes/${r.process_id}?filter=failed&range=${range}`)}
                       className="hover:bg-panel2/70 cursor-pointer"
                     >
-                      <td className="td font-medium text-accent hover:underline">{r.process_name}</td>
+                      <td className="td font-medium text-accent hover:underline">{r.process_name}{r.process_server_id && r.process_server_id !== id && <span className="text-muted font-normal"> · on {r.process_server_name}</span>}</td>
                       <td className="td uppercase text-[10px] text-muted">{r.process_kind}</td>
                       <td className="td text-right tabular-nums">{num(r.total)}</td>
                       <td className="td text-right tabular-nums text-serious">{num(r.err_4xx)}</td>
