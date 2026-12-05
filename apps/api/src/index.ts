@@ -15,6 +15,8 @@ import { serverRoutes } from "./routes/servers.js";
 import { miscRoutes } from "./routes/misc.js";
 import { logRoutes } from "./routes/logs.js";
 import { trafficRoutes } from "./routes/traffic.js";
+import { cloudRoutes } from "./routes/cloud.js";
+import { startAzureSync } from "./cloud/sync.js";
 
 declare module "fastify" {
   interface FastifyInstance { adminOnly: (req: FastifyRequest, reply: FastifyReply) => Promise<void> }
@@ -59,6 +61,7 @@ await app.register(serverRoutes, { prefix: config.basePath });
 await app.register(miscRoutes, { prefix: config.basePath });
 await app.register(logRoutes, { prefix: config.basePath });
 await app.register(trafficRoutes, { prefix: config.basePath });
+await app.register(cloudRoutes, { prefix: config.basePath });
 
 // ---------------- WebSocket: live updates + log streaming ----------------
 app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { websocket: true }, async (socket, req) => {
@@ -129,6 +132,7 @@ migrate((m) => app.log.info(m));
 await loadRules();
 await app.listen({ port: config.port, host: config.host });
 await manager.startAll();
+startAzureSync((m) => app.log.warn(m));
 await tailers.startAll();
 
 setInterval(() => void housekeeping().catch(() => {}), 60_000);

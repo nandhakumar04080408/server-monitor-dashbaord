@@ -6,12 +6,14 @@
   --bg: 246 247 249; --panel: 255 255 255; --panel2: 241 243 246; --line: 226 229 234;
   --ink: 25 25 25; --muted: 102 102 102; --accent: 37 125 224;
   --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --series-5: #ee7fac; --series-6: #008a17; --series-7: #6a4ce2; --series-8: #ec4647; --series-other: #a3a3a3;
   --chart-grid: #e8e8e8; --chart-axis: #666666; --chart-surface: #ffffff;
 }
 .dark {
   --bg: 17 17 19; --panel: 25 25 27; --panel2: 32 32 35; --line: 46 46 50;
   --ink: 239 239 239; --muted: 156 156 156; --accent: 51 140 237;
   --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+  --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263; --series-other: #6b6b6b;
   --chart-grid: #2c2c30; --chart-axis: #9c9c9c; --chart-surface: #19191b;
 }
 html, body, #root { height: 100%; }

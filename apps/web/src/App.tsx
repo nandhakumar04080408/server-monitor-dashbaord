@@ -2,7 +2,7 @@ import { useEffect, useState, lazy, Suspense, Fragment } from "react";
 import { Routes, Route, NavLink, Navigate, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient, useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
-import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Sun, Moon, Menu, Wifi, WifiOff } from "lucide-react";
+import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Cloud, Sun, Moon, Menu, Wifi, WifiOff } from "lucide-react";
 import { tokenStore, currentUser, api } from "./lib/api";
 import { confirmDialog } from "./lib/confirm";
 import { connectLive, disconnectLive, useConnectionStatus, onAlertToast } from "./lib/live";
@@ -23,11 +23,13 @@ const AlertsPage = lazy(() => import("./pages/AlertsPage"));
 const RulesPage = lazy(() => import("./pages/Rules"));
 const NotificationsPage = lazy(() => import("./pages/Notifications"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
+const CloudCostPage = lazy(() => import("./pages/CloudCost"));
 
 const NAV = [
   { to: "/", label: "Overview", Icon: LayoutDashboard, end: true },
   { to: "/servers", label: "Servers & groups", Icon: Server },
   { to: "/api-viz", label: "API Visualization", Icon: Activity },
+  { to: "/cloud-cost", label: "Cloud cost", Icon: Cloud },
   { to: "/alerts", label: "Alert history", Icon: BellRing },
   { to: "/rules", label: "Alert rules", Icon: SlidersHorizontal },
   { to: "/notifications", label: "Push notifications", Icon: Smartphone },
@@ -158,6 +160,7 @@ function Shell() {
                 <Route path="/rules" element={<RulesPage />} />
                 <Route path="/notifications" element={<NotificationsPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
+                <Route path="/cloud-cost" element={<CloudCostPage />} />
               </Routes>
               </Suspense>
             </div>
