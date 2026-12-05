@@ -524,8 +524,8 @@ export async function miscRoutes(app: FastifyInstance) {
         AND ($2 IS NULL OR a.category=$2) AND ($3 IS NULL OR a.server_id=$3) AND ($4 IS NULL OR a.process_id=$4) AND ($5 IS NULL OR a.service_id=$5) AND ($6 IS NULL OR a.severity=$6)`;
     const args = [st, req.query.category ?? null, req.query.serverId ? Number(req.query.serverId) : null, req.query.processId ? Number(req.query.processId) : null,
       req.query.serviceId ? Number(req.query.serviceId) : null, req.query.severity ?? null];
-    const sel = `SELECT a.*, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name
-              FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN processes p ON p.id=a.process_id LEFT JOIN omn_services o ON o.id=a.service_id
+    const sel = `SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name
+              FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN omn_services o ON o.id=a.service_id LEFT JOIN processes p ON p.id=COALESCE(a.process_id, o.process_id)
               LEFT JOIN alert_rules r ON r.id=a.rule_id ${where}
               ORDER BY (a.status='open') DESC, (a.status='acknowledged') DESC, a.updated_at DESC`;
     if (!req.query.page) return q(`${sel} LIMIT $7`, [...args, Math.min(500, Number(req.query.limit ?? 200))]);
@@ -544,8 +544,8 @@ export async function miscRoutes(app: FastifyInstance) {
     };
   });
   app.get<{ Params: { id: string } }>("/api/alerts/:id", async (req) =>
-    one(`SELECT a.*, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name, r.description AS rule_description
-         FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN processes p ON p.id=a.process_id LEFT JOIN omn_services o ON o.id=a.service_id
+    one(`SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name, r.description AS rule_description
+         FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN omn_services o ON o.id=a.service_id LEFT JOIN processes p ON p.id=COALESCE(a.process_id, o.process_id)
          LEFT JOIN alert_rules r ON r.id=a.rule_id WHERE a.id=$1`, [Number(req.params.id)]));
   const transition = (sql: string) => async (req: any) => {
     const r = await one(sql, [Number(req.params.id), (req.user as any).username]);

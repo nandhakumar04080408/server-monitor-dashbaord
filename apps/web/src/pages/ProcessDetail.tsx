@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useParams, Link, useSearchParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { ArrowLeft, LineChart, FileText, Pause, Play, Download, Activity, ExternalLink, Search, X } from "lucide-react";
 import { api } from "../lib/api";
 import type { Proc, Server } from "../lib/types";
@@ -359,17 +359,28 @@ function MappedApiGraphs({
   onPick: (t: number, bin: number, label: string, status?: string) => void;
   onRange: (from: number, to: number, label: string, status?: string) => void;
 }) {
+  const [zoomWin, setZoomWin] = useState<{ from: number; to: number } | null>(null);
+  useEffect(() => { setZoomWin(null); }, [range]);
+  const RANGE_MS: Record<Range, number> = { "1h": 3600_000, "6h": 6 * 3600_000, "24h": 86400_000, "3d": 3 * 86400_000, "7d": 7 * 86400_000 };
+  const handleZoom = (f: number, t: number) => {
+    if (t - f >= RANGE_MS[range] * 0.95) setZoomWin(null);
+    else setZoomWin({ from: f, to: t });
+  };
+
+  const qs = zoomWin ? `from=${zoomWin.from}&to=${zoomWin.to}` : `range=${range}`;
   const { data, isLoading } = useQuery<any>({
-    queryKey: ["omn-stats", svc.id, range],
-    queryFn: () => api(`/api/omn-services/${svc.id}/stats?range=${range}`),
-    refetchInterval: 30000,
+    queryKey: ["omn-stats", svc.id, qs],
+    queryFn: () => api(`/api/omn-services/${svc.id}/stats?${qs}`),
+    refetchInterval: zoomWin ? false : 30000,
+    placeholderData: keepPreviousData,
   });
 
   const pts: any[] = data?.points ?? [];
   const hasTraffic = pts.some((d) => Number(d.total) > 0);
-  if (hideIfEmpty && !isLoading && !hasTraffic) return null;
   const trafficSeries = useMemo(() => [
-    { name: "Requests", type: "bar" as const, data: pts.map((d) => [d.t, d.total] as [number, number]), color: seriesColor(0) },
+    { name: "2xx / 3xx", type: "bar" as const, stack: "req", data: pts.map((d) => [d.t, Math.max(0, (d.total ?? 0) - (d.err_4xx ?? 0) - (d.err_5xx ?? 0))] as [number, number]), color: "#0aac23" },
+    { name: "4xx", type: "bar" as const, stack: "req", data: pts.map((d) => [d.t, d.err_4xx ?? 0] as [number, number]), color: "#fbb315" },
+    { name: "5xx", type: "bar" as const, stack: "req", data: pts.map((d) => [d.t, d.err_5xx ?? 0] as [number, number]), color: "#dc3c3d" },
   ], [pts]);
   const latencySeries = useMemo(() => [
     { name: "Avg ms", data: pts.map((d) => [d.t, d.avg_ms] as [number, number]), color: seriesColor(1), area: true },
@@ -380,11 +391,18 @@ function MappedApiGraphs({
     { name: "5xx", type: "bar" as const, stack: "err", data: pts.map((d) => [d.t, d.err_5xx] as [number, number]), color: "#dc3c3d" },
   ], [pts]);
 
+  if (hideIfEmpty && !isLoading && !hasTraffic) return null;
+
   return (
     <div className="card p-4 space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-semibold inline-flex items-center gap-1.5"><Activity size={15} /> {svc.name}</span>
         <span className="text-xs font-mono text-muted">{svc.path_regex}</span>
+        {zoomWin && (
+          <button className="btn text-xs py-0.5 px-2" onClick={() => setZoomWin(null)}>
+            Reset zoom
+          </button>
+        )}
         <Link to={`/api-viz/${svc.id}`} className="ml-auto text-xs text-accent hover:underline inline-flex items-center gap-1">
           Full API details <ExternalLink size={12} />
         </Link>
@@ -394,17 +412,23 @@ function MappedApiGraphs({
       ) : (
         <div className="grid md:grid-cols-3 gap-4">
           <div>
-            <div className="text-xs text-muted mb-1">Requests</div>
+            <div className="text-xs text-muted mb-1">Requests <span className="opacity-70">· 2xx/3xx · 4xx · 5xx</span></div>
             <TimeChart
               height={180}
               unit=" req"
               yScale="auto"
               intY
+              stackTotal
               series={trafficSeries}
               xMin={data?.from}
               xMax={data?.to}
-              onPick={(t) => onPick(t, data?.bin ?? 60000, `${svc.name} · Requests`, "all")}
+              onPick={(t, sName) => {
+                const st = sName === "4xx" || sName === "5xx" ? sName : sName === "2xx / 3xx" ? "ok" : "all";
+                onPick(t, data?.bin ?? 60000, `${svc.name} · ${sName || "Requests"}`, st);
+              }}
               onRange={(f, t) => onRange(f, t, `${svc.name} · Requests`, "all")}
+              onZoom={handleZoom}
+              onResetZoom={() => setZoomWin(null)}
             />
           </div>
           <div>
@@ -419,6 +443,8 @@ function MappedApiGraphs({
               xMax={data?.to}
               onPick={(t) => onPick(t, data?.bin ?? 60000, `${svc.name} · Response time`, "all")}
               onRange={(f, t) => onRange(f, t, `${svc.name} · Response time`, "all")}
+              onZoom={handleZoom}
+              onResetZoom={() => setZoomWin(null)}
             />
           </div>
           <div>
@@ -437,6 +463,8 @@ function MappedApiGraphs({
                 onPick(t, data?.bin ?? 60000, `${svc.name} · ${sName || "Failed"} requests`, st);
               }}
               onRange={(f, t) => onRange(f, t, `${svc.name} · Failed requests`, "failed")}
+              onZoom={handleZoom}
+              onResetZoom={() => setZoomWin(null)}
             />
           </div>
         </div>

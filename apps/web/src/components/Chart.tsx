@@ -40,16 +40,24 @@ interface Props {
   marks?: { t: number; color: string }[];
   /** Drag across the plot to choose a time range (a short click still picks a single point). */
   onRange?: (from: number, to: number) => void;
+  /** Called (debounced) when the user zooms with Ctrl+scroll, with the new visible [from, to] epoch ms window. */
+  onZoom?: (from: number, to: number) => void;
+  /** Called when the user double-clicks to reset zoom. */
+  onResetZoom?: () => void;
 }
 
 /** Time-series chart (line or stacked bar). Single y-axis, crosshair tooltip, recessive grid.
  *  Legend = checkboxes: tick to show / hide a series, click a name to show only that one (click again: all). */
-export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, yScale = "zero", intY, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect, marks, onRange }: Props) {
+export const TimeChart = memo(function TimeChart({ series, height = 240, unit = "", yMax, yScale = "zero", intY, thresholds = [], valueFormat, legend, xMin, xMax, onPick, dots, stackTotal, tooltipExtra, connect, marks, onRange, onZoom, onResetZoom }: Props) {
   const dark = document.documentElement.classList.contains("dark");
   const pickRef = useRef(onPick);
   pickRef.current = onPick;
   const rangeRef = useRef(onRange);
   rangeRef.current = onRange;
+  const zoomRef = useRef(onZoom);
+  zoomRef.current = onZoom;
+  const resetZoomRef = useRef(onResetZoom);
+  resetZoomRef.current = onResetZoom;
   const extraRef = useRef(tooltipExtra);
   extraRef.current = tooltipExtra;
   const [hidden, setHidden] = useState<Set<string>>(new Set());
@@ -114,7 +122,8 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
     return {
       animation: false,
       grid: { left: 8, right: 16, top: 14, bottom: 8, containLabel: true },
-      dataZoom: [{ type: "inside", xAxisIndex: 0, zoomOnMouseWheel: "ctrl", moveOnMouseWheel: false, moveOnMouseMove: false, filterMode: "none" }],
+      // When onZoom is provided (server-side re-binning), handle Ctrl+wheel directly instead of ECharts dataZoom to avoid double-zoom feedback loops
+      dataZoom: onZoom ? undefined : [{ type: "inside", xAxisIndex: 0, zoomOnMouseWheel: "ctrl", moveOnMouseWheel: false, moveOnMouseMove: false, filterMode: "none" }],
       // our own checkbox legend (below) decides what is drawn; ECharts' legend only carries the selection
       legend: { show: false, selected: Object.fromEntries(series.map((s) => [s.name, !hidden.has(s.name)])) },
       tooltip: {
@@ -141,10 +150,10 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         // dots: a marker on every non-zero point (all points kept: no down-sampling, so no dot is dropped)
         showSymbol: !!dots || !!s.points, showAllSymbol: dots || s.points ? true : undefined, symbol: "circle",
         symbolSize: s.points ? (v: any) => (Array.isArray(v) && v[1] != null ? 9 : 0) : dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
-        sampling: s.type === "bar" || dots ? undefined : "lttb", connectNulls: !!connect, smooth: false, barMaxWidth: 18,
+        sampling: s.type === "bar" || dots ? undefined : "lttb", connectNulls: !!connect, smooth: false, barMinWidth: 4, barMaxWidth: 18,
         color: colorOf(s, i),
         lineStyle: { width: s.points ? 0 : 2, type: s.dashed ? "dashed" : "solid" },
-        itemStyle: s.type === "bar" ? { borderRadius: s.stack ? 0 : [4, 4, 0, 0], borderColor: surface, borderWidth: s.stack ? 1 : 0 } : undefined,
+        itemStyle: s.type === "bar" ? { borderRadius: s.stack ? 0 : [4, 4, 0, 0] } : undefined,
         areaStyle: s.area ? { opacity: 0.14 } : undefined,
         emphasis: { focus: "series" },
         markLine: i === 0 && (thresholds.length || marks?.length) ? {
@@ -156,7 +165,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         } : undefined,
       })),
     };
-  }, [series, hidden, unit, yMax, yScale, intY, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, dots, stackTotal, connect, marks]); // eslint-disable-line
+  }, [series, hidden, unit, yMax, yScale, intY, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, !!onZoom, dots, stackTotal, connect, marks]); // eslint-disable-line
 
   // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
   const onReady = useCallback((chart: any) => {
@@ -176,9 +185,6 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
     chart.getZr().on("mousedown", (e: any) => {
       if (!rangeRef.current || !chart.containPixel("grid", [e.offsetX, e.offsetY])) return;
       dragFrom = e.offsetX; dragged = false;
-    });
-    chart.getZr().on("dblclick", () => {
-      chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
     });
     chart.getZr().on("mousemove", (e: any) => {
       if (dragFrom == null) return;
@@ -213,8 +219,26 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         pick(best, sName);
       }
     });
+    let wheelTimer: ReturnType<typeof setTimeout> | null = null;
+    chart.getZr().on("mousewheel", (e: any) => {
+      if (!zoomRef.current || !e.event?.ctrlKey) return;
+      e.event.preventDefault();
+      const ext = chart.getModel?.()?.getComponent?.("xAxis", 0)?.axis?.scale?.getExtent?.();
+      if (!Array.isArray(ext) || !Number.isFinite(ext[0]) || !Number.isFinite(ext[1]) || ext[1] <= ext[0]) return;
+      const curFrom = ext[0], curTo = ext[1], span = curTo - curFrom;
+      const raw = chart.convertFromPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY]);
+      const anchor = Array.isArray(raw) && Number.isFinite(Number(raw[0])) ? Number(raw[0]) : (curFrom + curTo) / 2;
+      const ratio = Math.max(0, Math.min(1, (anchor - curFrom) / span));
+      const zoomIn = (e.wheelDelta ?? -e.event.deltaY) > 0;
+      const nextSpan = zoomIn ? Math.max(5 * 60_000, span * 0.65) : Math.min(7 * 86400_000, span * 1.5);
+      const nextFrom = Math.round(anchor - nextSpan * ratio);
+      const nextTo = Math.round(nextFrom + nextSpan);
+      if (wheelTimer) clearTimeout(wheelTimer);
+      wheelTimer = setTimeout(() => zoomRef.current?.(nextFrom, nextTo), 120);
+    });
     chart.getZr().on("dblclick", () => {
-      chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+      if (!zoomRef.current) chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+      resetZoomRef.current?.();
     });
     chart.getZr().on("mousemove", (e: any) => {
       if (!pickRef.current) return;
