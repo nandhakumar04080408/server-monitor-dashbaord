@@ -102,7 +102,7 @@ export default function Overview() {
                 {isOpen && (
                   <div className="px-4 pb-4">
                     {!list.length ? <div className="text-sm text-muted py-4 text-center">No servers in this group yet.{isAdmin() && <> <button className="text-accent hover:underline" onClick={() => setAddServer({ groupId: g.id })}>Add one</button>.</>}</div> : (
-                      <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">
+                      <div className="grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-3">
                         {list.map((s) => <ServerCard key={s.id} s={rawById.get(s.id)} alerts={alertsBy(s.id)} />)}
                       </div>
                     )}
@@ -115,7 +115,7 @@ export default function Overview() {
             <section className="card p-4">
               <div className="font-semibold mb-1">Servers without a group</div>
               <div className="text-xs text-muted mb-3">Edit each one and choose a group.</div>
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] gap-3">{orphans.map((s) => <ServerCard key={s.id} s={rawById.get(s.id)} alerts={alertsBy(s.id)} />)}</div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(300px,1fr))] gap-3">{orphans.map((s) => <ServerCard key={s.id} s={rawById.get(s.id)} alerts={alertsBy(s.id)} />)}</div>
             </section>
           )}
         </div>

@@ -5,7 +5,7 @@ import { ArrowLeft, LineChart, FileText, Pause, Play, Download, Activity, Extern
 import { api } from "../lib/api";
 import type { Proc, Server } from "../lib/types";
 import { duration, num, dateTime } from "../lib/format";
-import { Segmented, ProcStatus, Spinner } from "../components/ui";
+import { Segmented, ProcStatus, Spinner, Severity } from "../components/ui";
 import { TimeChart, seriesColor } from "../components/Chart";
 import { useLogStream } from "../components/logs";
 import { LogSearch } from "../components/LogSearch";
@@ -25,6 +25,13 @@ export default function ProcessDetail() {
   const [sp] = useSearchParams();
   const serverId = Number(id);
   const procId = Number(processId);
+  const alertId = Number(sp.get("alertId") || 0);
+  const [hideAlertBanner, setHideAlertBanner] = useState(false);
+  const { data: alertData } = useQuery<any>({
+    queryKey: ["alerts", "one", alertId],
+    queryFn: () => api(`/api/alerts/${alertId}`),
+    enabled: alertId > 0,
+  });
   const initRange = (["1h", "6h", "24h", "3d", "7d"].includes(sp.get("range") ?? "") ? sp.get("range") : "6h") as Range;
   const [range, setRange] = useState<Range>(initRange);
   const [paused, setPaused] = useState(false);
@@ -146,6 +153,29 @@ export default function ProcessDetail() {
         </div>
       </div>
 
+      {/* Alert context & captured logs when navigated from an alert */}
+      {alertData && !hideAlertBanner && (
+        <div className="card p-4 space-y-2.5 border-crit/50 bg-crit/5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Severity s={alertData.severity} />
+            <span className="font-semibold text-sm">{alertData.title}</span>
+            <span className="text-xs text-muted">{dateTime(alertData.created_at)}</span>
+            <button className="ml-auto btn text-xs px-2 py-1 inline-flex items-center gap-1" onClick={() => setHideAlertBanner(true)}>
+              <X size={12} /> Close
+            </button>
+          </div>
+          <div className="text-xs text-muted">{alertData.message}</div>
+          {alertData.snapshot?.logs && (
+            <div>
+              <div className="text-xs font-medium mb-1">Captured logs at the time of this alert</div>
+              <pre className="max-h-72 overflow-auto rounded-lg bg-panel border border-line p-3 text-xs font-mono leading-relaxed whitespace-pre-wrap break-all">
+                {alertData.snapshot.logs}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="card p-3.5">
@@ -255,6 +285,7 @@ export default function ProcessDetail() {
           key={svc.id}
           svc={svc}
           range={range}
+          hideIfEmpty={mappedApis.length > 1}
           onPick={(t, bin, label, status) => pickPoint(t, bin, label, status)}
           onRange={(f, t, label, status) => pickRange(f, t, label, status)}
         />
@@ -318,11 +349,13 @@ export default function ProcessDetail() {
 function MappedApiGraphs({
   svc,
   range,
+  hideIfEmpty,
   onPick,
   onRange,
 }: {
   svc: any;
   range: Range;
+  hideIfEmpty?: boolean;
   onPick: (t: number, bin: number, label: string, status?: string) => void;
   onRange: (from: number, to: number, label: string, status?: string) => void;
 }) {
@@ -333,6 +366,8 @@ function MappedApiGraphs({
   });
 
   const pts: any[] = data?.points ?? [];
+  const hasTraffic = pts.some((d) => Number(d.total) > 0);
+  if (hideIfEmpty && !isLoading && !hasTraffic) return null;
   const trafficSeries = useMemo(() => [
     { name: "Requests", type: "bar" as const, data: pts.map((d) => [d.t, d.total] as [number, number]), color: seriesColor(0) },
   ], [pts]);

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import clsx from "clsx";
 import { BellRing, Check, CheckCheck, X, Square, XOctagon, RotateCcw, Gauge, Globe, WifiOff, FileText, Ban, ExternalLink } from "lucide-react";
 import { api } from "../lib/api";
@@ -112,8 +112,18 @@ function Chip({ active, onClick, label, count, Icon }: { active: boolean; onClic
 
 export function AlertRow({ a, onOpen, onAck }: { a: Alert; onOpen: () => void; onAck?: () => void }) {
   const C = CATEGORIES[a.category] ?? CATEGORIES.metric;
+  const nav = useNavigate();
+  const handleClick = () => {
+    if (a.process_id && a.server_id) {
+      nav(`/servers/${a.server_id}/processes/${a.process_id}?alertId=${a.id}${a.category === "requests" ? "&filter=failed" : ""}`);
+    } else if (a.service_id) {
+      nav(`/api-viz/${a.service_id}?alertId=${a.id}`);
+    } else {
+      onOpen();
+    }
+  };
   return (
-    <div onClick={onOpen} className={clsx("px-4 py-3 border-b border-line/60 cursor-pointer hover:bg-panel2 border-l-[3px]", a.status !== "open" && "opacity-70")}
+    <div onClick={handleClick} className={clsx("px-4 py-3 border-b border-line/60 cursor-pointer hover:bg-panel2 border-l-[3px]", a.status !== "open" && "opacity-70")}
       style={{ borderLeftColor: a.status === "resolved" || a.status === "dismissed" ? "transparent" : SEV_COLOR[a.severity] }}>
       <div className="flex items-center gap-2 mb-0.5">
         <C.Icon size={13} className="text-muted" />
@@ -156,7 +166,7 @@ export function AlertDetail({ id, onClose }: { id: number; onClose: () => void }
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 text-sm">
         <Info k="Server" v={a.server_id ? <Link className="text-accent" to={`/servers/${a.server_id}`} onClick={onClose}>{a.server_name}</Link> : "—"} />
         <Info k={a.service_id ? "API" : a.process_kind === "systemd" ? "Service" : "Process"} v={a.service_id ? <Link className="text-accent inline-flex items-center gap-1" to={`/api-viz/${a.service_id}`} onClick={onClose}>{a.service_name}<ExternalLink size={11} /></Link>
-          : a.process_id && a.server_id ? <Link className="text-accent inline-flex items-center gap-1" to={`/servers/${a.server_id}`} onClick={onClose}>{a.process_name}{a.process_kind ? ` (${a.process_kind})` : ""}<ExternalLink size={11} /></Link> : "—"} />
+          : a.process_id && a.server_id ? <Link className="text-accent inline-flex items-center gap-1" to={`/servers/${a.server_id}/processes/${a.process_id}?alertId=${a.id}`} onClick={onClose}>{a.process_name}{a.process_kind ? ` (${a.process_kind})` : ""}<ExternalLink size={11} /></Link> : "—"} />
         <Info k="Triggered" v={dateTime(a.created_at)} />
         <Info k="Status" v={`${STATUS_LABEL[a.status] ?? a.status}${a.occurrences > 1 ? ` · happened ${a.occurrences}×` : ""}`} />
         <Info k="Category" v={CATEGORIES[a.category]?.label ?? a.category} />
