@@ -214,9 +214,13 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         if (d < dist) { dist = d; best = Number(t); }
       }
       if (best != null) {
-        const sName = clickedSeries && Date.now() - clickedSeries.at < 100 ? clickedSeries.name : undefined;
-        clickedSeries = null;
-        pick(best, sName);
+        const pickedT = best;
+        // Defer one micro-tick so ECharts' chart.on("click") fires first and sets clickedSeries (e.g. "4xx" / "5xx")
+        setTimeout(() => {
+          const sName = clickedSeries && Date.now() - clickedSeries.at < 200 ? clickedSeries.name : undefined;
+          clickedSeries = null;
+          pick(pickedT, sName);
+        }, 0);
       }
     });
     let wheelTimer: ReturnType<typeof setTimeout> | null = null;

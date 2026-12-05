@@ -89,7 +89,11 @@ export default function ProcessDetail() {
     queryFn: () => api("/api/omn-services?includeAuto=1"),
     refetchInterval: 30000,
   });
-  const mappedApis = useMemo(() => services.filter((s) => s.process_id === procId), [services, procId]);
+  const mappedApis = useMemo(() => {
+    const mine = services.filter((s) => s.process_id === procId);
+    const manualKeys = new Set(mine.filter((s) => s.kind !== "auto_proxy").map((s) => `${s.path_regex}|${s.vhost ?? ""}`));
+    return mine.filter((s) => s.kind !== "auto_proxy" || !manualKeys.has(`${s.path_regex}|${s.vhost ?? ""}`));
+  }, [services, procId]);
 
   const { lines, error: logError } = useLogStream(procId > 0 && logTab === "live" ? { processId: procId } : null, paused);
   const visibleLines = useMemo(() => {
@@ -391,7 +395,7 @@ function MappedApiGraphs({
     { name: "5xx", type: "bar" as const, stack: "err", data: pts.map((d) => [d.t, d.err_5xx] as [number, number]), color: "#dc3c3d" },
   ], [pts]);
 
-  if (hideIfEmpty && !isLoading && !hasTraffic) return null;
+  if (hideIfEmpty && !zoomWin && !isLoading && !hasTraffic) return null;
 
   return (
     <div className="card p-4 space-y-3">
