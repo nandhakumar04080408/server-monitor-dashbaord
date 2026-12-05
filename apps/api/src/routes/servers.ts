@@ -357,7 +357,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const top = raw ? q(`SELECT p.id, p.kind, p.display_name, p.space, round(avg(m.cpu)/10.0,1) AS cpu, round(max(m.cpu)/10.0,1) AS cpu_max, round(avg(m.mem_mb)) AS mem_mb, max(m.mem_mb) AS mem_max
         FROM process_metrics m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC, mem_mb DESC LIMIT 10`, [id, pf, to])
       : q(`SELECT p.id, p.kind, p.display_name, p.space, round(sum(m.cpu_sum)*0.1/sum(m.n),1) AS cpu, NULL AS cpu_max, round(sum(m.mem_sum)*1.0/sum(m.n)) AS mem_mb, NULL AS mem_max
-        FROM process_metrics_5m m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC LIMIT 10`, [id, from - (from % 300), to]);
+        FROM process_metrics_5m m JOIN processes p ON p.id=m.process_id WHERE p.server_id=$1 AND m.ts >= $2 AND m.ts < $3 GROUP BY p.id ORDER BY cpu DESC, mem_mb DESC LIMIT 10`, [id, from - (from % 300), to]);
     const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND kind <> 'auto_proxy'", [id]);
     const af = Math.floor(from / 60) * 60, at = Math.max(af + 60, Math.ceil(to / 60) * 60);
     const apis = svcs.map((s) => ({ ...s, ...windowSummary([s.id], af, at) }));
@@ -478,6 +478,13 @@ export async function serverRoutes(app: FastifyInstance) {
       const l = agent.liveProc(r.id);
       if (l) Object.assign(r, { status: l.status, raw_status: l.raw_status ?? r.raw_status, restarts: l.restarts, cpu: l.cpu ?? r.cpu, mem_mb: l.mem_mb ?? r.mem_mb, state: l.state, last_seen: Date.now() });
     }
+    // Sort highest resource consumers (CPU, then memory) to the top
+    (rows as any[]).sort((a, b) =>
+      (Number(!!a.hidden) - Number(!!b.hidden))
+      || ((Number(b.cpu) || 0) - (Number(a.cpu) || 0))
+      || ((Number(b.mem_mb) || 0) - (Number(a.mem_mb) || 0))
+      || String(a.display_name ?? "").localeCompare(String(b.display_name ?? ""))
+    );
     if (!req.query.page) return rows;
     const srv = one<{ systemd_show_all: boolean }>("SELECT systemd_show_all FROM servers WHERE id=$1", [sid]);
     const onlyMonitored = req.query.kind === "systemd" && srv && !srv.systemd_show_all;

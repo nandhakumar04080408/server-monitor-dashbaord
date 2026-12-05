@@ -7,7 +7,7 @@ import { api } from "../lib/api";
 import type { Alert, Paged } from "../lib/types";
 import { Pager } from "./Pager";
 import { ago, dateTime } from "../lib/format";
-import { Modal, Severity, SEV_COLOR, Empty } from "./ui";
+import { Modal, Severity, SEV_COLOR, Empty, Segmented } from "./ui";
 
 export const CATEGORIES: Record<string, { label: string; Icon: any; plain: string }> = {
   stopped: { label: "Stopped", Icon: Square, plain: "A process stopped or disappeared" },
@@ -42,7 +42,15 @@ export function AlertList({ query, empty = "No alerts" }: { query: string; empty
 
 /** Right-hand pane: always-visible live alert feed grouped by category. */
 export function AlertsPane({ onClose }: { onClose: () => void }) {
-  const { data: alerts = [] } = useActiveAlerts();
+  const [tab, setTab] = useState<"active" | "history">("active");
+  const { data: activeAlerts = [] } = useActiveAlerts();
+  const { data: historyAlerts = [] } = useQuery<Alert[]>({
+    queryKey: ["alerts", "pane-history"],
+    queryFn: () => api("/api/alerts?status=all&limit=100"),
+    enabled: tab === "history",
+    refetchInterval: 30000,
+  });
+  const alerts = tab === "active" ? activeAlerts : historyAlerts;
   const qc = useQueryClient();
   const [cat, setCat] = useState<string>("all");
   const [open, setOpen] = useState<Alert | null>(null);
@@ -50,27 +58,43 @@ export function AlertsPane({ onClose }: { onClose: () => void }) {
   const ackAll = useMutation({ mutationFn: () => api(`/api/alerts/ack-all`, { body: {} }), onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }) });
   const counts = Object.fromEntries(Object.keys(CATEGORIES).map((c) => [c, alerts.filter((a) => a.category === c).length]));
   const list = alerts.filter((a) => cat === "all" || a.category === cat);
-  const activeCount = alerts.length;
+  const activeCount = activeAlerts.length;
   const openCount = activeCount;
 
   return (
     <aside className="w-[360px] shrink-0 border-l border-line bg-panel flex flex-col h-full">
       <div className="px-4 py-3 border-b border-line flex items-center gap-2">
         <BellRing size={16} className={activeCount ? "text-crit" : "text-muted"} />
-        <div className="font-semibold">Active alerts</div>
-        <span className="text-xs text-muted">{activeCount ? `${activeCount} to look at` : "all quiet"}</span>
+        <div className="font-semibold">Alerts</div>
         <div className="ml-auto flex gap-1">
-          {openCount > 0 && <button className="btn text-xs px-2 py-1" onClick={() => ackAll.mutate()} title="Mark all as seen"><CheckCheck size={13} /> Ack all</button>}
+          {tab === "active" && openCount > 0 && <button className="btn text-xs px-2 py-1" onClick={() => ackAll.mutate()} title="Mark all as seen"><CheckCheck size={13} /> Ack all</button>}
           <button className="text-muted hover:text-ink p-1" onClick={onClose}><X size={16} /></button>
         </div>
       </div>
+      <div className="px-3 py-2 border-b border-line flex items-center justify-between gap-2">
+        <Segmented
+          value={tab}
+          onChange={(v) => setTab(v as "active" | "history")}
+          options={[
+            { id: "active", label: `Active${activeCount ? ` (${activeCount})` : ""}` },
+            { id: "history", label: "History" },
+          ]}
+        />
+        <span className="text-[11px] text-muted">{tab === "active" ? (activeCount ? `${activeCount} open` : "all quiet") : `${alerts.length} recent`}</span>
+      </div>
       <div className="px-3 py-2 flex flex-wrap gap-1 border-b border-line">
-        <Chip active={cat === "all"} onClick={() => setCat("all")} label="All" count={activeCount} />
+        <Chip active={cat === "all"} onClick={() => setCat("all")} label="All" count={alerts.length} />
         {Object.entries(CATEGORIES).map(([k, c]) => <Chip key={k} active={cat === k} onClick={() => setCat(k)} label={c.label} count={counts[k]} Icon={c.Icon} />)}
       </div>
       <div className="flex-1 overflow-y-auto">
-        {!list.length && <Empty icon={CheckCheck} title="No active alerts">When something stops, fails, restarts or crosses a limit it shows up here instantly. Acknowledged alerts move to the history.</Empty>}
-        {list.map((a) => <AlertRow key={a.id} a={a} onOpen={() => setOpen(a)} onAck={() => ack.mutate(a.id)} />)}
+        {!list.length && (
+          <Empty icon={CheckCheck} title={tab === "active" ? "No active alerts" : "No alert history yet"}>
+            {tab === "active"
+              ? "When something stops, fails, restarts or crosses a limit it shows up here instantly. Resolved & acknowledged alerts stay in History."
+              : "Past alerts (including resolved and acknowledged ones) will be listed here."}
+          </Empty>
+        )}
+        {list.map((a) => <AlertRow key={a.id} a={a} onOpen={() => setOpen(a)} onAck={a.status === "open" ? () => ack.mutate(a.id) : undefined} />)}
       </div>
       <Link to="/alerts" className="px-4 py-2 text-xs text-accent border-t border-line hover:underline">Full alert history →</Link>
       {open && <AlertDetail id={open.id} onClose={() => setOpen(null)} />}

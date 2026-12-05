@@ -1,14 +1,14 @@
 import ReactEChartsCore from "echarts-for-react/lib/core";
 import * as echarts from "echarts/core";
 import { LineChart, BarChart } from "echarts/charts";
-import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent } from "echarts/components";
+import { GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent, DataZoomComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { Check } from "lucide-react";
 
 // Tree-shaken ECharts: only line + bar charts and the components we use (~60% smaller bundle)
-echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent, CanvasRenderer]);
+echarts.use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, GraphicComponent, DataZoomComponent, CanvasRenderer]);
 
 const css = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 export const seriesColor = (i: number) => css(`--series-${i}`);
@@ -114,6 +114,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
     return {
       animation: false,
       grid: { left: 8, right: 16, top: 14, bottom: 8, containLabel: true },
+      dataZoom: [{ type: "inside", xAxisIndex: 0, zoomOnMouseWheel: "ctrl", moveOnMouseWheel: false, moveOnMouseMove: false, filterMode: "none" }],
       // our own checkbox legend (below) decides what is drawn; ECharts' legend only carries the selection
       legend: { show: false, selected: Object.fromEntries(series.map((s) => [s.name, !hidden.has(s.name)])) },
       tooltip: {
@@ -176,6 +177,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
       if (!rangeRef.current || !chart.containPixel("grid", [e.offsetX, e.offsetY])) return;
       dragFrom = e.offsetX; dragged = false;
     });
+    chart.getZr().on("dblclick", () => {
+      chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
+    });
     chart.getZr().on("mousemove", (e: any) => {
       if (dragFrom == null) return;
       if (Math.abs(e.offsetX - dragFrom) > 6) { dragged = true; shade(dragFrom, e.offsetX); }
@@ -208,6 +212,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         clickedSeries = null;
         pick(best, sName);
       }
+    });
+    chart.getZr().on("dblclick", () => {
+      chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
     });
     chart.getZr().on("mousemove", (e: any) => {
       if (!pickRef.current) return;

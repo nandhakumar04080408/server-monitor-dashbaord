@@ -109,17 +109,20 @@ export function RequestsTable({ serviceId, window: w, range, status: initialStat
       {isLoading ? <Spinner /> : (
         <div className="overflow-x-auto"><table className="w-full">
           <thead><tr>{["Time", "Status", "Method", "Request", "Time taken", "Bytes", "Client", ""].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
-          <tbody>{(data?.rows ?? []).map((r: any) => (
-            <tr key={`${r.ts}-${r.seq}`} className="hover:bg-panel2/60 cursor-pointer" onClick={() => setEntry({ ts: r.ts, seq: r.seq })} title="Open the raw access-log line">
-              <td className="td text-xs whitespace-nowrap">{dateTime(r.ts)}</td>
-              <td className="td"><span className="text-xs font-semibold rounded px-1.5 py-0.5 bg-panel2" style={{ color: statusColor(r.status) }}>{r.status}{r.reason === "empty_200" && " empty"}</span></td>
-              <td className="td text-xs font-mono">{r.method}</td>
-              <td className="td font-mono text-xs break-all max-w-xl">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</td>
-              <td className="td text-xs">{ms(r.duration_ms)}</td><td className="td text-xs tabular-nums">{num(r.bytes)}</td>
-              <td className="td font-mono text-xs">{r.client_ip}</td>
-              <td className="td text-right"><FileText size={13} className="text-muted inline" /></td>
-            </tr>
-          ))}</tbody>
+          <tbody>{(data?.rows ?? []).map((r: any) => {
+            const isSel = entry?.ts === r.ts && entry?.seq === r.seq;
+            return (
+              <tr key={`${r.ts}-${r.seq}`} className={isSel ? "bg-accent/15 ring-1 ring-inset ring-accent/50 cursor-pointer" : "hover:bg-panel2/60 cursor-pointer"} onClick={() => setEntry({ ts: r.ts, seq: r.seq })} title="Open the raw access-log line">
+                <td className="td text-xs whitespace-nowrap">{dateTime(r.ts)}</td>
+                <td className="td"><span className="text-xs font-semibold rounded px-1.5 py-0.5 bg-panel2" style={{ color: statusColor(r.status) }}>{r.status}{r.reason === "empty_200" && " empty"}</span></td>
+                <td className="td text-xs font-mono">{r.method}</td>
+                <td className="td font-mono text-xs break-all max-w-xl">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</td>
+                <td className="td text-xs">{ms(r.duration_ms)}</td><td className="td text-xs tabular-nums">{num(r.bytes)}</td>
+                <td className="td font-mono text-xs">{r.client_ip}</td>
+                <td className="td text-right"><FileText size={13} className={isSel ? "text-accent inline" : "text-muted inline"} /></td>
+              </tr>
+            );
+          })}</tbody>
         </table></div>
       )}
       {!isLoading && !data?.rows.length && <div className="text-xs text-muted py-3 text-center">No requests match.</div>}
@@ -298,16 +301,17 @@ export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }
           <thead><tr>{["", "Time", "API", "Method", "Request", "Apache answered", "Time taken", "Process CPU", "Process memory"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
           <tbody>{(data?.rows ?? []).map((r: any) => {
             const k = `${r.service_id}-${r.ts}-${r.seq}`;
+            const isSel = open === k;
             return [
-              <tr key={k} className="hover:bg-panel2/60 cursor-pointer" onClick={() => setOpen(open === k ? null : k)} title="Show the request and the response">
-                <td className="td w-5 text-muted">{open === k ? "▾" : "▸"}</td>
+              <tr key={k} className={isSel ? "bg-accent/15 border-l-2 border-l-accent cursor-pointer" : "hover:bg-panel2/60 cursor-pointer"} onClick={() => setOpen(isSel ? null : k)} title="Show the request and the response">
+                <td className={isSel ? "td w-5 text-accent font-bold" : "td w-5 text-muted"}>{isSel ? "▾" : "▸"}</td>
                 <td className="td whitespace-nowrap">{dateTime(r.ts)}</td><td className="td">{r.api}</td><td className="td font-mono">{r.method}</td>
                 <td className="td font-mono break-all max-w-md">{r.path}</td>
                 <td className="td"><b style={{ color: statusColor(r.status) }}>{r.status}</b></td>
                 <td className="td">{ms(r.duration_ms)}</td>
                 <td className="td tabular-nums">{r.cpu != null ? `${r.cpu}%` : "—"}</td><td className="td tabular-nums">{r.mem_mb != null ? `${num(r.mem_mb)} MB` : "—"}</td>
               </tr>,
-              open === k && <tr key={`${k}-o`}><td colSpan={9} className="px-3 pb-3"><RequestResponse r={{ ...r, ip: r.client_ip }} serviceId={r.service_id} /></td></tr>,
+              isSel && <tr key={`${k}-o`} className="bg-accent/5 border-l-2 border-l-accent"><td colSpan={9} className="px-3 py-3"><div className="rounded-lg border border-accent/40 bg-panel p-2"><RequestResponse r={{ ...r, ip: r.client_ip }} serviceId={r.service_id} /></div></td></tr>,
             ];
           })}</tbody>
         </table></div>
