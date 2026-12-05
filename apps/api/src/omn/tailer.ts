@@ -671,7 +671,7 @@ function liveTailSpec(t: Transport, path: string): { cmd: string; sudo: boolean 
   return { cmd: `if [ -r ${p} ]; then ${inner}; else exec sudo -n sh -c ${shQuote(inner)}; fi`, sudo: false };
 }
 
-/** A fixed text that every request of an API holds (its endpoint prefix: "^/getapi" → "/getapi"), used to filter the log on the
+/** A fixed text that every request of an API holds (its endpoint prefix: "^/search" → "/search"), used to filter the log on the
  *  server so only the API's lines cross the network; null when the filter has alternatives or no fixed start. */
 function fixedText(pathRegex: string): string | null {
   if (!pathRegex || pathRegex.includes("|")) return null;

@@ -15,8 +15,8 @@ migrate(() => undefined);
 after(() => setTimeout(() => process.exit(0), 50));
 
 const SID = 7, LOG = 1;
-run("INSERT INTO omn_services(id, name, log_path, path_regex) VALUES ($1, 'getapi', '/var/log/x.log', '^/getapi')", [SID]);
-const svc = { id: SID, name: "getapi", kind: "custom", server_id: 0, log_path: "/var/log/x.log", log_files: [], path_regex: "^/getapi", exclude_regex: "", vhost: "",
+run("INSERT INTO omn_services(id, name, log_path, path_regex) VALUES ($1, 'search', '/var/log/x.log', '^/search')", [SID]);
+const svc = { id: SID, name: "search", kind: "custom", server_id: 0, log_path: "/var/log/x.log", log_files: [], path_regex: "^/search", exclude_regex: "", vhost: "",
   empty_200_bytes: 0, latency_unit: "us", enabled: true };
 const T = tailers as any;
 const M = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -24,7 +24,7 @@ const p2 = (n: number) => String(n).padStart(2, "0");
 const stamp = (ms: number) => { const d = new Date(ms); return `${p2(d.getUTCDate())}/${M[d.getUTCMonth()]}/${d.getUTCFullYear()}:${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}:${p2(d.getUTCSeconds())} +0000`; };
 /** one access-log line (Apache combined + %D in µs) counted into a sink — the live one by default */
 const line = (ms: number, status: number, us: number, sink?: any) => {
-  const a = parseAccessLine(`10.0.0.9 - - [${stamp(ms)}] "GET /getapi/offline/all HTTP/1.1" ${status} 512 "-" "test" ${us}`)!;
+  const a = parseAccessLine(`10.0.0.9 - - [${stamp(ms)}] "GET /search/offline/all HTTP/1.1" ${status} 512 "-" "test" ${us}`)!;
   T.count(sink ?? { buckets: T.buckets, reqs: T.reqs, clients: T.clients }, svc, a, LOG);
 };
 const row = (minute: number) => one<any>("SELECT total, ok, err_4xx, err_5xx, avg_ms, max_ms, lat_n, lat_sum, p95_ms FROM api_stats WHERE service_id=$1 AND bucket=$2", [SID, minute]);

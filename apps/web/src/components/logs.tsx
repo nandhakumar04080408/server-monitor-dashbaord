@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { FileText, Pause, Play, Download } from "lucide-react";
 import { send, useWsMessages } from "../lib/live";
 import { useQuery } from "@tanstack/react-query";
-import { Modal, Segmented } from "./ui";
+import { Modal, Segmented, NumberInput } from "./ui";
 import { api } from "../lib/api";
 import type { LogFile } from "../lib/types";
 import { LogSearch } from "./LogSearch";
@@ -73,8 +73,7 @@ export function IntervalInput({ value, onChange }: { value: number; onChange: (v
   return (
     <label className="inline-flex items-center gap-1.5 text-xs text-muted whitespace-nowrap">
       Interval
-      <input type="number" min={1} max={3600} className="input w-20 py-1" value={value}
-        onChange={(e) => onChange(Math.max(1, Math.min(3600, Number(e.target.value) || 1)))} />
+      <NumberInput min={1} max={3600} className="input w-20 py-1" placeholder="60" value={value} onChange={(v) => v != null && v >= 1 && onChange(Math.min(3600, v))} />
       sec
     </label>
   );

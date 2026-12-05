@@ -212,7 +212,7 @@ const Tile = ({ k, v, sub, color, onClick }: { k: React.ReactNode; v: string; su
   </button>
 );
 
-/** Response time of the API as a whole (its general path, e.g. /gtfsroutes): the slowest request per time slot as one line,
+/** Response time of the API as a whole (its general path, e.g. /api/v1): the slowest request per time slot as one line,
  *  and its slowest moments with how many requests this API and the whole web server handled then. */
 function Latency({ id, range, refreshMs, onPick, files, label }: { id: number; range: string; refreshMs: number | false; onPick: (t: number) => void; files: string[]; label: string }) {
   const logs = files.length ? files.join(", ") : "the access log";

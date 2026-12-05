@@ -18,7 +18,7 @@ export interface Server {
   id: number; group_id: number | null; name: string; host: string; port: number; username: string;
   auth_type: "key" | "password" | "local"; sudo_mode: "none" | "sudo" | "nopasswd" | "password"; interval_sec: number;
   monitor_pm2: boolean; monitor_tmux: boolean; monitor_systemd: boolean; enabled: boolean; notes: string;
-  show_network: boolean; systemd_show_all: boolean;
+  show_network: boolean; systemd_show_all: boolean; sort_order?: number;
   status: Status; last_error: string | null; last_seen: number | null; info: any; has_secret?: boolean; has_sudo_password?: boolean; live: Live | null;
   apis?: { id: number; name: string; process_id: number | null; product_name: string | null }[];
 }

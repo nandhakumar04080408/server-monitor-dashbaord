@@ -29,11 +29,11 @@ const svcBody = z.object({
   log_path: z.string().trim().max(500).optional().default(""),
   // access logs are counted as requests; error / app logs are only for diagnostics (search, compare)
   log_files: z.array(logFile).max(20).optional(),
-  // the API's own endpoints only: "/neapi/v2/" means "paths starting with /neapi/v2/"; a filter matching every request is refused
-  path_regex: z.string().trim().min(1, "Enter the API's endpoint prefix, e.g. /neapi/v2/").max(500)
+  // the API's own endpoints only: "/api/v1/" means "paths starting with /api/v1/"; a filter matching every request is refused
+  path_regex: z.string().trim().min(1, "Enter the API's endpoint prefix, e.g. /api/v1/").max(500)
     .transform((s) => (/^\/[\w\-./:~%]*$/.test(s) ? `^${s}` : s))
     .refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, "Invalid regular expression")
-    .refine((s) => !CATCH_ALL.has(s.replace(/\s+/g, "")), "This matches every request of the log, not one API — enter the API's endpoint prefix, e.g. /neapi/v2/"),
+    .refine((s) => !CATCH_ALL.has(s.replace(/\s+/g, "")), "This matches every request of the log, not one API — enter the API's endpoint prefix, e.g. /api/v1/"),
   exclude_regex: z.string().max(500).optional().default("").refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, "Invalid regular expression"),
   vhost: z.string().max(300).optional().default(""),
   empty_200_bytes: z.number().int().min(0).default(0),
@@ -201,7 +201,7 @@ export async function miscRoutes(app: FastifyInstance) {
     const groups = await q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id) AS server_count FROM server_groups g ORDER BY sort_order, name`);
     const servers = await q(`SELECT s.id, s.group_id, s.name, s.host, s.status, s.last_seen, s.last_error, s.enabled, s.info,
         (SELECT count(*) FROM alerts a WHERE a.server_id = s.id AND a.status IN ${SHOWN}) AS active_alerts
-      FROM servers s ORDER BY s.name`);
+      FROM servers s ORDER BY s.sort_order, s.name`);
     const alertCounts = await q<{ category: string; severity: string; n: number }>(
       `SELECT category, severity, count(*) AS n FROM alerts WHERE status IN ${SHOWN} GROUP BY 1,2`);
     const withLive = servers.map((s: any) => ({ ...s, live: manager.get(s.id)?.live ?? null }));

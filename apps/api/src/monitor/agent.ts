@@ -116,6 +116,10 @@ export class ServerAgent {
   private rootPm2: { alive: boolean; apps: number; pids: string } | null = null;
   /** Same for the login user's PM2 daemon. */
   private userPm2: { alive: boolean; apps: number } | null = null;
+  /** Running PM2 daemons by user from the last frame (every user, read from ps); null = unknown (older probe). */
+  private pm2Daemons: Map<string, number> | null = null;
+  /** CPU seconds of tmux processes at the previous frame (`tty|pid`), to take their current CPU from the growth. */
+  private ttyCpuPrev = new Map<string, { s: number; ts: number }>();
   private pm2State: LiveState["pm2"] = [];
   private gotFrame = false;
   private argsSig = "";
@@ -360,6 +364,11 @@ export class ServerAgent {
     // keeps its last known state instead of reporting every app as stopped.
     const scopesSeen = new Set<string>();
     const scopeOf = (kind: string, space: string) => (kind === "pm2" ? `pm2:${space}` : kind);
+    // Process CPU is shown like the server's CPU: % of the WHOLE machine (all cores = 100). PM2, ps and systemd count
+    // 100 per core (a process using 1.2 cores = 120%), so divide by the number of cores.
+    const cores = Math.max(1, Number(f.sys.cores) || this.live.cores || 1);
+    const share = (perCore: number) => r1(Math.max(0, perCore) / cores);
+    if (f.pm2Daemons) this.pm2Daemons = new Map(f.pm2Daemons.map((d) => [d.user, d.pid]));
 
     if (this.row.monitor_pm2) {
       this.pm2Warn = f.pm2Errors.length ? `Could not read PM2 (${f.pm2Errors.map((e) => `${e.space}: ${e.error}`).join("; ")}) — showing last known state.` : null;
@@ -377,12 +386,24 @@ export class ServerAgent {
         obs.push({
           kind: "pm2", key: `${sec.space}:${p.name}`, display_name: p.name, space: sec.space, monitored: true,
           status: pm2State(p.status), raw_status: p.status, restarts: p.restarts ?? 0,
-          cpu: p.cpu ?? 0, mem_mb: r1((p.memory ?? 0) / 1048576), state: p,
+          cpu: share(p.cpu ?? 0), mem_mb: r1((p.memory ?? 0) / 1048576), state: p,
         });
       }
     }
     if (this.row.monitor_tmux && f.tmux) {
       scopesSeen.add("tmux");
+      // current CPU of each pane process from the growth of its CPU seconds (ps %cpu is the average over its whole life)
+      const seen = new Set<string>();
+      for (const p of f.tmux) for (const x of p.processes) {
+        const k = `${p.tty}|${x.pid}`;
+        seen.add(k);
+        if (x.cpuS == null) { x.cpu = share(x.cpu); continue; }
+        const prev = this.ttyCpuPrev.get(k);
+        // first sight: ps's lifetime average until the next frame gives a real rate
+        x.cpu = prev && f.ts > prev.ts && x.cpuS >= prev.s ? share(((x.cpuS - prev.s) / (f.ts - prev.ts)) * 100) : share(x.cpu);
+        this.ttyCpuPrev.set(k, { s: x.cpuS, ts: f.ts });
+      }
+      for (const k of [...this.ttyCpuPrev.keys()]) if (!seen.has(k)) this.ttyCpuPrev.delete(k);
       for (const p of f.tmux) {
         const st = tmuxPaneState(p);
         const sock = p.socket.endsWith("/default") ? "" : `[${p.socket.split("/").pop()}]`;
@@ -404,16 +425,21 @@ export class ServerAgent {
         // pm2-<user>.service only starts PM2 at boot. When PM2 was (re)started by hand, `pm2 update`d or resurrected,
         // systemd loses track (PIDFile mismatch) and shows the unit as failed/inactive although the PM2 daemon and its
         // apps run fine. The probe reads the daemon itself, so trust that: the unit is "running" when its daemon answers.
+        // Which user's daemon: the unit name says it (pm2 startup creates pm2-<user>.service); every running daemon is
+        // listed with its user from ps, so this works for any user, whoever the dashboard logs in as and without sudo.
         const pm2Unit = u.unit.match(/^pm2-(.+)\.service$/);
         if (pm2Unit && status !== "running") {
-          const daemon = pm2Unit[1] === "root" ? this.rootPm2 : pm2Unit[1] === this.row.username ? this.userPm2 : null;
-          if (daemon?.alive) { status = "running"; raw = `PM2 daemon running (${daemon.apps} apps) · unit ${u.active} (${u.sub})`; }
+          const pid = this.pm2Daemons?.get(pm2Unit[1]);
+          const daemon = pid != null ? { alive: true, detail: `pid ${pid}` }
+            : this.pm2Daemons ? null   // daemons were listed and this user has none: PM2 really is down
+            : (() => { const d = pm2Unit[1] === "root" ? this.rootPm2 : pm2Unit[1] === this.row.username ? this.userPm2 : null; return d?.alive ? { alive: true, detail: `${d.apps} apps` } : null; })();
+          if (daemon) { status = "running"; raw = `PM2 of ${pm2Unit[1]} running (${daemon.detail}) — started outside systemd, unit ${u.active} (${u.sub})`; }
         }
         obs.push({
           kind: "systemd", key: u.unit, display_name: u.unit.replace(/\.service$/, ""), space: "system",
           monitored: DEFAULT_SYSTEMD.test(u.unit), status, raw_status: raw,
           // restarts -1 = not read this frame (unit not monitored yet) → keeps the last known value
-          restarts: d ? d.restarts : -1, cpu: this.unitCpu(u.unit, d?.cpuNs ?? null, f.ts), mem_mb: d?.memoryBytes ? r1(d.memoryBytes / 1048576) : 0,
+          restarts: d ? d.restarts : -1, cpu: share(this.unitCpu(u.unit, d?.cpuNs ?? null, f.ts)), mem_mb: d?.memoryBytes ? r1(d.memoryBytes / 1048576) : 0,
           state: { ...u, ...(d ?? {}) },
         });
       }
@@ -509,7 +535,7 @@ export class ServerAgent {
     }
   }
 
-  /** CPU % of a systemd unit (100 = one full core, like top / PM2) from the growth of its CPUUsageNSec between two frames. */
+  /** CPU % of a systemd unit per core (100 = one full core; the caller divides by the cores) from the growth of its CPUUsageNSec. */
   private cpuPrev = new Map<string, { ns: number; ts: number; pct: number }>();
   private unitCpu(unit: string, ns: number | null, ts: number): number {
     if (ns == null) return 0;
@@ -569,11 +595,15 @@ export class ServerAgent {
 
   /** For systemd pm2-* units: say whether the PM2 daemon itself kept running (unit out of sync vs real PM2 crash). */
   private pm2UnitNote(p: ProcMem): string {
-    if (p.kind !== "systemd" || !/^pm2-/.test(p.key)) return "";
-    if (!this.rootPm2) return " Root PM2 daemon state unknown (no sudo).";
-    return this.rootPm2.alive
-      ? ` Root PM2 daemon is running and answering (${this.rootPm2.apps} apps) — only the systemd unit changed state; the unit is out of sync with PM2 (PIDFile / PM2 started outside systemd), PM2 itself did not crash.`
-      : " Root PM2 daemon is NOT running.";
+    const m = p.kind === "systemd" ? p.key.match(/^pm2-(.+)\.service$/) : null;
+    if (!m) return "";
+    const user = m[1];
+    const pid = this.pm2Daemons?.get(user);
+    if (pid != null) return ` The PM2 daemon of ${user} is running (pid ${pid}) — only the systemd unit changed state: PM2 was started outside systemd (by hand, pm2 update / resurrect), so the unit lost track of it. PM2 itself did not crash.`;
+    if (this.pm2Daemons) return ` No PM2 daemon of ${user} is running.`;
+    if (user === "root" && !this.rootPm2) return " Root PM2 daemon state unknown (no sudo).";
+    const d = user === "root" ? this.rootPm2 : user === this.row.username ? this.userPm2 : null;
+    return d == null ? "" : d.alive ? ` The PM2 daemon of ${user} is running (${d.apps} apps) — only the systemd unit is out of sync, PM2 itself did not crash.` : ` The PM2 daemon of ${user} is NOT running.`;
   }
 
   /** Evidence captured at the moment of the event: last log lines + last known resource usage. */

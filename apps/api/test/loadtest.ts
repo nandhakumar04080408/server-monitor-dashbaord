@@ -19,7 +19,7 @@ const t0 = Date.now();
 const procIds: number[] = [];
 tx(() => {
   for (let s = 1; s <= SERVERS; s++) {
-    run("INSERT INTO servers(name, host, username) VALUES ($1,$2,'vmadmin')", [`srv-${s}`, `10.0.0.${s}`]);
+    run("INSERT INTO servers(name, host, username) VALUES ($1,$2,'deploy')", [`srv-${s}`, `10.0.0.${s}`]);
     for (let p = 0; p < PM2 + 5; p++) {
       const r = q<{ id: number }>("INSERT INTO processes(server_id, kind, key, display_name, monitored, status) VALUES ($1,$2,$3,$4,1,'running') RETURNING id",
         [s, p < PM2 ? "pm2" : "systemd", `k${p}`, `proc-${p}`]);
@@ -59,7 +59,7 @@ for (let d = 0; d < DAYS; d++) {
           [sv, ts, 3000, 2950, 30, 15, 5, 80, 300, 2000]); rows++;
         for (let k = 0; k < 30; k++) {
           run("INSERT INTO failed_requests(service_id, ts, seq, status, method, path, client_ip, duration_ms, bytes) VALUES ($1,$2,$3,$4,'GET',$5,'10.1.2.3',$6,$7)",
-            [sv, ts + k, k, k % 3 ? 404 : 502, `/neapi/v2/search?q=item${k}&region=india`, 40 + k, 120]); rows++;
+            [sv, ts + k, k, k % 3 ? 404 : 502, `/api/v1/search?q=item${k}&page=2`, 40 + k, 120]); rows++;
         }
       }
   });

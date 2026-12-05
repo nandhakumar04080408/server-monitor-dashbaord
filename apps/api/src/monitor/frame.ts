@@ -7,7 +7,8 @@ export interface Pm2Proc {
   node_version?: string; autorestart?: boolean; watch?: boolean;
   args?: string[] | string; interpreter?: string; node_args?: string[] | string;
 }
-export interface TtyProc { pid: number; ppid: number; stat: string; cpu: number; mem: number; rssKb: number; etimes: number; comm: string; args: string }
+/** cpu: % of the whole server (all cores = 100), set by the agent; cpuS: CPU seconds used so far (null = old ps: cpu is the lifetime average) */
+export interface TtyProc { pid: number; ppid: number; stat: string; cpu: number; mem: number; rssKb: number; etimes: number; comm: string; args: string; cpuS: number | null }
 export interface TmuxPane {
   owner: string; socket: string; session: string; window: string; windowName: string; pane: string;
   pid: number; dead: boolean; deadStatus: string; command: string; tty: string; attached: boolean; path: string;
@@ -30,6 +31,8 @@ export interface Frame {
   captures: Record<string, string>;
   services: SvcUnit[] | null;
   svcDetail: Record<string, SvcDetail>;
+  /** running PM2 daemons by user (null = section absent: older probe) */
+  pm2Daemons: { user: string; pid: number }[] | null;
 }
 
 const num = (s: string | undefined) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
@@ -37,7 +40,7 @@ const num = (s: string | undefined) => { const n = Number(s); return Number.isFi
 export function parseFrame(lines: string[]): Frame | null {
   const head = lines[0]?.match(/^@@FRAME (\d+) (.*)$/);
   if (!head) return null;
-  const f: Frame = { ts: num(head[1]), host: head[2], sys: {}, disks: [], net: [], pm2: [], pm2Errors: [], tmux: null, captures: {}, services: null, svcDetail: {} };
+  const f: Frame = { ts: num(head[1]), host: head[2], sys: {}, disks: [], net: [], pm2: [], pm2Errors: [], tmux: null, captures: {}, services: null, svcDetail: {}, pm2Daemons: null };
   const ttyps: Record<string, TtyProc[]> = {};
   let sec = "", arg = "";
   for (let i = 1; i < lines.length; i++) {
@@ -49,6 +52,7 @@ export function parseFrame(lines: string[]): Frame | null {
       if (sec === "@@TMUX") f.tmux = [];
       if (sec === "@@SVC") f.services = [];
       if (sec === "@@TTYPS") ttyps[arg] = [];
+      if (sec === "@@PM2D") f.pm2Daemons = [];
       continue;
     }
     if (line === "") continue;
@@ -74,10 +78,14 @@ export function parseFrame(lines: string[]): Frame | null {
         });
         break;
       case "@@TTYPS":
-        ttyps[arg]?.push({ pid: num(c[0]), ppid: num(c[1]), stat: c[2], cpu: num(c[3]), mem: num(c[4]), rssKb: num(c[5]), etimes: num(c[6]), comm: c[7], args: c[8] ?? "" });
+        ttyps[arg]?.push({ pid: num(c[0]), ppid: num(c[1]), stat: c[2], cpu: num(c[3]), mem: num(c[4]), rssKb: num(c[5]), etimes: num(c[6]), comm: c[7], args: c[8] ?? "",
+          cpuS: c[9] != null && /^\d+$/.test(c[9]) ? Number(c[9]) : null });
         break;
       case "@@CAPTURE":
         try { f.captures[arg] = Buffer.from(line, "base64").toString("utf8"); } catch { /* */ }
+        break;
+      case "@@PM2D":
+        if (c[0] && c[1]) f.pm2Daemons!.push({ user: c[0], pid: num(c[1]) });
         break;
       case "@@SVC":
         if (c[0]) f.services!.push({ unit: c[0], load: c[1], active: c[2], sub: c[3], description: c[4] ?? "" });

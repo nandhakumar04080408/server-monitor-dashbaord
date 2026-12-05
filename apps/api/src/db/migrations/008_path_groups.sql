@@ -1,4 +1,4 @@
--- 008: whole-log traffic per minute by path group — the first part of the URL (/neapi/v2/, /getapi/, /services/, /),
+-- 008: whole-log traffic per minute by path group — the first part of the URL (/api/v1/, /search/, /services/, /),
 --      found automatically from what is requested, so the web-traffic chart shows where the requests go.
 CREATE TABLE IF NOT EXISTS access_group_stats (
   log_id  INTEGER NOT NULL REFERENCES log_sources(id) ON DELETE CASCADE,

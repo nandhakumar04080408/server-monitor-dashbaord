@@ -21,7 +21,7 @@ const groupBody = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(500).optional().default(""),
   color: z.string().max(20).optional().default("#3b82f6"),
-  sort_order: z.number().int().optional().default(0),
+  sort_order: z.number().int().optional(),   // set with the arrows on the Servers & groups page; a new group goes last
 });
 
 const serverBody = z.object({
@@ -48,7 +48,7 @@ const serverBody = z.object({
 });
 
 const PUBLIC_SERVER_COLS = `s.id, s.group_id, s.name, s.host, s.port, s.username, s.auth_type, s.sudo_mode, s.interval_sec,
-  s.monitor_pm2, s.monitor_tmux, s.monitor_systemd, s.show_network, s.systemd_show_all, s.enabled, s.notes, s.status, s.last_error, s.last_seen, s.info, s.created_at,
+  s.monitor_pm2, s.monitor_tmux, s.monitor_systemd, s.show_network, s.systemd_show_all, s.enabled, s.notes, s.status, s.last_error, s.last_seen, s.info, s.created_at, s.sort_order,
   (s.secret_enc IS NOT NULL) AS has_secret, (s.sudo_password_enc IS NOT NULL) AS has_sudo_password`;
 
 /** Sudo user → send a password to sudo when one is known (sudo password, or the SSH password), else sudo -n (NOPASSWD). */
@@ -64,11 +64,24 @@ export async function serverRoutes(app: FastifyInstance) {
 
   app.post("/api/groups", { preHandler: app.adminOnly }, async (req) => {
     const b = groupBody.parse(req.body);
-    return one("INSERT INTO server_groups(name, description, color, sort_order) VALUES ($1,$2,$3,$4) RETURNING *", [b.name, b.description, b.color, b.sort_order]);
+    return one(`INSERT INTO server_groups(name, description, color, sort_order)
+      VALUES ($1,$2,$3, coalesce($4, (SELECT coalesce(max(sort_order) + 1, 0) FROM server_groups))) RETURNING *`, [b.name, b.description, b.color, b.sort_order ?? null]);
   });
   app.put<{ Params: { id: string } }>("/api/groups/:id", { preHandler: app.adminOnly }, async (req) => {
     const b = groupBody.parse(req.body);
-    return one("UPDATE server_groups SET name=$2, description=$3, color=$4, sort_order=$5 WHERE id=$1 RETURNING *", [Number(req.params.id), b.name, b.description, b.color, b.sort_order]);
+    return one("UPDATE server_groups SET name=$2, description=$3, color=$4, sort_order=coalesce($5, sort_order) WHERE id=$1 RETURNING *", [Number(req.params.id), b.name, b.description, b.color, b.sort_order ?? null]);
+  });
+  /** Arrange groups, or the servers of one group: ids in the wanted order. */
+  const orderBody = z.object({ ids: z.array(z.number().int().positive()).max(5000) });
+  app.put("/api/groups/order", { preHandler: app.adminOnly }, async (req) => {
+    const { ids } = orderBody.parse(req.body);
+    ids.forEach((id, i) => q("UPDATE server_groups SET sort_order=$2 WHERE id=$1", [id, i]));
+    return { ok: true };
+  });
+  app.put<{ Params: { id: string } }>("/api/groups/:id/order", { preHandler: app.adminOnly }, async (req) => {
+    const { ids } = orderBody.parse(req.body);
+    ids.forEach((id, i) => q("UPDATE servers SET sort_order=$3 WHERE id=$1 AND group_id=$2", [id, Number(req.params.id), i]));
+    return { ok: true };
   });
   app.delete<{ Params: { id: string }; Querystring: { deleteServers?: string; moveTo?: string } }>("/api/groups/:id", { preHandler: app.adminOnly }, async (req, reply) => {
     const id = Number(req.params.id);
@@ -92,7 +105,7 @@ export async function serverRoutes(app: FastifyInstance) {
 
   // ---------------- servers ----------------
   app.get("/api/servers", async () => {
-    const rows = await q(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s ORDER BY s.name`);
+    const rows = await q(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s ORDER BY s.sort_order, s.name`);
     return rows.map((r: any) => ({ ...r, live: manager.get(r.id)?.live ?? null }));
   });
 
@@ -110,8 +123,9 @@ export async function serverRoutes(app: FastifyInstance) {
     b.sudo_mode = sudoModeFor(b);
     const row = await one<{ id: number }>(
       `INSERT INTO servers(group_id, name, host, port, username, auth_type, secret_enc, passphrase_enc, sudo_mode, sudo_password_enc,
-        interval_sec, monitor_pm2, monitor_tmux, monitor_systemd, enabled, notes, show_network, systemd_show_all)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
+        interval_sec, monitor_pm2, monitor_tmux, monitor_systemd, enabled, notes, show_network, systemd_show_all, sort_order)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
+         (SELECT coalesce(max(sort_order) + 1, 0) FROM servers WHERE group_id=$1)) RETURNING id`,
       [b.group_id ?? null, b.name, b.host, b.port, b.username, b.auth_type, encrypt(b.secret), encrypt(b.passphrase), b.sudo_mode,
        encrypt(b.sudo_password), b.interval_sec, b.monitor_pm2, b.monitor_tmux, b.monitor_systemd, b.enabled, b.notes, b.show_network, b.systemd_show_all]);
     await manager.reload(row!.id);
@@ -124,6 +138,9 @@ export async function serverRoutes(app: FastifyInstance) {
     if (!one("SELECT id FROM server_groups WHERE id=$1", [b.group_id])) return reply.code(400).send({ error: "That group does not exist" });
     const stored = one<{ has: number }>("SELECT sudo_password_enc IS NOT NULL AS has FROM servers WHERE id=$1", [id]);
     b.sudo_mode = sudoModeFor(b, !!stored?.has);
+    // moved to another group: it goes to the end of that group
+    await q(`UPDATE servers SET sort_order = (SELECT coalesce(max(sort_order) + 1, 0) FROM servers WHERE group_id=$2)
+             WHERE id=$1 AND group_id IS NOT $2`, [id, b.group_id]);
     await q(
       `UPDATE servers SET group_id=$2, name=$3, host=$4, port=$5, username=$6, auth_type=$7,
         secret_enc = COALESCE($8, secret_enc), passphrase_enc = COALESCE($9, passphrase_enc), sudo_mode=$10,
@@ -336,7 +353,7 @@ export async function serverRoutes(app: FastifyInstance) {
       ORDER BY total DESC LIMIT 1`, [w.from, w.to]);
     // zero-filled: a minute without requests is 0 on the chart, not a line drawn across it
     const filled = fillSeries(points as any[], w, (t) => ({ t, total: 0, ok: 0, err_4xx: 0, err_5xx: 0 }));
-    // where the requests went, by path group found in the log (/neapi/v2/, /getapi/, /): the 8 busiest groups of the window, the rest together
+    // where the requests went, by path group found in the log (/api/v1/, /search/, /): the 8 busiest groups of the window, the rest together
     const grpTotals = q<{ grp: string; total: number; ok: number; err_4xx: number; err_5xx: number }>(`SELECT grp, sum(total) AS total, sum(ok) AS ok, sum(err_4xx) AS err_4xx, sum(err_5xx) AS err_5xx
       FROM access_group_stats WHERE log_id IN (${ids}) AND bucket >= $1 AND bucket < $2 GROUP BY grp ORDER BY total DESC`, [w.from, w.to]);
     const topGroups = grpTotals.slice(0, 8).map((g) => g.grp);
@@ -366,7 +383,7 @@ export async function serverRoutes(app: FastifyInstance) {
     });
     // which API the requests went to: one series per API of this server (same bins), the rest = "not an API"
     const svcs = q<{ id: number; name: string; path_regex: string }>("SELECT id, name, path_regex FROM omn_services WHERE server_id=$1 ORDER BY sort_order, name", [id]);
-    // a plain endpoint prefix of each API ("^/neapi/v2" → "/neapi/v2"), to tag the path groups that belong to it
+    // a plain endpoint prefix of each API ("^/api/v1" → "/api/v1"), to tag the path groups that belong to it
     const apiPrefixes = Object.fromEntries(svcs.map((s) => [s.id, /^\^?(\/[\w\-./]*)$/.exec(s.path_regex)?.[1] ?? null]).filter(([, p]) => p && p !== "/"));
     const apis = svcs.map((s) => {
       const rows = q<any>(`SELECT (bucket / ${B}) * ${B} AS t, sum(total) AS total, sum(ok) AS ok, sum(err_4xx + err_5xx + empty_200) AS failed

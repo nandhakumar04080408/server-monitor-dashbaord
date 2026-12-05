@@ -1,4 +1,4 @@
--- 011: endpoints whose path holds ids like "f11_66_1089_1785576" / "23931_3" / "11894B" were stored one per id.
+-- 011: endpoints whose path holds ids like "a1_22_3045_9876543" / "12345_6" / "98765B" were stored one per id.
 -- Re-normalise every stored endpoint name (normalize_ep = the new rule) and merge the ones that now share a name.
 CREATE TEMP TABLE ep_map AS SELECT id, service_id, endpoint AS old_name, normalize_ep(endpoint) AS name FROM api_endpoints;
 CREATE TEMP TABLE ep_keep AS SELECT service_id, name, min(id) AS kid FROM ep_map GROUP BY service_id, name;

@@ -5,7 +5,7 @@ import clsx from "clsx";
 import { api } from "../lib/api";
 import type { Group, Server, OmnService, Rule, Product, Proc, LogFile } from "../lib/types";
 import { LogTypeBadge } from "./LogSearch";
-import { Modal, Field, Toggle } from "./ui";
+import { Modal, Field, Toggle, NumberInput } from "./ui";
 import { isCancelled } from "../lib/confirm";
 
 function useErr() {
@@ -18,7 +18,7 @@ function useErr() {
 // ============================ GROUP ============================
 export function GroupForm({ group, onClose }: { group?: Group | null; onClose: () => void }) {
   const qc = useQueryClient();
-  const [f, setF] = useState({ name: group?.name ?? "", description: group?.description ?? "", color: group?.color ?? "#257de0", sort_order: group?.sort_order ?? 0 });
+  const [f, setF] = useState({ name: group?.name ?? "", description: group?.description ?? "", color: group?.color ?? "#257de0" });
   const { setErr, box } = useErr();
   const m = useMutation({
     mutationFn: () => api(group ? `/api/groups/${group.id}` : "/api/groups", { method: group ? "PUT" : "POST", body: f }),
@@ -30,12 +30,9 @@ export function GroupForm({ group, onClose }: { group?: Group | null; onClose: (
       footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!f.name || m.isPending} onClick={() => m.mutate()}>Save</button></>}>
       {box}
       <div className="space-y-3">
-        <Field label="Group name" hint="For example: Production, NAV servers, ADMaps, Staging"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus /></Field>
+        <Field label="Group name" hint="For example: Production, Staging, Web servers"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus /></Field>
         <Field label="Description"><input className="input" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
-        <div className="grid grid-cols-2 gap-3">
-          <Field label="Colour"><input type="color" className="input h-10 p-1" value={f.color} onChange={(e) => setF({ ...f, color: e.target.value })} /></Field>
-          <Field label="Display order"><input type="number" className="input" value={f.sort_order} onChange={(e) => setF({ ...f, sort_order: Number(e.target.value) })} /></Field>
-        </div>
+        <Field label="Colour" hint="Arrange groups and their servers with the arrows on the Servers & groups page"><input type="color" className="input h-10 p-1 w-24" value={f.color} onChange={(e) => setF({ ...f, color: e.target.value })} /></Field>
       </div>
     </Modal>
   );
@@ -50,10 +47,10 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
   const { data: groups = [] } = useQuery<Group[]>({ queryKey: ["groups"], queryFn: () => api("/api/groups") });
   const [f, setF] = useState({
     group_id: server?.group_id ?? defaultGroupId ?? (null as number | null),
-    name: server?.name ?? "", host: server?.host ?? "", port: server?.port ?? 22, username: server?.username ?? "vmadmin",
+    name: server?.name ?? "", host: server?.host ?? "", port: server?.port ?? (null as number | null), username: server?.username ?? "",
     auth_type: (server?.auth_type ?? "key") as Server["auth_type"], secret: "", passphrase: "",
     sudo_mode: (server && server.sudo_mode === "none" ? "none" : "sudo") as "none" | "sudo", sudo_password: "",
-    interval_sec: server?.interval_sec ?? 5, monitor_pm2: server?.monitor_pm2 ?? true, monitor_tmux: server?.monitor_tmux ?? true,
+    interval_sec: server?.interval_sec ?? (null as number | null), monitor_pm2: server?.monitor_pm2 ?? true, monitor_tmux: server?.monitor_tmux ?? true,
     monitor_systemd: server?.monitor_systemd ?? true, enabled: server?.enabled ?? true, notes: server?.notes ?? "",
     show_network: server?.show_network ?? false, systemd_show_all: server?.systemd_show_all ?? true,
   });
@@ -62,7 +59,8 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
   const [test, setTest] = useState<{ ok: boolean; steps: TestStep[] } | null>(null);
 
   const payload = () => {
-    const b: any = { ...f };
+    // an empty number field means its default (the example shown in it)
+    const b: any = { ...f, port: f.port ?? 22, interval_sec: f.interval_sec ?? 5 };
     if (!b.secret) delete b.secret;
     if (!b.passphrase) delete b.passphrase;
     if (!b.sudo_password) delete b.sudo_password;
@@ -101,7 +99,7 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
       {box}
       <div className="grid md:grid-cols-2 gap-4">
         <div className="space-y-3">
-          <Field label="Display name"><input className="input" placeholder="e.g. NAV Server 1" value={f.name} onChange={(e) => set({ name: e.target.value })} autoFocus /></Field>
+          <Field label="Display name"><input className="input" placeholder="e.g. Web server 1" value={f.name} onChange={(e) => set({ name: e.target.value })} autoFocus /></Field>
           <Field label="Group" hint={!groups.length ? "Create a group first (Overview → New group)" : "Every server belongs to a group"}>
             <select className={clsx("input", !f.group_id && "border-crit/60")} value={f.group_id ?? ""} onChange={(e) => set({ group_id: e.target.value ? Number(e.target.value) : null })}>
               <option value="" disabled>— Choose a group —</option>
@@ -109,10 +107,10 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
             </select>
           </Field>
           <div className="grid grid-cols-3 gap-2">
-            <div className="col-span-2"><Field label="Hostname or IP"><input className="input font-mono" placeholder="nav1.vmmaps.com" value={f.host} onChange={(e) => set({ host: e.target.value })} /></Field></div>
-            <Field label="SSH port"><input type="number" className="input" value={f.port} onChange={(e) => set({ port: Number(e.target.value) })} /></Field>
+            <div className="col-span-2"><Field label="Hostname or IP"><input className="input font-mono" placeholder="server.example.com" value={f.host} onChange={(e) => set({ host: e.target.value })} /></Field></div>
+            <Field label="SSH port"><NumberInput min={1} max={65535} placeholder="22" value={f.port} onChange={(v) => set({ port: v })} /></Field>
           </div>
-          <Field label="Username"><input className="input font-mono" value={f.username} onChange={(e) => set({ username: e.target.value })} /></Field>
+          <Field label="Username"><input className="input font-mono" placeholder="e.g. ubuntu" value={f.username} onChange={(e) => set({ username: e.target.value })} /></Field>
 
           <div>
             <span className="label">Login with</span>
@@ -169,9 +167,8 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
             {row("systemd_show_all", "Every systemd service", !f.monitor_systemd)}
           </div>
           <div className="grid grid-cols-2 gap-3 items-end">
-            <Field label="Refresh every (seconds)">
-              <input type="number" min={2} max={300} className="input" value={f.interval_sec}
-                onChange={(e) => set({ interval_sec: Math.max(2, Math.min(300, Number(e.target.value) || 2)) })} />
+            <Field label="Refresh every (seconds)" hint="2 – 300; empty = 5">
+              <NumberInput min={2} max={300} placeholder="5" value={f.interval_sec} onChange={(v) => set({ interval_sec: v })} />
             </Field>
             <div className="flex items-center justify-between pb-2"><span className="text-sm">Monitoring on</span><Toggle checked={f.enabled} onChange={(v) => set({ enabled: v })} /></div>
           </div>
@@ -199,10 +196,10 @@ export function ServerForm({ server, defaultGroupId, onClose }: { server?: Serve
 // ============================ PRODUCT ============================
 export function ProductForm({ product, onClose }: { product?: Product | null; onClose: () => void }) {
   const qc = useQueryClient();
-  const [f, setF] = useState({ name: product?.name ?? "", description: product?.description ?? "", color: product?.color ?? "#257de0", sort_order: product?.sort_order ?? 0 });
+  const [f, setF] = useState({ name: product?.name ?? "", description: product?.description ?? "", color: product?.color ?? "#257de0", sort_order: product?.sort_order ?? (null as number | null) });
   const { setErr, box } = useErr();
   const m = useMutation({
-    mutationFn: () => api(product ? `/api/products/${product.id}` : "/api/products", { method: product ? "PUT" : "POST", body: f,
+    mutationFn: () => api(product ? `/api/products/${product.id}` : "/api/products", { method: product ? "PUT" : "POST", body: { ...f, sort_order: f.sort_order ?? 0 },
       confirm: product ? `Save changes to ${f.name}?` : `Add product ${f.name}?` }),
     onSuccess: () => { qc.invalidateQueries(); onClose(); },
     onError: (e: any) => setErr(e),
@@ -212,11 +209,11 @@ export function ProductForm({ product, onClose }: { product?: Product | null; on
       footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!f.name || m.isPending} onClick={() => m.mutate()}>Save</button></>}>
       {box}
       <div className="space-y-3">
-        <Field label="Product name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="e.g. NAV app, ADMaps" autoFocus /></Field>
+        <Field label="Product name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="e.g. Mobile app, Website" autoFocus /></Field>
         <Field label="Description"><input className="input" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Colour"><input type="color" className="input h-10 p-1" value={f.color} onChange={(e) => setF({ ...f, color: e.target.value })} /></Field>
-          <Field label="Order"><input type="number" className="input" value={f.sort_order} onChange={(e) => setF({ ...f, sort_order: Number(e.target.value) })} /></Field>
+          <Field label="Order" hint="Lower comes first; empty = 0"><NumberInput placeholder="0" value={f.sort_order} onChange={(v) => setF({ ...f, sort_order: v })} /></Field>
         </div>
       </div>
     </Modal>
@@ -237,9 +234,9 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     server_id: service?.server_id ?? (null as number | null), process_id: service?.process_id ?? (null as number | null),
     log_files: (service?.log_files?.length ? service.log_files : service?.log_path ? [{ path: service.log_path, type: "access" as const }] : []) as LogFile[],
     vhost: service?.vhost ?? "",
-    path_regex: service?.path_regex ?? "", exclude_regex: service?.exclude_regex ?? "", empty_200_bytes: service?.empty_200_bytes ?? 0,
+    path_regex: service?.path_regex ?? "", exclude_regex: service?.exclude_regex ?? "", empty_200_bytes: service?.empty_200_bytes ?? (null as number | null),
     latency_unit: service?.latency_unit ?? "us", enabled: service?.enabled ?? true, sort_order: service?.sort_order ?? 0,
-    refresh_sec: service?.refresh_sec ?? 15,
+    refresh_sec: service?.refresh_sec ?? (null as number | null),
   });
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
   const [manualPath, setManualPath] = useState("");
@@ -267,9 +264,9 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
   // an access log added or removed, or which requests belong to the API changed: its data is collected again from the logs' whole history
   const sourceChanged = !!service && (service.server_id !== f.server_id || oldAcc.length !== newAcc.length || oldAcc.some((x) => !newAcc.includes(x))
     || service.path_regex !== anchored(f.path_regex) || (service.exclude_regex ?? "") !== f.exclude_regex || (service.vhost ?? "") !== f.vhost.trim().toLowerCase()
-    || service.latency_unit !== f.latency_unit || service.empty_200_bytes !== f.empty_200_bytes);
+    || service.latency_unit !== f.latency_unit || service.empty_200_bytes !== (f.empty_200_bytes ?? 0));
   const save = useMutation({
-    mutationFn: () => api(service ? `/api/omn-services/${service.id}` : "/api/omn-services", { method: service ? "PUT" : "POST", body: f,
+    mutationFn: () => api(service ? `/api/omn-services/${service.id}` : "/api/omn-services", { method: service ? "PUT" : "POST", body: { ...f, refresh_sec: f.refresh_sec ?? 15, empty_200_bytes: f.empty_200_bytes ?? 0 },
       confirm: !service ? `Add API ${f.name}? Its requests of the last days are read from the whole history of the chosen log files now (every rotated file), new ones as they arrive.`
         : sourceChanged ? `You changed the log files or the endpoints of ${f.name}. Its data is collected again: deleted from the dashboard, then read from the whole history of its log files (every rotated file of the retention period). The log files themselves are not touched. Continue?`
         : `Save changes to ${f.name}?` }),
@@ -396,24 +393,23 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
           <Field label="Virtual host (optional)" hint="Only count requests to this host name, when the log format records it (vhost_combined). Comma-separate several.">
             <input className="input font-mono text-xs" value={f.vhost} onChange={(e) => set({ vhost: e.target.value })} placeholder="api.example.com" />
           </Field>
-          <Field label="API endpoint prefix" hint="e.g. /neapi/v2/ — only requests whose path starts with it are this API's. Everything else in the log (other sites, scanners, 404s) stays in the server's web traffic view. A regular expression also works.">
-            <input className={clsx("input font-mono text-xs", !f.path_regex.trim() && "border-crit/60")} value={f.path_regex} onChange={(e) => set({ path_regex: e.target.value })} placeholder="/neapi/v2/" /></Field>
-          <Field label="Refresh data every (seconds)" hint="How often the dashboard fetches this API's numbers (5 s – 1 h). The log itself is read continuously; Hard refresh on the API page fetches at once.">
-            <input type="number" min={5} max={3600} className="input w-32" value={f.refresh_sec}
-              onChange={(e) => set({ refresh_sec: Math.max(5, Math.min(3600, Number(e.target.value) || 15)) })} />
+          <Field label="API endpoint prefix" hint="e.g. /api/v1/ — only requests whose path starts with it are this API's. Everything else in the log (other sites, scanners, 404s) stays in the server's web traffic view. A regular expression also works.">
+            <input className={clsx("input font-mono text-xs", !f.path_regex.trim() && "border-crit/60")} value={f.path_regex} onChange={(e) => set({ path_regex: e.target.value })} placeholder="/api/v1/" /></Field>
+          <Field label="Refresh data every (seconds)" hint="How often the dashboard fetches this API's numbers (5 – 3600; empty = 15). The log itself is read continuously; Sync now on the API page fetches at once.">
+            <NumberInput min={5} max={3600} className="input w-32" placeholder="15" value={f.refresh_sec} onChange={(v) => set({ refresh_sec: v })} />
           </Field>
           {sourceChanged && <div className="text-[11px] rounded-md bg-serious/10 text-serious px-2 py-1.5">Saving collects this API's data again from the whole history of its log files (every rotated file of the retention period).</div>}
           <button type="button" className="text-xs text-accent hover:underline" onClick={() => setMore(!more)}>{more ? "Hide advanced" : "Advanced"}</button>
           {more && (
             <div className="space-y-3">
-              <Field label="Ignore URLs (regex)"><input className="input font-mono text-xs" value={f.exclude_regex} onChange={(e) => set({ exclude_regex: e.target.value })} placeholder="/health|checkversion" /></Field>
+              <Field label="Ignore URLs (regex)"><input className="input font-mono text-xs" value={f.exclude_regex} onChange={(e) => set({ exclude_regex: e.target.value })} placeholder="/health|/status" /></Field>
               <div className="grid grid-cols-2 gap-2">
                 <Field label="Response time unit">
                   <select className="input" value={f.latency_unit} onChange={(e) => set({ latency_unit: e.target.value })}>
                     <option value="us">µs (Apache %D)</option><option value="ms">{"ms (Apache %{ms}T)"}</option><option value="s">seconds (Apache %T)</option>
                   </select>
                 </Field>
-                <Field label="Empty 200 below (bytes)"><input type="number" className="input" value={f.empty_200_bytes} onChange={(e) => set({ empty_200_bytes: Number(e.target.value) })} /></Field>
+                <Field label="Empty 200 below (bytes)" hint="Empty = 0 (off)"><NumberInput placeholder="0" value={f.empty_200_bytes} onChange={(v) => set({ empty_200_bytes: v })} /></Field>
               </div>
               <div className="flex items-center justify-between"><span className="text-sm">Enabled</span><Toggle checked={f.enabled} onChange={(v) => set({ enabled: v })} /></div>
             </div>
@@ -471,7 +467,7 @@ export const METRICS: Record<string, { label: string; unit: string; plain: strin
   process_stopped: { label: "Process stopped", unit: "", plain: "A monitored PM2 app / tmux / service stopped", hasThreshold: false, cat: "process", scopes: ["global", "group", "server", "process"] },
   process_failed: { label: "Process failed / crashed", unit: "", plain: "A monitored process crashed or errored", hasThreshold: false, cat: "process", scopes: ["global", "group", "server", "process"] },
   process_restarted: { label: "Process restarted", unit: "", plain: "A monitored process restarted", hasThreshold: false, cat: "process", scopes: ["global", "group", "server", "process"] },
-  process_cpu: { label: "Process CPU usage", unit: "%", plain: "CPU used by one PM2 app, tmux pane or systemd service (100% = one core)", hasThreshold: true, cat: "process", scopes: ["global", "group", "server", "process"] },
+  process_cpu: { label: "Process CPU usage", unit: "%", plain: "CPU used by one PM2 app, tmux pane or systemd service, as a share of the whole server (100% = all cores busy, like the server CPU)", hasThreshold: true, cat: "process", scopes: ["global", "group", "server", "process"] },
   process_mem: { label: "Process memory", unit: " MB", plain: "Memory used by one PM2 app, tmux pane or systemd service", hasThreshold: true, cat: "process", scopes: ["global", "group", "server", "process"] },
   failed_requests: { label: "Failed API requests per minute", unit: "/min", plain: "4xx, 5xx and empty responses", hasThreshold: true, cat: "api", scopes: ["global", "server", "service"] },
   err_5xx: { label: "Server errors (5xx) per minute", unit: "/min", plain: "Only 5xx responses", hasThreshold: true, cat: "api", scopes: ["global", "server", "service"] },
@@ -482,6 +478,9 @@ export const METRICS: Record<string, { label: string; unit: string; plain: strin
 };
 export const CAT_LABEL: Record<MetricCat, string> = { server: "Server", process: "Process / service", api: "API requests" };
 const SCOPE_LABEL: Record<string, string> = { global: "Everything", group: "A server group", server: "One server", process: "One process (PM2 app / tmux pane / systemd service)", service: "One API" };
+/** Example threshold shown in the empty field of a new rule. */
+const EXAMPLE: Record<string, number> = { cpu: 90, ram: 90, disk: 90, load1: 8, process_cpu: 80, process_mem: 1024, failed_requests: 20, err_5xx: 5,
+  error_rate: 10, latency_avg: 1000, latency_p95: 2000, requests_low: 1 };
 /** First metric offered when the target changes to a kind the current metric does not fit. */
 const DEFAULT_METRIC: Record<string, string> = { process: "process_cpu", service: "failed_requests", global: "cpu", group: "cpu", server: "cpu" };
 
@@ -491,7 +490,7 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
   const { data: servers = [] } = useQuery<Server[]>({ queryKey: ["servers"], queryFn: () => api("/api/servers") });
   const { data: services = [] } = useQuery<OmnService[]>({ queryKey: ["omn-services"], queryFn: () => api("/api/omn-services") });
   // a new rule is always created switched on; it can be switched off afterwards (rule list or Edit)
-  const init = { name: "", description: "", endpoint: "", scope_type: "global", scope_id: null as number | null, metric: "cpu", operator: ">=", threshold: 90, duration_sec: 60, severity: "warning", notify_push: true, cooldown_sec: 300, ...preset, ...rule, enabled: rule ? rule.enabled : true };
+  const init = { name: "", description: "", endpoint: "", scope_type: "global", scope_id: null as number | null, metric: "cpu", operator: ">=", threshold: null as number | null, duration_sec: null as number | null, severity: "warning", notify_push: true, cooldown_sec: null as number | null, ...preset, ...rule, enabled: rule ? rule.enabled : true };
   const [f, setF] = useState({ ...init, description: init.description ?? "", endpoint: init.endpoint ?? "" });
   const [procServer, setProcServer] = useState<number | null>(rule?.scope_server_id ?? (preset as any)?.scope_server_id ?? null);
   const set = (p: Partial<typeof f>) => setF((x) => ({ ...x, ...p }));
@@ -502,21 +501,21 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
   const { data: eps } = useQuery<{ rows: { endpoint: string; total: number }[] }>({
     queryKey: ["svc-endpoints-rule", f.scope_id], queryFn: () => api(`/api/omn-services/${f.scope_id}/endpoints?range=7d&page=1&pageSize=100`), enabled: f.scope_type === "service" && !!f.scope_id,
   });
-  const autoName = `${meta.label}${meta.hasThreshold ? ` ${f.operator} ${f.threshold}${meta.unit}` : ""}${f.endpoint ? ` · ${f.endpoint}` : ""}`;
+  const autoName = `${meta.label}${meta.hasThreshold && f.threshold != null ? ` ${f.operator} ${f.threshold}${meta.unit}` : ""}${f.endpoint ? ` · ${f.endpoint}` : ""}`;
   // client-side validation (the server checks the same and more)
   const problem = (() => {
     if (f.scope_type !== "global" && !f.scope_id) return "Choose what this rule applies to";
     if (!meta.scopes.includes(f.scope_type)) return `${meta.label} cannot apply to ${SCOPE_LABEL[f.scope_type].toLowerCase()}`;
-    if (meta.hasThreshold && (!Number.isFinite(f.threshold) || f.threshold < 0)) return "Enter a value of 0 or more";
-    if (meta.hasThreshold && meta.unit === "%" && f.threshold > 100) return "A percentage must be between 0 and 100";
+    if (meta.hasThreshold && (f.threshold == null || !Number.isFinite(f.threshold))) return "Enter a threshold";
+    if (meta.hasThreshold && meta.unit === "%" && f.threshold! > 100) return "A percentage must be between 0 and 100";
     if (f.metric === "requests_low" && !["<", "<=", "=="].includes(f.operator)) return "'Too few requests' needs < or <=";
     if (f.endpoint && f.metric === "latency_p95") return "Per-endpoint rules use the average response time";
-    if (f.duration_sec < 0 || f.cooldown_sec < 0) return "Times cannot be negative";
     return null;
   })();
   const save = useMutation({
     mutationFn: () => api(rule ? `/api/rules/${rule.id}` : "/api/rules", { method: rule ? "PUT" : "POST",
-      body: { ...f, name: f.name || autoName, threshold: meta.hasThreshold ? f.threshold : 1, endpoint: f.scope_type === "service" ? f.endpoint : "" } }),
+      body: { ...f, name: f.name || autoName, threshold: meta.hasThreshold ? f.threshold : 1, endpoint: f.scope_type === "service" ? f.endpoint : "",
+        duration_sec: f.duration_sec ?? 60, cooldown_sec: f.cooldown_sec ?? 300 } }),
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["rules"] }); onClose(); },
     onError: (e: any) => setErr(e),
   });
@@ -529,8 +528,7 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
   const pickTarget = (sc: string) => {
     const keep = METRICS[f.metric]?.scopes.includes(sc);
     const m = keep ? f.metric : DEFAULT_METRIC[sc] ?? "cpu";
-    set({ scope_type: sc, scope_id: null, endpoint: "", metric: m, operator: m === "requests_low" ? "<" : keep ? f.operator : ">=",
-      threshold: keep ? f.threshold : m === "process_mem" ? 1024 : m === "process_cpu" ? 80 : f.threshold });
+    set({ scope_type: sc, scope_id: null, endpoint: "", metric: m, operator: m === "requests_low" ? "<" : keep ? f.operator : ">=", threshold: keep ? f.threshold : null });
   };
   const scopeOptions = f.scope_type === "group" ? groups.map((g) => [g.id, g.name]) : f.scope_type === "server" ? servers.map((s) => [s.id, s.name])
     : f.scope_type === "service" ? services.map((s) => [s.id, `${s.name}${s.server_name ? ` (${s.server_name})` : ""}`]) : [];
@@ -566,10 +564,10 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
                   {[[">", ">"], [">=", "≥"], ["<", "<"], ["<=", "≤"], ["==", "="]].map(([o, l]) => <option key={o} value={o}>{l}</option>)}
                 </select>
               </Field>
-              <Field label={`Threshold${meta.unit.trim() ? ` (${meta.unit.trim()})` : ""}`}><input type="number" min={0} className="input" value={f.threshold} onChange={(e) => set({ threshold: Number(e.target.value) })} /></Field>
-              <Field label="For at least (sec)"><input type="number" min={0} className="input" value={f.duration_sec} onChange={(e) => set({ duration_sec: Math.max(0, Number(e.target.value)) })} /></Field>
+              <Field label={`Threshold${meta.unit.trim() ? ` (${meta.unit.trim()})` : ""}`}><NumberInput decimals min={0} placeholder={`e.g. ${EXAMPLE[f.metric] ?? 10}`} value={f.threshold} onChange={(v) => set({ threshold: v })} /></Field>
+              <Field label="For at least (sec)"><NumberInput placeholder="60" value={f.duration_sec} onChange={(v) => set({ duration_sec: v })} /></Field>
             </div>
-          ) : f.metric === "server_offline" ? <Field label="Unreachable for at least (sec)"><input type="number" min={0} className="input" value={f.duration_sec} onChange={(e) => set({ duration_sec: Math.max(0, Number(e.target.value)) })} /></Field>
+          ) : f.metric === "server_offline" ? <Field label="Unreachable for at least (sec)" hint="Empty = 60"><NumberInput placeholder="60" value={f.duration_sec} onChange={(v) => set({ duration_sec: v })} /></Field>
             : <div className="text-xs text-muted">Fires as soon as it happens.</div>}
         </div>
         <div className="space-y-3">
@@ -605,7 +603,7 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
           )}
           {f.scope_type === "service" && f.scope_id && (
             <Field label="Endpoint (optional)" hint="Leave empty for the whole API">
-              <input className="input font-mono text-xs" list="rule-endpoints" value={f.endpoint} onChange={(e) => set({ endpoint: e.target.value })} placeholder="/getapi/search" />
+              <input className="input font-mono text-xs" list="rule-endpoints" value={f.endpoint} onChange={(e) => set({ endpoint: e.target.value })} placeholder="/api/v1/search" />
               <datalist id="rule-endpoints">{(eps?.rows ?? []).map((e) => <option key={e.endpoint} value={e.endpoint}>{e.total} requests in 7 days</option>)}</datalist>
             </Field>
           )}
@@ -615,7 +613,7 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
                 <option value="info">Info</option><option value="warning">Warning</option><option value="critical">Critical</option>
               </select>
             </Field>
-            <Field label="Notify again at most every (sec)" hint="Trigger frequency while it stays active"><input type="number" min={0} className="input" value={f.cooldown_sec} onChange={(e) => set({ cooldown_sec: Math.max(0, Number(e.target.value)) })} /></Field>
+            <Field label="Notify again at most every (sec)" hint="While it stays active; empty = 300"><NumberInput placeholder="300" value={f.cooldown_sec} onChange={(v) => set({ cooldown_sec: v })} /></Field>
           </div>
           <div className="flex items-center justify-between"><span className="text-sm">Push notification (FCM)</span><Toggle checked={f.notify_push} onChange={(v) => set({ notify_push: v })} /></div>
           {rule && <div className="flex items-center justify-between"><span className="text-sm">Rule enabled</span><Toggle checked={f.enabled} onChange={(v) => set({ enabled: v })} /></div>}

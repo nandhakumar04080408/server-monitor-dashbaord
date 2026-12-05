@@ -15,7 +15,7 @@ WebSocket. Data is kept for **7 days**, and charts load in milliseconds even wit
 
 | Area | Features |
 |---|---|
-| **Groups & servers** | Create groups (Production, NAV, ADMaps…). Add a server with hostname/IP, port and username, plus a **password** or a **PEM key** (paste it or upload the file; passphrase supported). There is also a **This machine** mode that needs no SSH. **Test connection** checks login, sudo and the installed tools before you save. Edit, pause or delete servers at any time; their monitoring starts or stops instantly. |
+| **Groups & servers** | Create groups (Production, Staging, Web…). Add a server with hostname/IP, port and username, plus a **password** or a **PEM key** (paste it or upload the file; passphrase supported). There is also a **This machine** mode that needs no SSH. **Test connection** checks login, sudo and the installed tools before you save. Edit, pause or delete servers at any time; their monitoring starts or stops instantly. |
 | **Resources** | CPU (all cores), RAM (MemAvailable), real physical disks (loop/snap/tmpfs excluded), load, network in/out and uptime. Shown as line charts over 1h (moving live), 6h, 24h, 3d and 7d, with your alert limits drawn as dashed lines. |
 | **PM2** | PM2 apps of the **login user and of root (sudo)**, across every NVM/system node path. The probe never starts a PM2 daemon. Shows status, restarts, CPU, memory, uptime, exit code and cluster mode, plus a **performance chart** per app and **live `pm2 logs`** (out + error). |
 | **tmux** | **Every tmux socket** (root sees all users' sessions): session → window → pane, the foreground command and **every process on the pane's TTY** (CPU, memory, how long it has run). Detects background jobs, so an "idle shell" is truly idle. A **live screen view** shows the pane. |
@@ -70,7 +70,7 @@ WebSocket. Data is kept for **7 days**, and charts load in milliseconds even wit
 ```bash
 ./probe/omn-probe.sh --pretty            # readable snapshot: CPU/RAM/Disk, PM2 (user+sudo), tmux panes, failed units
 ./probe/omn-probe.sh --pretty --watch 5  # refresh every 5 s
-sudo ./probe/omn-probe.sh --pretty --user vmadmin   # include root PM2 / root tmux too
+sudo ./probe/omn-probe.sh --pretty --user <login-user>   # include root PM2 / root tmux too
 ```
 
 ## 4. Storage design (lightweight, 7 days, high volume)
@@ -129,7 +129,7 @@ http://localhost:5173.
 
 ### B. On the server with PM2 (recommended)
 ```bash
-cd /home/vmadmin/SERVICESRUNNING/server-monitor
+cd /path/to/server-monitor
 cp .env.example .env && nano .env     # ENCRYPTION_KEY, JWT_SECRET, ADMIN_PASSWORD → openssl rand -hex 32
 npm install && npm run build          # for a sub-path behind Apache: BASE_PATH=/server-monitor npm run build
 pm2 start ecosystem.config.cjs        # or: npm run pm2:start
@@ -144,7 +144,7 @@ not be duplicated. In production mode, startup refuses to begin if `ENCRYPTION_K
 
 ### C. On the server with tmux
 ```bash
-cd /home/vmadmin/SERVICESRUNNING/server-monitor
+cd /path/to/server-monitor
 npm install && npm run build
 tmux new -d -s server-monitor 'cd apps/api && NODE_ENV=production node dist/index.js 2>&1 | tee -a ../../logs/server-monitor.log'
 tmux attach -t server-monitor          # view (detach: Ctrl+B then D)
@@ -165,7 +165,7 @@ app is running. Back up `.env` as well: without `ENCRYPTION_KEY`, the stored pas
 ```bash
 node scripts/import-omn-config.mjs ../config.json http://127.0.0.1:8090 admin '<admin password>' ..
 ```
-This creates an "OMN" group with NE (local), NAV, ROUTES, ADMaps Production/Traffic, DEV, tracker, ETS and VRS,
+This creates an "OMN" group with this machine plus every server listed in config.json,
 using the PEM files next to config.json. Servers without a key or password are added as *paused*, so you can add
 credentials in the UI.
 
@@ -179,7 +179,7 @@ node apps/api/test/ssh-test-server.mjs 2222   # optional fake SSH server (user t
 
 ## 6. Server requirements
 * SSH access for the configured user. For sudo PM2, root tmux and protected logs, the user also needs sudo
-  (passwordless is recommended, e.g. `vmadmin ALL=(ALL) NOPASSWD: ALL` or a restricted command list).
+  (passwordless is recommended, e.g. `<user> ALL=(ALL) NOPASSWD: ALL` or a restricted command list).
 * bash, coreutils, `ps`, `df`. tmux, PM2 and systemd are each optional.
 * For OMN services: an access log with response time as the last field. Apache: `%D` (microseconds), as already
   configured for omn-analytics. Nginx: `$request_time`.

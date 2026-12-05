@@ -1,18 +1,18 @@
 /** /v1/users/123/orders?x=1 → /v1/users/:id/orders — groups requests per endpoint (ids and numbers collapsed).
  *  A segment that holds a digit and looks like an id (4+ characters, or with _ / -) is an id too:
- *  /gtfsroutes/api/routes/f11_66_1089_1785576/schedule → /gtfsroutes/api/routes/:id/schedule. Versions ("v2") stay. */
+ *  /transit/api/routes/a1_22_3045_9876543/schedule → /transit/api/routes/:id/schedule. Versions ("v2") stay. */
 const ID_SEG = /^(?!v\d+(\.\d+)?$)(?=[^/]*\d)[\w.~%@:+-]{4,}$|^(?!v\d+$)(?=[^/]*\d)[\w.~%@:+]*[_-][\w.~%@:+-]*$/i;
 export function normalizeEndpoint(path: string): string {
   const p = (String(path ?? "").split("?")[0] || "/")
     .replace(/\/[0-9a-f]{8}-[0-9a-f-]{27,}(?=\/|$)/gi, "/:id")
     .replace(/\/[0-9a-f]{16,}(?=\/|$)/gi, "/:id")
-    .replace(/\/-?\d+(\.\d+)?(?=\/|$)/g, "/:id");   // numbers are ids too: /routes/0001 and /routes/f11_66 → one endpoint
+    .replace(/\/-?\d+(\.\d+)?(?=\/|$)/g, "/:id");   // numbers are ids too: /routes/0001 and /routes/a1_22 → one endpoint
   // ":n" = the number placeholder of older versions: one placeholder only, so old and new names merge
   return p.split("/").map((seg) => (seg === ":n" || (seg && !seg.startsWith(":") && ID_SEG.test(seg)) ? ":id" : seg)).join("/").slice(0, 200);
 }
 
 /** Path group of a request: its first path segment, plus a version / "api" segment right after it.
- *  "/neapi/v2/search?x" → "/neapi/v2/" · "/getapi/offline/all" → "/getapi/" · "/" → "/" · "/favicon.ico" → "/favicon.ico" */
+ *  "/api/v2/search?x" → "/api/v2/" · "/search/offline/all" → "/search/" · "/" → "/" · "/favicon.ico" → "/favicon.ico" */
 export function endpointGroup(path: string): string {
   const segs = (String(path ?? "").split("?")[0] || "/").split("/").filter(Boolean);
   if (!segs.length) return "/";

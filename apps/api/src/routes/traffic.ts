@@ -100,7 +100,7 @@ const stamp = (ms: number, tzo: number, sep: string) => {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}${sep}${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
 };
 
-/** "virtualmazewebsite-access.log" / "virtualmazewebsiteerror.log" / "virtualmazewebsite.log" → "virtualmazewebsite" */
+/** "mysite-access.log" / "mysiteerror.log" / "mysite.log" → "mysite" */
 const logStem = (p: string) => (p.split("/").pop() ?? "").replace(/\.log(\.\d+)?$/, "").replace(/[-_.]?(access|error|err|ssl_access|ssl_error)$/i, "").toLowerCase();
 const QUIET_MS = 15 * 60000;
 

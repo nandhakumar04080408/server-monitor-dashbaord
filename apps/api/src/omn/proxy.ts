@@ -3,9 +3,9 @@
 export interface ProxyRoute {
   /** ServerName of the <VirtualHost> the route is in ("" = main server config) */
   vhost: string;
-  /** URL path as written in ProxyPass ("/neapi/v2/"), or the fixed start of a ProxyPassMatch regex ("/tiles/") */
+  /** URL path as written in ProxyPass ("/api/v1/"), or the fixed start of a ProxyPassMatch regex ("/tiles/") */
   path: string;
-  /** the API endpoint filter for it: "^/neapi/v2/" (ProxyPass) or the anchored ProxyPassMatch regex */
+  /** the API endpoint filter for it: "^/api/v1/" (ProxyPass) or the anchored ProxyPassMatch regex */
   path_regex: string;
   /** backend URL ("http://127.0.0.1:3001/") and its port */
   target: string;

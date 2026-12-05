@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import clsx from "clsx";
 import { X, CheckCircle2, AlertTriangle, XOctagon, WifiOff, HelpCircle, Loader2, Info } from "lucide-react";
 import type { Status } from "../lib/types";
@@ -155,4 +155,26 @@ export function Segmented<T extends string>({ value, onChange, options }: { valu
 }
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: ReactNode }) {
   return <label className="block"><span className="label">{label}</span>{children}{hint && <Hint>{hint}</Hint>}</label>;
+}
+
+/** A number typed as text: no spinner arrows, and it can be cleared with backspace while typing. Empty = null: the caller then
+ *  uses its default, shown as the placeholder ("e.g. 22") — nothing is forced into the field. A value outside min–max is
+ *  brought into range when the field is left. */
+export function NumberInput({ value, onChange, min, max, decimals = false, placeholder, className = "input" }: {
+  value: number | null | undefined; onChange: (v: number | null) => void; min?: number; max?: number; decimals?: boolean; placeholder?: string; className?: string;
+}) {
+  const [text, setText] = useState(value == null ? "" : String(value));
+  // follow a value set from outside (another control changed it), but never rewrite what is being typed ("5." stays "5.")
+  useEffect(() => setText((t) => ((t === "" || t === ".") ? value == null : Number(t) === value) ? t : value == null ? "" : String(value)), [value]);
+  const allowed = decimals ? /^\d*\.?\d*$/ : /^\d*$/;
+  return (
+    <input type="text" inputMode={decimals ? "decimal" : "numeric"} autoComplete="off" className={className} placeholder={placeholder} value={text}
+      onChange={(e) => { const t = e.target.value.trim(); if (!allowed.test(t)) return; setText(t); onChange(t === "" || t === "." ? null : Number(t)); }}
+      onBlur={() => {
+        if (value == null) { setText(""); return; }
+        const c = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, value));
+        if (c !== value) onChange(c);
+        setText(String(c));
+      }} />
+  );
 }

@@ -16,7 +16,7 @@
 #     ./omn-probe.sh --pretty --watch 5  # refresh every 5s
 #
 #  Machine mode (used by the dashboard):
-#     ./omn-probe.sh --interval 5 [--user vmadmin] [--no-pm2] [--no-tmux]
+#     ./omn-probe.sh --interval 5 [--user <login-user>] [--no-pm2] [--no-tmux]
 #                    [--no-systemd] [--units "nginx,apache2"]
 #                    [--capture "sock|session:win.pane,..."] [--capture-every 6]
 #                    [--once]
@@ -28,10 +28,11 @@
 #     @@NET          iface rx_bytes tx_bytes
 #     @@PM2 <space>  one JSON line: app array | {"down":true} | {"error":"…"}
 #     @@TMUX         owner socket session win winname pane pid dead deadstatus cmd tty attached path
-#     @@TTYPS <tty>  pid ppid stat cpu mem rss_kb etimes comm args
+#     @@TTYPS <tty>  pid ppid stat cpu mem rss_kb etimes comm args [cpu_seconds]
 #     @@CAPTURE <target>  base64 of last pane lines
 #     @@SVC          unit load active sub description
 #     @@SVCDETAIL    unit NRestarts MainPID ExecMainStatus MemoryCurrent ActiveEnterTimestampMonotonic
+#     @@PM2D         user pid  (every running PM2 God Daemon, any user — read from ps, no sudo needed)
 #     @@END
 # =============================================================================
 
@@ -45,6 +46,8 @@ TARGET_USER=""
 DO_PM2=true
 DO_TMUX=true
 DO_SYSTEMD=true
+# does ps know `times` (CPU seconds used so far, procps-ng)? then current CPU of tmux processes comes from its growth
+PS_TIMES=false; ps -o times= -p $$ >/dev/null 2>&1 && PS_TIMES=true
 UNITS=""
 CAPTURE=""
 CAPTURE_EVERY=6
@@ -223,8 +226,14 @@ emit_tmux() {
     echo "@@TTYPS $t"
     # comm (the short name) can contain spaces when a program renames itself ("npm start"), so only the full
     # command line is read and the short name is the base name of its first word
-    ps -t "${t#/dev/}" -o pid=,ppid=,stat=,%cpu=,%mem=,rss=,etimes=,args= 2>/dev/null \
-      | awk '{ a=""; for(i=8;i<=NF;i++) a=a (i>8?" ":"") $i; c=$8; sub(/.*\//, "", c); printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,c,a }'
+    # `times` = CPU seconds used so far: the dashboard takes current CPU from its growth (%cpu is the lifetime average)
+    if [[ "$PS_TIMES" == true ]]; then
+      ps -t "${t#/dev/}" -o pid=,ppid=,stat=,%cpu=,%mem=,rss=,etimes=,times=,args= 2>/dev/null \
+        | awk '{ a=""; for(i=9;i<=NF;i++) a=a (i>9?" ":"") $i; c=$9; sub(/.*\//, "", c); printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,c,a,$8 }'
+    else
+      ps -t "${t#/dev/}" -o pid=,ppid=,stat=,%cpu=,%mem=,rss=,etimes=,args= 2>/dev/null \
+        | awk '{ a=""; for(i=8;i<=NF;i++) a=a (i>8?" ":"") $i; c=$8; sub(/.*\//, "", c); printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1,$2,$3,$4,$5,$6,$7,c,a }'
+    fi
   done
   # Pane captures (only for monitored panes, only every N frames)
   if [[ -n "$CAPTURE" && $(( FRAME_NO % CAPTURE_EVERY )) -eq 0 ]]; then
@@ -263,12 +272,20 @@ emit_systemd() {
   fi
 }
 
+# Every running PM2 daemon and the user it runs as ("PM2 v5.3.0: God Daemon (/home/<user>/.pm2)"). A pm2-<user>.service unit is
+# often inactive although that user's PM2 runs fine (started by hand / resurrected outside systemd): this tells the two apart.
+emit_pm2_daemons() {
+  echo "@@PM2D"
+  ps -eo user:64=,pid=,args= 2>/dev/null | awk '/PM2 v[0-9.]+: God Daemon/ { printf "%s\t%s\n", $1, $2 }'
+}
+
 frame() {
   echo "@@FRAME $(date +%s) $HOST"
   emit_sys
   [[ "$DO_PM2" == true ]] && emit_pm2
   [[ "$DO_TMUX" == true ]] && emit_tmux
   [[ "$DO_SYSTEMD" == true ]] && emit_systemd
+  [[ "$DO_PM2" == true || "$DO_SYSTEMD" == true ]] && emit_pm2_daemons
   echo "@@END"
   FRAME_NO=$((FRAME_NO + 1))
 }
