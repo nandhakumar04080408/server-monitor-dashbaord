@@ -8,7 +8,7 @@ class MonitorManager {
   agents = new Map<number, ServerAgent>();
 
   async startAll() {
-    const rows = await q<ServerRow>("SELECT * FROM servers WHERE enabled ORDER BY id");
+    const rows = await q<ServerRow>("SELECT * FROM servers WHERE enabled AND NOT deleting ORDER BY id");
     for (const r of rows) await this.startOne(r);
   }
 

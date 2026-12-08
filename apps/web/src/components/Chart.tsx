@@ -59,6 +59,8 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
   const resetZoomRef = useRef(onResetZoom);
   resetZoomRef.current = onResetZoom;
   const extraRef = useRef(tooltipExtra);
+  /** the window of the data drawn (from the props): the axis goes back to it when a zoom asked for brings no new data */
+  const winRef = useRef<[number | undefined, number | undefined]>([undefined, undefined]);
   extraRef.current = tooltipExtra;
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const names = series.map((s) => s.name);
@@ -68,10 +70,18 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
   const seriesRef = useRef(visible);
   seriesRef.current = visible;
   const showLegend = legend ?? series.length > 1;
+  /** the time slot of a bar series (smallest gap between its points): a bar is drawn across [t, t + slot), not centred on t */
+  const barSlot = useMemo(() => {
+    let step = Infinity;
+    for (const s of series) if (s.type === "bar") for (let i = 1; i < s.data.length; i++) step = Math.min(step, Number(s.data[i][0]) - Number(s.data[i - 1][0]));
+    return Number.isFinite(step) && step > 0 ? step : 0;
+  }, [series]);
+  const slotRef = useRef(barSlot);
+  slotRef.current = barSlot;
 
   // fit the time axis to the data: when monitoring began after the start of the range, start just before the first value
   const fitMin = useMemo(() => {
-    if (xMin == null) return xMin;
+    if (xMin == null || series.some((s) => s.type === "bar")) return xMin;
     let first = Infinity, step = Infinity;
     for (const s of series) {
       for (let i = 0; i < s.data.length; i++) {
@@ -122,7 +132,8 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
     return {
       animation: false,
       grid: { left: 8, right: 16, top: 14, bottom: 8, containLabel: true },
-      // When onZoom is provided (server-side re-binning), handle Ctrl+wheel directly instead of ECharts dataZoom to avoid double-zoom feedback loops
+      // Ctrl + scroll zooms at once under the cursor. With onZoom the axis is moved here (onReady) and the window then fetched again
+      // with finer slots; ECharts' own zoom works within the data held, which for time-slot bars drifts away from the cursor.
       dataZoom: onZoom ? undefined : [{ type: "inside", xAxisIndex: 0, zoomOnMouseWheel: "ctrl", moveOnMouseWheel: false, moveOnMouseMove: false, filterMode: "none" }],
       // our own checkbox legend (below) decides what is drawn; ECharts' legend only carries the selection
       legend: { show: false, selected: Object.fromEntries(series.map((s) => [s.name, !hidden.has(s.name)])) },
@@ -133,7 +144,7 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         extraCssText: onPick ? "pointer-events:none" : undefined,
         formatter: (ps: any[]) => {
           if (!ps?.length) return "";
-          const tt = Number(ps[0].value[0]);
+          const tt = Number(ps[0].value[2] ?? ps[0].value[0]);   // a bar: its slot start
           const t = new Date(tt).toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
           const shown = stackTotal ? ps.filter((p) => Number(p.value[1]) > 0) : ps;
           const total = stackTotal ? ps.reduce((a, p) => a + (Number(p.value[1]) || 0), 0) : 0;
@@ -146,7 +157,8 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
       xAxis: { type: "time", min: fitMin, max: xMax, axisLine: { lineStyle: { color: grid } }, axisLabel: { color: axis, fontSize: 11, hideOverlap: true }, splitLine: { show: false } },
       yAxis: yAxisCfg,
       series: series.map((s, i) => ({
-        name: s.name, type: s.type ?? "line", stack: s.stack, data: s.data,
+        name: s.name, type: s.type ?? "line", stack: s.stack,
+        data: s.type === "bar" && barSlot ? s.data.map(([t, v]) => [Number(t) + barSlot / 2, v, Number(t)]) : s.data,
         // dots: a marker on every non-zero point (all points kept: no down-sampling, so no dot is dropped)
         showSymbol: !!dots || !!s.points, showAllSymbol: dots || s.points ? true : undefined, symbol: "circle",
         symbolSize: s.points ? (v: any) => (Array.isArray(v) && v[1] != null ? 9 : 0) : dots ? (v: any) => (Array.isArray(v) && Number(v[1]) > 0 ? 7 : 0) : 8,
@@ -165,8 +177,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
         } : undefined,
       })),
     };
-  }, [series, hidden, unit, yMax, yScale, intY, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, !!onZoom, dots, stackTotal, connect, marks]); // eslint-disable-line
+  }, [series, hidden, unit, yMax, yScale, intY, thresholds, valueFormat, dark, fitMin, xMax, !!onPick, !!onZoom, dots, stackTotal, connect, marks, barSlot]); // eslint-disable-line
 
+  winRef.current = [fitMin, xMax];
   // a click anywhere on the plot area picks the nearest data point (lines draw no symbols, so series clicks alone would miss)
   const onReady = useCallback((chart: any) => {
     // drag to choose a range: shaded while dragging, reported on release; a short click stays a point pick
@@ -209,8 +222,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
       const x = Array.isArray(raw) ? raw[0] : raw;
       if (x == null || !Number.isFinite(Number(x))) return;
       let best: number | null = null, dist = Infinity;
+      const at = Number(x) - slotRef.current / 2;   // bars span [t, t + slot): the slot start nearest to x - slot/2 is the bar under the cursor
       for (const s of seriesRef.current) for (const [t] of s.data) {
-        const d = Math.abs(Number(t) - x);
+        const d = Math.abs(Number(t) - at);
         if (d < dist) { dist = d; best = Number(t); }
       }
       if (best != null) {
@@ -224,23 +238,39 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
       }
     });
     let wheelTimer: ReturnType<typeof setTimeout> | null = null;
+    // the window the wheel steps not yet fetched ask for: quick steps add up from it
+    let pending: [number, number] | null = null;
     chart.getZr().on("mousewheel", (e: any) => {
       if (!zoomRef.current || !e.event?.ctrlKey) return;
       e.event.preventDefault();
-      const ext = chart.getModel?.()?.getComponent?.("xAxis", 0)?.axis?.scale?.getExtent?.();
+      const ext = pending ?? chart.getModel?.()?.getComponent?.("xAxis", 0)?.axis?.scale?.getExtent?.();
       if (!Array.isArray(ext) || !Number.isFinite(ext[0]) || !Number.isFinite(ext[1]) || ext[1] <= ext[0]) return;
-      const curFrom = ext[0], curTo = ext[1], span = curTo - curFrom;
-      const raw = chart.convertFromPixel({ gridIndex: 0 }, [e.offsetX, e.offsetY]);
-      const anchor = Array.isArray(raw) && Number.isFinite(Number(raw[0])) ? Number(raw[0]) : (curFrom + curTo) / 2;
-      const ratio = Math.max(0, Math.min(1, (anchor - curFrom) / span));
+      const [curFrom, curTo] = ext, span = curTo - curFrom;
+      const g = chart.getModel().getComponent("grid")?.coordinateSystem?.getRect?.();
+      // the time under the cursor stays under the cursor
+      const ratio = g ? Math.max(0, Math.min(1, (e.offsetX - g.x) / g.width)) : 0.5;
+      const anchor = curFrom + span * ratio;
       const zoomIn = (e.wheelDelta ?? -e.event.deltaY) > 0;
-      const nextSpan = zoomIn ? Math.max(5 * 60_000, span * 0.65) : Math.min(7 * 86400_000, span * 1.5);
-      const nextFrom = Math.round(anchor - nextSpan * ratio);
-      const nextTo = Math.round(nextFrom + nextSpan);
+      const nextSpan = zoomIn ? Math.max(5 * 60_000, span * 0.8) : Math.min(7 * 86400_000, span * 1.25);
+      let from = anchor - nextSpan * ratio, to = from + nextSpan;
+      const now = Date.now();
+      // the chart reaches now and the cursor is in its right part: the window stays pinned to now (a live view stays live)
+      if (curTo >= now - Math.max(60_000, span * 0.02) && ratio >= 0.85) { to = now; from = now - nextSpan; }
+      if (to > now) { from -= to - now; to = now; }   // nothing to show after now
+      pending = [from, to];
+      chart.setOption({ xAxis: { min: from, max: to } });   // at once, with the data loaded; finer slots follow
       if (wheelTimer) clearTimeout(wheelTimer);
-      wheelTimer = setTimeout(() => zoomRef.current?.(nextFrom, nextTo), 120);
+      wheelTimer = setTimeout(() => {
+        const w = pending!; pending = null;
+        const drawn = winRef.current;
+        zoomRef.current?.(Math.round(w[0]), Math.round(w[1]));
+        // e.g. zoomed out to the whole range again, which is already loaded: nothing new comes, so the axis returns to the data
+        setTimeout(() => { if (!pending && winRef.current[0] === drawn[0] && winRef.current[1] === drawn[1]) chart.setOption({ xAxis: { min: drawn[0], max: drawn[1] } }); }, 1500);
+      }, 350);
     });
     chart.getZr().on("dblclick", () => {
+      if (wheelTimer) clearTimeout(wheelTimer);
+      pending = null;
       if (!zoomRef.current) chart.dispatchAction({ type: "dataZoom", start: 0, end: 100 });
       resetZoomRef.current?.();
     });
@@ -269,7 +299,9 @@ export const TimeChart = memo(function TimeChart({ series, height = 240, unit = 
           {hidden.size > 0 && <button type="button" onClick={() => setHidden(new Set())} className="text-accent hover:underline">Show all</button>}
         </div>
       )}
-      <ReactEChartsCore echarts={echarts} option={option} style={{ height }} lazyUpdate onChartReady={onReady} />
+      {/* series and axes are replaced on every update, not merged: a series that went away (e.g. "Empty 200") or an axis bound
+          that is no longer set must not stay drawn from the previous data */}
+      <ReactEChartsCore echarts={echarts} option={option} style={{ height }} lazyUpdate replaceMerge={["series", "xAxis", "yAxis"]} onChartReady={onReady} />
     </div>
   );
 });

@@ -1,26 +1,46 @@
 import { q, one, run } from "../db/index.js";
 import { shQuote } from "../ssh/transport.js";
-import { parseApacheProxyRoutes } from "./proxy.js";
+import { parseApacheProxyRoutes, hostOf, isLoopback } from "./proxy.js";
 import { tailers, parseAccessLine } from "./tailer.js";
 
 type ExecFn = (cmd: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; code: number | null }>;
+type Owner = { id: number; name: string };
 
 const CATCH_ALL = new Set(["^/", "^/.*", "^/(.*)$", "^/(.*)"]);
 
 /**
+ * What each monitored server is known by (its host as added, hostnames, IP addresses) and which PM2 app / tmux pane
+ * owns each of its listening ports. Filled by each server's own sync; used to follow a ProxyPass to a private IP
+ * (Apache on one server, the app on another) to the process that serves it.
+ */
+const known = new Map<number, { names: Set<string>; ports: Map<number, Owner> }>();
+const execs = new Map<number, ExecFn>();
+/** web servers with a ProxyPass to an address no monitored server has reported yet: looked at again when another server syncs */
+const waiting = new Set<number>();
+
+/** the other monitored server that has this name / address */
+function serverWithName(host: string, except: number): number | null {
+  for (const [id, k] of known) if (id !== except && k.names.has(host)) return id;
+  return null;
+}
+
+/**
  * Automatically discover Apache reverse-proxy routes for all running PM2 / tmux processes on a server,
  * connect them to their CustomLog (or default Apache access log), and start tailing them in TailerManager.
+ * A ProxyPass to another monitored server's private address (not 127.0.0.1) is mapped to the PM2 app / tmux pane
+ * that listens on that port there.
  */
-export async function syncServerProxies(serverId: number, exec: ExecFn): Promise<number> {
+export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = false): Promise<number> {
+  execs.set(serverId, exec);
   const procs = q<{ id: number; kind: string; display_name: string; state: string }>(
     "SELECT id, kind, display_name, state FROM processes WHERE server_id=$1 AND kind IN ('pm2','tmux') AND status='running'",
     [serverId],
   );
-  if (!procs.length) return 0;
 
   const command = [
     "printf '@@LISTEN\\n'; if command -v ss >/dev/null 2>&1; then ss -ltnpH 2>&1; else echo '@@NO_SS'; fi",
     "printf '\\n@@PROCS\\n'; ps -eo pid=,ppid= 2>/dev/null",
+    "printf '\\n@@NAMES\\n'; hostname 2>/dev/null; hostname -f 2>/dev/null; hostname -I 2>/dev/null | tr ' ' '\\n'",
     "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|CustomLog[[:space:]]|ErrorLog[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true",
     "printf '\\n@@DEFAULT_LOGS\\n'; ls -1t /var/log/apache2/*access*.log /var/log/httpd/*access* 2>/dev/null | head -n 5 || true",
   ].join("; ");
@@ -29,7 +49,7 @@ export async function syncServerProxies(serverId: number, exec: ExecFn): Promise
   const sections = new Map<string, string[]>();
   let section = "";
   for (const line of res.stdout.split("\n")) {
-    const marker = line.match(/^@@(LISTEN|PROCS|APACHE|DEFAULT_LOGS|NO_SS)$/);
+    const marker = line.match(/^@@(LISTEN|PROCS|NAMES|APACHE|DEFAULT_LOGS|NO_SS)$/);
     if (marker) { section = marker[1]; sections.set(section, []); continue; }
     if (section) sections.get(section)!.push(line);
   }
@@ -44,11 +64,12 @@ export async function syncServerProxies(serverId: number, exec: ExecFn): Promise
   const listenLines = sections.get("LISTEN") ?? [];
   const apacheLines = sections.get("APACHE") ?? [];
   const defaultLog = (sections.get("DEFAULT_LOGS") ?? []).map((s) => s.trim()).find((s) => s.startsWith("/")) ?? "";
+  const host = one<{ host: string }>("SELECT host FROM servers WHERE id=$1", [serverId])?.host ?? "";
+  const ownNames = new Set([host, ...(sections.get("NAMES") ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean));
 
-  type Candidate = { procId: number; procName: string; vhost: string; path: string; path_regex: string; logPath: string; extraLogs: { path: string; type: "error" | "app" }[] };
-  const candidates: Candidate[] = [];
-  const uniqueLogs = new Set<string>();
-
+  // the ports each running PM2 app / tmux pane listens on
+  const portOwner = new Map<number, Owner>();
+  const procPorts: { proc: (typeof procs)[number]; state: any; ports: Set<number> }[] = [];
   for (const proc of procs) {
     const state = typeof proc.state === "string" ? JSON.parse(proc.state || "{}") : (proc.state ?? {});
     const roots = new Set<number>();
@@ -72,21 +93,56 @@ export async function syncServerProxies(serverId: number, exec: ExecFn): Promise
       const port = Number(local?.slice(local.lastIndexOf(":") + 1));
       if (port > 0 && [...line.matchAll(/pid=(\d+)/g)].some((m) => roots.has(Number(m[1])))) ports.add(port);
     }
-    if (!ports.size) continue;
+    for (const p of ports) portOwner.set(p, { id: proc.id, name: proc.display_name });
+    if (ports.size) procPorts.push({ proc, state, ports });
+  }
+  const before = known.get(serverId);
+  known.set(serverId, { names: ownNames, ports: portOwner });
 
-    const routes = parseApacheProxyRoutes(apacheLines, ports);
+  type Candidate = { procId: number; procName: string; vhost: string; path: string; path_regex: string; logPath: string; extraLogs: { path: string; type: "error" | "app" }[] };
+  const candidates: Candidate[] = [];
+  const uniqueLogs = new Set<string>();
+  const add = (r: ReturnType<typeof parseApacheProxyRoutes>[number], owner: Owner, pm2Logs: { path: string; type: "error" | "app" }[]) => {
+    const logPath = r.access_log || defaultLog;
+    if (!logPath) return;
+    uniqueLogs.add(logPath);
+    const extraLogs = [...pm2Logs];
+    if (r.error_log && !extraLogs.some((x) => x.path === r.error_log)) extraLogs.push({ path: r.error_log, type: "error" });
+    candidates.push({ procId: owner.id, procName: owner.name, vhost: r.vhost, path: r.path, path_regex: r.path_regex, logPath, extraLogs });
+  };
+  /** a backend on another monitored server: the target names it, not this machine */
+  const elsewhere = (h: string) => !isLoopback(h) && !ownNames.has(h) && serverWithName(h, serverId) != null;
+
+  // apps on this server
+  for (const { proc, state, ports } of procPorts) {
     const pm2Logs: { path: string; type: "error" | "app" }[] = [];
     if (proc.kind === "pm2") {
       if (typeof state.err_log === "string" && state.err_log.startsWith("/")) pm2Logs.push({ path: state.err_log, type: "error" });
       if (typeof state.out_log === "string" && state.out_log.startsWith("/")) pm2Logs.push({ path: state.out_log, type: "app" });
     }
-    for (const r of routes) {
-      const logPath = r.access_log || defaultLog;
-      if (!logPath) continue;
-      uniqueLogs.add(logPath);
-      const extraLogs: { path: string; type: "error" | "app" }[] = [...pm2Logs];
-      if (r.error_log && !extraLogs.some((x) => x.path === r.error_log)) extraLogs.push({ path: r.error_log, type: "error" });
-      candidates.push({ procId: proc.id, procName: proc.display_name, vhost: r.vhost, path: r.path, path_regex: r.path_regex, logPath, extraLogs });
+    for (const r of parseApacheProxyRoutes(apacheLines, ports)) if (!elsewhere(hostOf(r.target))) add(r, { id: proc.id, name: proc.display_name }, pm2Logs);
+  }
+
+  // apps on another server: ProxyPass http://<its private address>:<port>/ → the PM2 app / tmux pane listening there
+  // (only Apache's logs are read here: the app's own PM2 logs are on the other server)
+  let unresolved = false;
+  for (const r of parseApacheProxyRoutes(apacheLines, null)) {
+    const h = hostOf(r.target);
+    if (isLoopback(h) || ownNames.has(h)) continue;
+    const other = serverWithName(h, serverId);
+    if (other == null) { unresolved = true; continue; }
+    const owner = known.get(other)!.ports.get(r.port);
+    if (owner) add(r, owner, []);
+  }
+  if (unresolved) waiting.add(serverId); else waiting.delete(serverId);
+
+  // this server's addresses or ports are new: web servers that proxy to it can be mapped now
+  const changedHere = !before || [...ownNames].some((n) => !before.names.has(n)) || [...portOwner].some(([p, o]) => before.ports.get(p)?.id !== o.id);
+  if (!rerun && changedHere) {
+    for (const id of [...waiting]) {
+      if (id === serverId) continue;
+      const ex = execs.get(id);
+      if (ex) void syncServerProxies(id, ex, true).catch((e) => console.error(`auto-proxy sync of server ${id}`, e));
     }
   }
 
@@ -119,7 +175,8 @@ export async function syncServerProxies(serverId: number, exec: ExecFn): Promise
       [serverId, c.path_regex, apiVhost],
     );
     if (existing) {
-      if (existing.process_id == null) {
+      // an API added by hand keeps the process chosen for it; one found here follows the proxy (the backend may have moved)
+      if (existing.process_id == null || (existing.kind === "auto_proxy" && existing.process_id !== c.procId)) {
         run("UPDATE omn_services SET process_id=$1 WHERE id=$2", [c.procId, existing.id]);
         updated = true;
       }

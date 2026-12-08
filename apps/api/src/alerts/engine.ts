@@ -1,6 +1,7 @@
 import { q, one } from "../db/index.js";
 import { hub } from "../realtime.js";
 import { sendPush } from "../notify/fcm.js";
+import { sendEmail } from "../notify/email.js";
 
 export interface Rule {
   id: number; name: string; scope_type: string; scope_id: number | null; metric: string; operator: string;
@@ -91,6 +92,9 @@ export async function raise(a: RaiseInput): Promise<number> {
     lastPushed.set(a.fingerprint, Date.now());
     sendPush({ title: a.title, body: a.message, severity: a.severity, data: { alert_id: String(id), category: a.category } }, id)
       .catch(() => { /* errors are recorded per subscriber */ });
+    // the same alert by email, to the recipients on the Notifications page (same cooldown and severity choice as push)
+    sendEmail({ title: a.title, body: a.message, severity: a.severity, category: a.category, alertId: id })
+      .catch(() => { /* errors are recorded per recipient */ });
   }
   return id;
 }

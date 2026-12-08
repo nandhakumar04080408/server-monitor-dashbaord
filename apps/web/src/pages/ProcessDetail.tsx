@@ -42,8 +42,9 @@ export default function ProcessDetail() {
   const scrollStateRef = useRef<{ atBottom: boolean; scrollTop: number }>({ atBottom: true, scrollTop: 0 });
 
   const { data: failedSum } = useQuery<any>({
-    queryKey: ["server-failed-summary", serverId, range],
-    queryFn: () => api(`/api/servers/${serverId}/failed-summary?range=${range}`),
+    // this process's APIs only, also when they are logged on another server (Apache there, the app here)
+    queryKey: ["server-failed-summary", serverId, range, procId],
+    queryFn: () => api(`/api/servers/${serverId}/failed-summary?range=${range}&processId=${procId}`),
     refetchInterval: 30000,
     enabled: serverId > 0,
   });
@@ -363,19 +364,21 @@ function MappedApiGraphs({
   onPick: (t: number, bin: number, label: string, status?: string) => void;
   onRange: (from: number, to: number, label: string, status?: string) => void;
 }) {
-  const [zoomWin, setZoomWin] = useState<{ from: number; to: number } | null>(null);
+  // live: the zoom reached "now" — it keeps its width and moves with the clock on every refresh
+  const [zoomWin, setZoomWin] = useState<{ from: number; to: number; live: boolean } | null>(null);
   useEffect(() => { setZoomWin(null); }, [range]);
   const RANGE_MS: Record<Range, number> = { "1h": 3600_000, "6h": 6 * 3600_000, "24h": 86400_000, "3d": 3 * 86400_000, "7d": 7 * 86400_000 };
   const handleZoom = (f: number, t: number) => {
     if (t - f >= RANGE_MS[range] * 0.95) setZoomWin(null);
-    else setZoomWin({ from: f, to: t });
+    else { const now = Date.now(); setZoomWin({ from: f, to: Math.min(t, now), live: t >= now - Math.max(60_000, (t - f) * 0.05) }); }
   };
 
-  const qs = zoomWin ? `from=${zoomWin.from}&to=${zoomWin.to}` : `range=${range}`;
+  const key = zoomWin ? (zoomWin.live ? `live=${zoomWin.to - zoomWin.from}` : `from=${zoomWin.from}&to=${zoomWin.to}`) : `range=${range}`;
+  const qs = () => !zoomWin ? `range=${range}` : zoomWin.live ? `from=${Date.now() - (zoomWin.to - zoomWin.from)}&to=${Date.now()}` : `from=${zoomWin.from}&to=${zoomWin.to}`;
   const { data, isLoading } = useQuery<any>({
-    queryKey: ["omn-stats", svc.id, qs],
-    queryFn: () => api(`/api/omn-services/${svc.id}/stats?${qs}`),
-    refetchInterval: zoomWin ? false : 30000,
+    queryKey: ["omn-stats", svc.id, key],
+    queryFn: () => api(`/api/omn-services/${svc.id}/stats?${qs()}`),
+    refetchInterval: 30000,
     placeholderData: keepPreviousData,
   });
 

@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { ZodError } from "zod";
 import { config } from "./config.js";
 import { migrate, one, db, retention, dbStats } from "./db/index.js";
+import { resumePurges } from "./db/purge.js";
 import { manager } from "./monitor/manager.js";
 import { tailers, tailSpec, maskSecrets, logFilesOf, apiMatcher, parseAccessLine } from "./omn/tailer.js";
 import { loadRules, housekeeping } from "./alerts/engine.js";
@@ -129,6 +130,7 @@ if (existsSync(config.webDist)) {
 
 // ---------------- boot ----------------
 migrate((m) => app.log.info(m));
+resumePurges((m) => app.log.warn(m));
 await loadRules();
 await app.listen({ port: config.port, host: config.host });
 await manager.startAll();

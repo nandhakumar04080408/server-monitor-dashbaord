@@ -179,7 +179,7 @@ class TailerManager {
 
   /** `skip`: APIs the caller reads back itself (reload). */
   async startAll(skip: Set<number> = new Set()) {
-    const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND server_id IS NOT NULL");
+    const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND NOT deleting AND server_id IS NOT NULL AND server_id NOT IN (SELECT id FROM servers WHERE deleting)");
     // Once after start-up, before any tail runs, each API's stored data is checked: data that does not add up (left by an
     // older version, or a read-back cut short) is deleted and collected again from the API's whole log history.
     const plan: number[] = [];
@@ -385,6 +385,7 @@ class TailerManager {
       this.fails.push(...out);
       mergeClients(this.clients, clients);
       tx(() => {
+        if (!one("SELECT 1 AS x FROM log_sources l JOIN servers s ON s.id=l.server_id WHERE l.id=$1 AND NOT s.deleting", [logId])) return;   // its server was deleted while the log was read
         for (const [k, g] of groups) {
           const [, minute] = k.split("|").map(Number), grp = k.split("|").slice(2).join("|");
           run(`INSERT INTO access_group_stats(log_id, bucket, grp, total, ok, err_4xx, err_5xx, lat_max, lat_sum, lat_n) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -560,6 +561,11 @@ class TailerManager {
   flushNow() { return this.flush(); }
 
   private async flush() {
+    // an API or a server can be deleted while its numbers wait here: those are dropped, never written (foreign keys)
+    const seen = new Map<string, boolean>();
+    const memo = (k: string, f: () => boolean) => { let v = seen.get(k); if (v === undefined) { v = f(); seen.set(k, v); } return v; };
+    const logAlive = (id: number) => memo(`l${id}`, () => !!one("SELECT 1 AS x FROM log_sources l JOIN servers s ON s.id=l.server_id WHERE l.id=$1 AND NOT s.deleting", [id]));
+    const svcAlive = (id: number) => memo(`s${id}`, () => !!one("SELECT 1 AS x FROM omn_services WHERE id=$1 AND NOT deleting", [id]));
     const nowMin = Math.floor(Date.now() / 60000) * 60;
     const svcInfo = new Map<number, Svc>();
     for (const t of this.tails.values()) for (const c of t.services) svcInfo.set(c.svc.id, c.svc);
@@ -572,7 +578,7 @@ class TailerManager {
     tx(() => {
       for (const [k, b] of this.buckets) {
         const sid = Number(k.split("|")[0]), minute = Number(k.split("|")[1]);
-        if (!one("SELECT 1 AS x FROM omn_services WHERE id=$1", [sid])) { this.buckets.delete(k); continue; }   // API deleted meanwhile
+        if (!svcAlive(sid)) { this.buckets.delete(k); continue; }   // API deleted meanwhile
         const sorted = [...b.lat].sort((a, c) => a - c);
         const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
         const avg = b.latN ? b.latSum / b.latN : null;
@@ -587,6 +593,7 @@ class TailerManager {
       for (const [k, b] of this.logBuckets) {
         const [logId, minute] = k.split("|").map(Number);
         const vhost = k.split("|").slice(2).join("|");
+        if (!logAlive(logId)) { this.logBuckets.delete(k); continue; }   // its server was deleted meanwhile
         run(`INSERT INTO access_log_stats(log_id, bucket, vhost, total, ok, err_4xx, err_5xx) VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT(log_id, bucket, vhost) DO UPDATE SET total=excluded.total, ok=excluded.ok, err_4xx=excluded.err_4xx, err_5xx=excluded.err_5xx`,
           [logId, minute, vhost, b.total, b.ok, b.e4, b.e5]);
@@ -595,6 +602,7 @@ class TailerManager {
       for (const [k, b] of this.groupBuckets) {
         const [logId, minute] = k.split("|").map(Number);
         const grp = k.split("|").slice(2).join("|");
+        if (!logAlive(logId)) { this.groupBuckets.delete(k); continue; }
         run(`INSERT INTO access_group_stats(log_id, bucket, grp, total, ok, err_4xx, err_5xx, lat_max, lat_sum, lat_n) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
              ON CONFLICT(log_id, bucket, grp) DO UPDATE SET total=excluded.total, ok=excluded.ok, err_4xx=excluded.err_4xx, err_5xx=excluded.err_5xx,
                lat_max=excluded.lat_max, lat_sum=excluded.lat_sum, lat_n=excluded.lat_n`,
@@ -603,7 +611,7 @@ class TailerManager {
       }
       for (const k of [...this.logKept.keys()]) if (Number(k.split("|")[1]) < nowMin - 120) this.logKept.delete(k);
       for (const r of reqs) {
-        if (!one("SELECT 1 AS x FROM omn_services WHERE id=$1", [r.sid])) continue;
+        if (!svcAlive(r.sid)) continue;
         const epId = this.epId(r.sid, r.endpoint);
         run(`INSERT OR IGNORE INTO api_requests(service_id, ts, seq, status, method, ep_id, path, client_ip, vhost, duration_ms, bytes, tzo, log_id)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
@@ -614,7 +622,7 @@ class TailerManager {
       for (const [k, c] of this.clients) {
         const [sid, logId, hour] = k.split("|").map(Number), ip = k.split("|").slice(3).join("|");
         const d = { total: c.total - c.ft, ok: c.ok - c.fok, e4: c.e4 - c.f4, e5: c.e5 - c.f5 };
-        if (d.total > 0 && (sid === 0 || one("SELECT 1 AS x FROM omn_services WHERE id=$1", [sid]))) {
+        if (d.total > 0 && (sid === 0 ? logAlive(logId) : svcAlive(sid))) {
           run(`INSERT INTO client_stats(service_id, log_id, hour, ip, total, ok, err_4xx, err_5xx, paths, first_ts, last_ts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
                ON CONFLICT(service_id, log_id, hour, ip) DO UPDATE SET total=total+excluded.total, ok=ok+excluded.ok, err_4xx=err_4xx+excluded.err_4xx,
                  err_5xx=err_5xx+excluded.err_5xx, paths=max(paths, excluded.paths), first_ts=min(first_ts, excluded.first_ts), last_ts=max(last_ts, excluded.last_ts)`,
@@ -623,7 +631,7 @@ class TailerManager {
         }
         if (hour < nowHour) this.clients.delete(k);
       }
-      for (const f of fails)
+      for (const f of fails) if (logAlive(f.logId))
         run(`INSERT OR IGNORE INTO access_failures(log_id, ts, seq, status, method, path, vhost, client_ip, bytes, tzo) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [f.logId, f.ts, (seq = (seq + 1) % 1_000_000_000), f.status, methodCode(f.method), f.path, f.vhost || null, f.ip, f.bytes, f.tzo]);
     });

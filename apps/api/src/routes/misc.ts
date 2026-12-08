@@ -1,12 +1,14 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
-import { q, one, nowS, dbStats } from "../db/index.js";
+import { q, one, run, nowS, dbStats } from "../db/index.js";
+import { purgeInBackground } from "../db/purge.js";
 import { encrypt } from "../crypto.js";
 import { tailers, logFilesOf, maskSecrets, apiMatcher, parseAccessLine } from "../omn/tailer.js";
 import { loadRules, ACTIVE, SHOWN } from "../alerts/engine.js";
 import { config } from "../config.js";
 import { sendPush, getServiceAccount } from "../notify/fcm.js";
+import { sendEmail, smtpPublic, saveSmtp } from "../notify/email.js";
 import { manager } from "../monitor/manager.js";
 import { hub } from "../realtime.js";
 import { windowOf, fillSeries, barBin, lineBin } from "./range.js";
@@ -198,10 +200,10 @@ export async function miscRoutes(app: FastifyInstance) {
 
   // ---------------- overview ----------------
   app.get("/api/overview", async () => {
-    const groups = await q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id) AS server_count FROM server_groups g ORDER BY sort_order, name`);
+    const groups = await q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id AND NOT s.deleting) AS server_count FROM server_groups g ORDER BY sort_order, name`);
     const servers = await q(`SELECT s.id, s.group_id, s.name, s.host, s.status, s.last_seen, s.last_error, s.enabled, s.info,
         (SELECT count(*) FROM alerts a WHERE a.server_id = s.id AND a.status IN ${SHOWN}) AS active_alerts
-      FROM servers s ORDER BY s.sort_order, s.name`);
+      FROM servers s WHERE NOT s.deleting ORDER BY s.sort_order, s.name`);
     const alertCounts = await q<{ category: string; severity: string; n: number }>(
       `SELECT category, severity, count(*) AS n FROM alerts WHERE status IN ${SHOWN} GROUP BY 1,2`);
     const withLive = servers.map((s: any) => ({ ...s, live: manager.get(s.id)?.live ?? null }));
@@ -217,7 +219,7 @@ export async function miscRoutes(app: FastifyInstance) {
 
   // ---------------- products (groups of APIs) ----------------
   app.get("/api/products", async () =>
-    q(`SELECT p.*, (SELECT count(*) FROM omn_services o WHERE o.product_id=p.id) AS api_count FROM products p ORDER BY sort_order, name`));
+    q(`SELECT p.*, (SELECT count(*) FROM omn_services o WHERE o.product_id=p.id AND NOT o.deleting) AS api_count FROM products p ORDER BY sort_order, name`));
   app.post("/api/products", { preHandler: app.adminOnly }, async (req) => {
     const b = productBody.parse(req.body);
     return one("INSERT INTO products(name, description, color, sort_order) VALUES ($1,$2,$3,$4) RETURNING *", [b.name, b.description, b.color, b.sort_order]);
@@ -240,7 +242,7 @@ export async function miscRoutes(app: FastifyInstance) {
          (SELECT count(*) FROM omn_services x WHERE x.server_id = o.server_id AND x.id <> o.id AND x.log_path = o.log_path) AS shares_log
        FROM omn_services o LEFT JOIN servers s ON s.id=o.server_id LEFT JOIN products pr ON pr.id=o.product_id
        LEFT JOIN processes p ON p.id=o.process_id LEFT JOIN servers ps ON ps.id=p.server_id
-       ${includeAuto ? "" : "WHERE o.kind <> 'auto_proxy'"}
+       WHERE NOT o.deleting ${includeAuto ? "" : "AND o.kind <> 'auto_proxy'"}
        ORDER BY pr.sort_order, pr.name, o.sort_order, o.name`);
   });
   const saveSvc = async (id: number | null, raw: unknown) => {
@@ -261,7 +263,13 @@ export async function miscRoutes(app: FastifyInstance) {
     const reset = !old || old.server_id !== b.server_id || changedLogs || old.path_regex !== b.path_regex
       || (old.exclude_regex ?? "") !== b.exclude_regex || (old.vhost ?? "") !== b.vhost.trim().toLowerCase() || old.latency_unit !== b.latency_unit || old.empty_200_bytes !== b.empty_200_bytes;
     const id2 = (r as any)?.id;
+    // an API found automatically (Apache proxy discovery, hidden from API Visualization) for the same route is replaced by this one:
+    // it would count the same requests a second time
+    const autos = id2 ? q<{ id: number }>(`SELECT id FROM omn_services WHERE kind = 'auto_proxy' AND id <> $1 AND server_id = $2
+      AND path_regex = $3 AND vhost = $4 AND NOT deleting`, [id2, b.server_id, (r as any).path_regex, (r as any).vhost ?? ""]) : [];
+    for (const a of autos) run("UPDATE omn_services SET deleting=1, enabled=0 WHERE id=$1", [a.id]);
     await tailers.reload(reset && id2 ? [id2] : []);
+    for (const a of autos) void purgeInBackground("omn_services", a.id, (m) => app.log.warn(m));
     return { ...(r as any), data_reset: !!old && reset };
   };
   app.post("/api/omn-services", { preHandler: app.adminOnly }, async (req) => saveSvc(null, req.body));
@@ -283,8 +291,11 @@ export async function miscRoutes(app: FastifyInstance) {
     return { ok: true, at: Date.now() };
   });
   app.delete<{ Params: { id: string } }>("/api/omn-services/:id", { preHandler: app.adminOnly }, async (req) => {
-    await q("DELETE FROM omn_services WHERE id=$1", [Number(req.params.id)]);
+    // gone from the dashboard at once; its stored requests are removed in the background (db/purge.ts)
+    const id = Number(req.params.id);
+    run("UPDATE omn_services SET deleting=1, enabled=0 WHERE id=$1", [id]);
     await tailers.reload();
+    void purgeInBackground("omn_services", id, (m) => app.log.warn(m));
     return { ok: true };
   });
 
@@ -302,7 +313,7 @@ export async function miscRoutes(app: FastifyInstance) {
         max(a.bucket) AS last_bucket
       FROM omn_services o LEFT JOIN servers s ON s.id = o.server_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket > $2
-      WHERE o.kind <> 'auto_proxy'
+      WHERE o.kind <> 'auto_proxy' AND NOT o.deleting
       GROUP BY o.id ORDER BY o.sort_order, o.name`, [since15, now - 1800]);
     const spark = q<{ service_id: number; total: number }>(`
       SELECT service_id, (bucket / 300) * 300 AS t, sum(total) AS total FROM api_stats
@@ -525,7 +536,7 @@ export async function miscRoutes(app: FastifyInstance) {
         AND ($2 IS NULL OR a.category=$2) AND ($3 IS NULL OR a.server_id=$3) AND ($4 IS NULL OR a.process_id=$4) AND ($5 IS NULL OR a.service_id=$5) AND ($6 IS NULL OR a.severity=$6)`;
     const args = [st, req.query.category ?? null, req.query.serverId ? Number(req.query.serverId) : null, req.query.processId ? Number(req.query.processId) : null,
       req.query.serviceId ? Number(req.query.serviceId) : null, req.query.severity ?? null];
-    const sel = `SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name
+    const sel = `SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, p.server_id AS process_server_id, o.name AS service_name, r.name AS rule_name
               FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN omn_services o ON o.id=a.service_id LEFT JOIN processes p ON p.id=COALESCE(a.process_id, o.process_id)
               LEFT JOIN alert_rules r ON r.id=a.rule_id ${where}
               ORDER BY (a.status='open') DESC, (a.status='acknowledged') DESC, a.updated_at DESC`;
@@ -545,7 +556,7 @@ export async function miscRoutes(app: FastifyInstance) {
     };
   });
   app.get<{ Params: { id: string } }>("/api/alerts/:id", async (req) =>
-    one(`SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, o.name AS service_name, r.name AS rule_name, r.description AS rule_description
+    one(`SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, p.server_id AS process_server_id, o.name AS service_name, r.name AS rule_name, r.description AS rule_description
          FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN omn_services o ON o.id=a.service_id LEFT JOIN processes p ON p.id=COALESCE(a.process_id, o.process_id)
          LEFT JOIN alert_rules r ON r.id=a.rule_id WHERE a.id=$1`, [Number(req.params.id)]));
   const transition = (sql: string) => async (req: any) => {
@@ -642,5 +653,42 @@ export async function miscRoutes(app: FastifyInstance) {
     q(`INSERT INTO settings(key, json) VALUES ('fcm_service_account', $1) ON CONFLICT(key) DO UPDATE SET json=excluded.json`,
       [JSON.stringify({ enc: encrypt(b.service_account_json) })]);
     return { configured: true, project_id: sa.project_id };
+  });
+
+  // ---------------- email alerts ----------------
+  const sev = z.enum(["info", "warning", "critical"]);
+  app.get("/api/settings/email", { preHandler: app.adminOnly }, async () => smtpPublic());
+  app.put("/api/settings/email", { preHandler: app.adminOnly }, async (req) => {
+    const b = z.object({
+      host: z.string().trim().min(1).max(200), port: z.number().int().min(1).max(65535),
+      user: z.string().trim().max(200).default(""), password: z.string().max(500).optional(),
+      from: z.string().trim().max(200).default(""), dashboard_url: z.string().trim().max(300).default(""),
+    }).parse(req.body);
+    if (b.dashboard_url && !/^https?:\/\//i.test(b.dashboard_url)) throw Object.assign(new Error("The dashboard link must start with http:// or https://"), { statusCode: 400 });
+    saveSmtp(b);
+    return smtpPublic();
+  });
+  app.get("/api/email/recipients", { preHandler: app.adminOnly }, async () =>
+    q("SELECT id, name, email, min_severity, enabled, last_success, last_error, created_at FROM email_recipients ORDER BY id"));
+  app.post("/api/email/recipients", { preHandler: app.adminOnly }, async (req) => {
+    const b = z.object({ name: z.string().trim().min(1).max(100), email: z.string().trim().email().max(200), min_severity: sev.default("warning") }).parse(req.body);
+    return one(`INSERT INTO email_recipients(name, email, min_severity) VALUES ($1,$2,$3)
+                ON CONFLICT (email) DO UPDATE SET name=excluded.name, min_severity=excluded.min_severity, enabled=1 RETURNING id, name`, [b.name, b.email.toLowerCase(), b.min_severity]);
+  });
+  app.patch<{ Params: { id: string } }>("/api/email/recipients/:id", { preHandler: app.adminOnly }, async (req) => {
+    const b = z.object({ enabled: z.boolean().optional(), min_severity: sev.optional(), name: z.string().trim().min(1).max(100).optional() }).parse(req.body);
+    return one(`UPDATE email_recipients SET enabled=COALESCE($2,enabled), min_severity=COALESCE($3,min_severity), name=COALESCE($4,name) WHERE id=$1 RETURNING id`,
+      [Number(req.params.id), b.enabled ?? null, b.min_severity ?? null, b.name ?? null]);
+  });
+  app.delete<{ Params: { id: string } }>("/api/email/recipients/:id", { preHandler: app.adminOnly }, async (req) => {
+    q("DELETE FROM email_recipients WHERE id=$1", [Number(req.params.id)]);
+    return { ok: true };
+  });
+  app.post<{ Body: { id?: number } }>("/api/email/test", { preHandler: app.adminOnly }, async (req) => {
+    try {
+      return await sendEmail({ title: "Server Monitor test", body: "Email alerts are working. You get alerts here from now on.", severity: "critical" }, req.body?.id ? [req.body.id] : undefined);
+    } catch (e: any) {
+      return { sent: 0, failed: 0, configured: true, error: String(e?.message ?? e) };
+    }
   });
 }

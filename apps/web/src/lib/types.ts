@@ -33,7 +33,7 @@ export interface Alert {
   id: number; rule_id: number | null; category: string; severity: "info" | "warning" | "critical"; server_id: number | null;
   process_id: number | null; service_id: number | null; title: string; message: string; value: number | null;
   status: "open" | "acknowledged" | "resolved" | "dismissed"; snapshot: any; rule_name?: string | null; rule_description?: string | null; process_kind?: string | null; created_at: number; updated_at: number; resolved_at: number | null;
-  acked_by: string | null; occurrences: number; server_name?: string; process_name?: string; service_name?: string;
+  acked_by: string | null; occurrences: number; server_name?: string; process_name?: string; process_server_id?: number | null; service_name?: string;
 }
 export interface Rule {
   id: number; name: string; scope_type: string; scope_id: number | null; scope_name?: string; metric: string; operator: string;

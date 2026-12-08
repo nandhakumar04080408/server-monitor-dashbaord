@@ -32,7 +32,7 @@ const NAV = [
   { to: "/cloud-cost", label: "Cloud cost", Icon: Cloud },
   { to: "/alerts", label: "Alert history", Icon: BellRing },
   { to: "/rules", label: "Alert rules", Icon: SlidersHorizontal },
-  { to: "/notifications", label: "Push notifications", Icon: Smartphone },
+  { to: "/notifications", label: "Notifications", Icon: Smartphone },
   { to: "/settings", label: "Settings", Icon: Settings },
 ];
 

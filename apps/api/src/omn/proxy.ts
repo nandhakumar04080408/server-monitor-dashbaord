@@ -46,6 +46,9 @@ function portOf(url: string): number | null {
   return /^(https|wss):/i.test(url) ? 443 : /^ajp:/i.test(url) ? 8009 : 80;
 }
 
+/** A backend host on Apache's own machine: localhost, 127.x, ::1 (or no host). */
+export const isLoopback = (h: string) => !h || h === "localhost" || h.startsWith("127.") || h === "::1" || h === "0.0.0.0" || h === "[::1]";
+
 /** Host of a backend URL, lowercased, without brackets: "http://[::1]:3001/" → "::1". */
 export function hostOf(url: string): string {
   const m = url.match(/^[a-z0-9+]+:\/\/(?:\[([^\]]+)\]|([^/:]+))/i);
@@ -63,11 +66,11 @@ function resolveLogPath(raw: string, file: string): string {
 
 /**
  * `lines`: "file:line:content" (grep -R -n) of <VirtualHost …>, </VirtualHost>, ServerName, CustomLog, ProxyPass, ProxyPassMatch.
- * `ports`: backend ports owned by the selected PM2 app / tmux pane — only routes to those ports are returned.
+ * `ports`: backend ports owned by the selected PM2 app / tmux pane — only routes to those ports are returned (null: every port).
  * `hosts`: when the app runs on another server than Apache, the names / addresses of that server: only routes whose
  *   backend host is one of them are returned (a route to 127.0.0.1 goes to Apache's own server, not to it).
  */
-export function parseApacheProxyRoutes(lines: string[], ports: Set<number>, hosts?: Set<string>): ProxyRoute[] {
+export function parseApacheProxyRoutes(lines: string[], ports: Set<number> | null, hosts?: Set<string>): ProxyRoute[] {
   const out: ProxyRoute[] = [];
   const vhostOf = new Map<string, string>();   // file → ServerName of the open <VirtualHost>
   const logOf = new Map<string, string>();     // file → CustomLog of the open <VirtualHost>
@@ -110,7 +113,7 @@ export function parseApacheProxyRoutes(lines: string[], ports: Set<number>, host
     const [, isMatch, rawPath, target] = pp;
     if (target === "!" || rawPath === "!") continue;   // exclusion rule, not a backend
     const port = portOf(target);
-    if (port == null || !ports.has(port)) continue;
+    if (port == null || (ports && !ports.has(port))) continue;
     if (hosts && !hosts.has(hostOf(target))) continue;
     let path_regex: string;
     if (isMatch) path_regex = rawPath.startsWith("^") ? rawPath : `^${rawPath.replace(/^\.\*/, "")}`;

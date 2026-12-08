@@ -35,7 +35,10 @@ export default function ServersPage() {
   const saveOpen = (s: Set<number>) => { setOpen(s); localStorage.setItem(OPEN_KEY, JSON.stringify([...s])); };
   const toggle = (id: number) => { const s = new Set(open); s.has(id) ? s.delete(id) : s.add(id); saveOpen(s); };
 
-  const rmS = useMutation({ mutationFn: (id: number) => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }), onSuccess: () => { qc.invalidateQueries(); setDelS(null); } });
+  // one click: the server leaves the list at once; its stored data is removed in the background
+  const rmS = useMutation({ mutationFn: (id: number) => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }),
+    onMutate: (id) => { setDelS(null); qc.setQueriesData({ queryKey: ["servers"] }, (old: any) => Array.isArray(old) ? old.filter((x: any) => x.id !== id) : old); },
+    onSettled: () => qc.invalidateQueries() });
   const rmG = useMutation({
     mutationFn: ({ id, all }: { id: number; all: boolean }) => api(`/api/groups/${id}?${all ? "deleteServers=true" : `moveTo=${moveTo}`}`, { method: "DELETE", confirm: false }),
     onSuccess: () => { qc.invalidateQueries(); setDelG(null); },

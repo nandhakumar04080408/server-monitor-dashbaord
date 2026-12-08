@@ -64,7 +64,8 @@ export default function ServerDetail() {
     enabled: id > 0,
   });
   const [confirmDel, setConfirmDel] = useState(false);
-  const del = useMutation({ mutationFn: () => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }), onSuccess: () => { qc.invalidateQueries(); nav("/"); } });
+  const del = useMutation({ mutationFn: () => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }),
+    onMutate: () => { qc.setQueriesData({ queryKey: ["servers"] }, (old: any) => Array.isArray(old) ? old.filter((x: any) => x.id !== id) : old); nav("/"); }, onSettled: () => qc.invalidateQueries() });
   const reconnect = useMutation({ mutationFn: () => api(`/api/servers/${id}/reconnect`, { body: {}, confirm: `Reconnect to ${s?.name ?? "this server"}?` }) });
 
   const resourceSeries = useMemo(() => [

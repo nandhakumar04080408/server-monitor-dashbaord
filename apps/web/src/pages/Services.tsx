@@ -21,7 +21,10 @@ export default function ApiVizPage() {
   const [editP, setEditP] = useState<Product | null | "new">(null);
   const [del, setDel] = useState<OmnService | null>(null);
   const [delP, setDelP] = useState<Product | null>(null);
-  const rm = useMutation({ mutationFn: (id: number) => api(`/api/omn-services/${id}`, { method: "DELETE", confirm: false }), onSuccess: () => { qc.invalidateQueries(); setDel(null); } });
+  // one click: the API leaves the list at once; the server removes its stored data in the background
+  const rm = useMutation({ mutationFn: (id: number) => api(`/api/omn-services/${id}`, { method: "DELETE", confirm: false }),
+    onMutate: (id) => { setDel(null); qc.setQueriesData({ queryKey: ["omn-services"] }, (old: any) => Array.isArray(old) ? old.filter((x: any) => x.id !== id) : old); },
+    onSettled: () => qc.invalidateQueries() });
   const rmP = useMutation({ mutationFn: (id: number) => api(`/api/products/${id}`, { method: "DELETE", confirm: false }), onSuccess: () => { qc.invalidateQueries(); setDelP(null); } });
   if (isLoading) return <Spinner />;
 

@@ -1,6 +1,13 @@
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
-import { q, one, nowS } from "../db/index.js";
+import { q, one, run, nowS } from "../db/index.js";
+import { purgeInBackground } from "../db/purge.js";
+
+/** a server being deleted: hidden at once with its APIs, nothing collected for it any more */
+const hideServer = (id: number) => {
+  run("UPDATE servers SET deleting=1, enabled=0 WHERE id=$1", [id]);
+  run("UPDATE omn_services SET deleting=1, enabled=0 WHERE server_id=$1", [id]);
+};
 import { encrypt } from "../crypto.js";
 import { config } from "../config.js";
 import { manager } from "../monitor/manager.js";
@@ -60,7 +67,7 @@ function sudoModeFor(b: { sudo_mode: string; sudo_password?: string; auth_type: 
 export async function serverRoutes(app: FastifyInstance) {
   // ---------------- groups ----------------
   app.get("/api/groups", async () =>
-    q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id) AS server_count FROM server_groups g ORDER BY sort_order, name`));
+    q(`SELECT g.*, (SELECT count(*) FROM servers s WHERE s.group_id=g.id AND NOT s.deleting) AS server_count FROM server_groups g ORDER BY sort_order, name`));
 
   app.post("/api/groups", { preHandler: app.adminOnly }, async (req) => {
     const b = groupBody.parse(req.body);
@@ -85,12 +92,13 @@ export async function serverRoutes(app: FastifyInstance) {
   });
   app.delete<{ Params: { id: string }; Querystring: { deleteServers?: string; moveTo?: string } }>("/api/groups/:id", { preHandler: app.adminOnly }, async (req, reply) => {
     const id = Number(req.params.id);
-    const count = one<{ n: number }>("SELECT count(*) AS n FROM servers WHERE group_id=$1", [id])?.n ?? 0;
+    const count = one<{ n: number }>("SELECT count(*) AS n FROM servers WHERE group_id=$1 AND NOT deleting", [id])?.n ?? 0;
     if (req.query.deleteServers === "true") {
       const ids = await q<{ id: number }>("SELECT id FROM servers WHERE group_id=$1", [id]);
       for (const s of ids) await manager.remove(s.id);
-      await q("DELETE FROM servers WHERE group_id=$1", [id]);
+      for (const s of ids) hideServer(s.id);
       await tailers.reload();
+      for (const s of ids) void purgeInBackground("servers", s.id, (m) => app.log.warn(m));
     } else if (count) {
       // servers are never left without a group: they move to the group chosen
       const to = Number(req.query.moveTo);
@@ -105,7 +113,7 @@ export async function serverRoutes(app: FastifyInstance) {
 
   // ---------------- servers ----------------
   app.get("/api/servers", async () => {
-    const rows = await q(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s ORDER BY s.sort_order, s.name`);
+    const rows = await q(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE NOT s.deleting ORDER BY s.sort_order, s.name`);
     return rows.map((r: any) => ({ ...r, live: manager.get(r.id)?.live ?? null }));
   });
 
@@ -113,7 +121,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const r: any = await one(`SELECT ${PUBLIC_SERVER_COLS} FROM servers s WHERE s.id=$1`, [Number(req.params.id)]);
     if (!r) return reply.code(404).send({ error: "Not found" });
     const apis = q(`SELECT o.id, o.name, o.process_id, pr.name AS product_name FROM omn_services o LEFT JOIN products pr ON pr.id=o.product_id
-                    WHERE o.server_id=$1 AND o.kind <> 'auto_proxy' ORDER BY o.name`, [r.id]);
+                    WHERE o.server_id=$1 AND o.kind <> 'auto_proxy' AND NOT o.deleting ORDER BY o.name`, [r.id]);
     return { ...r, apis, live: manager.get(r.id)?.live ?? null };
   });
 
@@ -156,8 +164,10 @@ export async function serverRoutes(app: FastifyInstance) {
   app.delete<{ Params: { id: string } }>("/api/servers/:id", { preHandler: app.adminOnly }, async (req) => {
     const id = Number(req.params.id);
     await manager.remove(id);
-    await q("DELETE FROM servers WHERE id=$1", [id]);
+    // gone from the dashboard at once; its metrics, APIs and logs are removed in the background (db/purge.ts)
+    hideServer(id);
     await tailers.reload();
+    void purgeInBackground("servers", id, (m) => app.log.warn(m));
     return { ok: true };
   });
 
@@ -298,7 +308,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports, hosts);
     const proxies = routes.map((route) => {
       const apiVhost = logHasVhost ? route.vhost : "";
-      const existing = one<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND process_id=$2 AND path_regex=$3 AND vhost=$4 LIMIT 1",
+      const existing = one<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND process_id=$2 AND path_regex=$3 AND vhost=$4 AND kind <> 'auto_proxy' AND NOT deleting LIMIT 1",
         [serverId, processId, route.path_regex, apiVhost]);
       return { ...route, api_vhost: apiVhost, configured: existing ?? null };
     });
@@ -326,10 +336,12 @@ export async function serverRoutes(app: FastifyInstance) {
     return { ...ms(w), points };
   });
 
-  /** Summary of failed API requests on this server, grouped by process (PM2 / tmux): APIs logged here, and APIs served by a process here
-   *  whose web server (access logs) is another server. */
-  app.get<{ Params: { id: string }; Querystring: RangeQ }>("/api/servers/:id/failed-summary", async (req) => {
-    const id = Number(req.params.id);
+  /** Summary of failed API requests on this server — the web server (Apache, access logs) the APIs are logged on — grouped by the
+   *  process (PM2 / tmux) that serves them, wherever it runs. `processId`: only the APIs that process serves (its own page), which
+   *  can be logged on another server. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { processId?: string } }>("/api/servers/:id/failed-summary", async (req) => {
+    const id = Number(req.params.id), pid = Number(req.query.processId) || null;
+    const scope = "(CASE WHEN $4 IS NULL THEN o.server_id = $1 ELSE o.process_id = $4 END)";
     const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
     const rows = q<{ process_id: number; process_name: string; process_kind: string; total: number; failed: number; err_4xx: number; err_5xx: number }>(`
       SELECT p.id AS process_id, p.display_name AS process_name, p.kind AS process_kind, p.server_id AS process_server_id, ps.name AS process_server_name,
@@ -341,11 +353,11 @@ export async function serverRoutes(app: FastifyInstance) {
       JOIN processes p ON p.id = o.process_id
       LEFT JOIN servers ps ON ps.id = p.server_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
-      WHERE (o.server_id = $1 OR p.server_id = $1)
+      WHERE ${scope} AND NOT o.deleting
       GROUP BY p.id
       HAVING failed > 0
       ORDER BY failed DESC, total DESC
-    `, [id, w.from, w.to]);
+    `, [id, w.from, w.to, pid]);
     const totals = one<{ total: number; failed: number; err_4xx: number; err_5xx: number }>(`
       SELECT COALESCE(sum(a.total), 0) AS total,
         COALESCE(sum(a.err_4xx + a.err_5xx + a.empty_200), 0) AS failed,
@@ -354,8 +366,8 @@ export async function serverRoutes(app: FastifyInstance) {
       FROM omn_services o
       JOIN processes p ON p.id = o.process_id
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
-      WHERE (o.server_id = $1 OR p.server_id = $1)
-    `, [id, w.from, w.to]) ?? { total: 0, failed: 0, err_4xx: 0, err_5xx: 0 };
+      WHERE ${scope} AND NOT o.deleting
+    `, [id, w.from, w.to, pid]) ?? { total: 0, failed: 0, err_4xx: 0, err_5xx: 0 };
     return { ...ms(w), ...totals, by_process: rows };
   });
 
@@ -484,7 +496,7 @@ export async function serverRoutes(app: FastifyInstance) {
     const sid = Number(req.params.id);
     const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state,
                 first_seen, last_seen, (last_capture IS NOT NULL) AS has_capture,
-                (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id AND o.kind <> 'auto_proxy') AS apis,
+                (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id AND o.kind <> 'auto_proxy' AND NOT o.deleting) AS apis,
                 (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status = 'open') AS active_alerts
               FROM processes WHERE server_id=$1 AND ($2 IS NULL OR kind=$2)
               ORDER BY hidden, monitored DESC, (status IN ('failed','stopped','missing')) DESC, display_name`,

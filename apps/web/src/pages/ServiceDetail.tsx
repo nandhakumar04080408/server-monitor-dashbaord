@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useCallback } from "react";
 import { useParams, Link } from "react-router-dom";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import clsx from "clsx";
@@ -38,7 +38,23 @@ export default function ServiceDetail() {
   const [busy, setBusy] = useState<"" | "refresh" | "rebuild">("");
   const [refreshErr, setRefreshErr] = useState<string | null>(null);
   // auto-refresh keeps the selected range: the window always ends "now"
-  const { data: stats, dataUpdatedAt } = useQuery<Stats>({ queryKey: ["svc-stats", id, range], queryFn: () => api(`/api/omn-services/${id}/stats?range=${range}`), refetchInterval: refreshMs, placeholderData: keepPreviousData });
+  // Ctrl + scroll on a chart zooms: that window is fetched again with finer time slots (double-click or Reset: the whole range)
+  // live: the window reached "now" when zoomed — it keeps its width and moves with the clock on every refresh
+  const [zoom, setZoom] = useState<{ from: number; to: number; live: boolean } | null>(null);
+  useEffect(() => setZoom(null), [range, id]);
+  const RANGE_MS: Record<Range, number> = { "1h": 3600_000, "6h": 6 * 3600_000, "24h": 86400_000, "3d": 3 * 86400_000, "7d": 7 * 86400_000 };
+  const onZoom = useCallback((f: number, t: number) => {
+    if (t - f >= RANGE_MS[range] * 0.95) return setZoom(null);
+    const now = Date.now();
+    // within a minute (or 5 % of the window) of now: follow now
+    setZoom({ from: f, to: Math.min(t, now), live: t >= now - Math.max(60_000, (t - f) * 0.05) });
+  }, [range]); // eslint-disable-line
+  const resetZoom = useCallback(() => setZoom(null), []);
+  const statsKey = zoom ? (zoom.live ? `live=${zoom.to - zoom.from}` : `from=${zoom.from}&to=${zoom.to}`) : `range=${range}`;
+  /** the window asked for: a live zoom is the last <its width> up to now, at every refresh */
+  const statsQs = () => !zoom ? `range=${range}` : zoom.live ? `from=${Date.now() - (zoom.to - zoom.from)}&to=${Date.now()}` : `from=${zoom.from}&to=${zoom.to}`;
+  // zoomed in or not, the numbers keep updating (a window in the past still gets late log lines of its last minutes)
+  const { data: stats, dataUpdatedAt } = useQuery<Stats>({ queryKey: ["svc-stats", id, statsKey], queryFn: () => api(`/api/omn-services/${id}/stats?${statsQs()}`), refetchInterval: refreshMs, placeholderData: keepPreviousData });
   /** Every query of this API page (charts, tiles, endpoints, requests, clients, peak hours). */
   const mine = (k: readonly unknown[]) => (typeof k[0] === "string" && k[0].startsWith("svc-") && k[1] === id) || (k[0] === "clients" && k[1] === `/api/omn-services/${id}`)
     || (k[0] === "client" && k[1] === `/api/omn-services/${id}`) || k[0] === "omn-services" || k[0] === "omn-summary";
@@ -80,6 +96,8 @@ export default function ServiceDetail() {
   // the Failed calls chart opens only the failed calls of the point clicked
   const pickFailed = (t: number) => setInterval_({ from: t, to: t + bin, failedOnly: true });
   const PI = svc.process_kind === "tmux" ? TerminalSquare : Boxes;
+  // the process page, on the server the process runs on (can be another server than the web server with the access logs)
+  const procUrl = svc.process_id ? `/servers/${svc.process_server_id ?? svc.server_id}/processes/${svc.process_id}?range=${range}` : null;
   const hasTraffic = pts.some((p) => p.total > 0) || S.total > 0;
   const catchAll = (svc.path_regex === "^/" || svc.path_regex === "^/.*" || svc.path_regex === ".*") && !svc.vhost;
   const success = S.success_rate;
@@ -93,7 +111,7 @@ export default function ServiceDetail() {
             <h1 className="text-2xl font-semibold">{svc.name}{svc.product_name && <span className="ml-2 text-sm font-normal text-muted">{svc.product_name}</span>}</h1>
             <div className="text-xs text-muted flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
               {svc.server_id && <Link className="hover:text-ink" to={`/servers/${svc.server_id}`}>{svc.server_name}</Link>}
-              {svc.process_name ? <span className="inline-flex items-center gap-1"><PI size={12} />{svc.process_name}{svc.process_server_id && svc.process_server_id !== svc.server_id && <span className="text-muted">on {svc.process_server_name}</span>}<ProcStatus status={svc.process_status ?? "unknown"} /></span> : <span>not mapped to a process</span>}
+              {svc.process_name ? <span className="inline-flex items-center gap-1"><PI size={12} /><Link className="hover:text-ink hover:underline" to={procUrl!} title="Open the PM2 app / tmux pane that serves this API">{svc.process_name}</Link>{svc.process_server_id && svc.process_server_id !== svc.server_id && <span className="text-muted">on {svc.process_server_name}</span>}<ProcStatus status={svc.process_status ?? "unknown"} /></span> : <span>not mapped to a process</span>}
               <span>endpoints <code className="bg-panel2 rounded px-1">{svc.path_regex}</code></span>
               {svc.vhost && <span>host <code className="bg-panel2 rounded px-1">{svc.vhost}</code></span>}
             </div>
@@ -128,7 +146,9 @@ export default function ServiceDetail() {
           Reading this API's log history (every rotated access-log file of the last days){stats.collecting.lines ? ` — ${num(stats.collecting.lines)} requests counted so far` : ""}. The numbers below fill in while it reads.
         </div>
       )}
-      <div className="text-[11px] text-muted -mb-3 inline-flex items-center gap-1"><Clock size={11} />{new Date(stats.from).toLocaleString()} → now · updated {new Date(dataUpdatedAt).toLocaleTimeString()}{refreshMs === false ? " · auto-refresh off" : ` · every ${refreshMs / 1000}s`} · click any number or chart point for the requests behind it</div>
+      <div className="text-[11px] text-muted -mb-3 inline-flex items-center gap-1"><Clock size={11} />{zoom
+        ? <>Zoomed in: {zoom.live ? <>the last {slot(zoom.to - zoom.from)} → now, moving with the clock</> : <>{new Date(stats.from).toLocaleString()} → {new Date(stats.to).toLocaleTimeString()}</>} · updated {new Date(dataUpdatedAt).toLocaleTimeString()}{refreshMs === false ? " · auto-refresh off" : ` · every ${refreshMs / 1000}s`} · <button className="text-accent hover:underline" onClick={resetZoom}>Back to the last {range}</button></>
+        : <>{new Date(stats.from).toLocaleString()} → now · updated {new Date(dataUpdatedAt).toLocaleTimeString()}{refreshMs === false ? " · auto-refresh off" : ` · every ${refreshMs / 1000}s`} · Ctrl + scroll on a chart to zoom</>} · click any number or chart point for the requests behind it</div>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <Tile k="Requests" v={num(S.total)} sub={`${num(S.ok)} ok · ${num(S.failed)} failed`} onClick={() => setTile({ status: "all", title: `All requests · last ${range}` })} />
         <Tile k="Successful" v={success == null ? "—" : `${success.toFixed(1)}%`} sub={`${num(S.ok)} requests`} color={success == null ? undefined : success >= 99 ? "#0aac23" : success >= 95 ? "#fbb315" : RED} onClick={() => setTile({ status: "ok", title: `Successful requests · last ${range}` })} />
@@ -136,13 +156,13 @@ export default function ServiceDetail() {
         <Tile k="Average response" v={ms(S.avg_ms)} sub={S.timed ? `${num(S.timed)} timed requests` : "no response time in the log"} />
       </div>
 
-      {!hasTraffic ? <div className="card"><Empty title={`No requests for this API in the last ${range}`}>{catchAll ? "" : `Only requests matching ${svc.path_regex}${svc.vhost ? ` on ${svc.vhost}` : ""} are counted.`}</Empty></div> : <>
+      {!hasTraffic && !zoom ? <div className="card"><Empty title={`No requests for this API in the last ${range}`}>{catchAll ? "" : `Only requests matching ${svc.path_regex}${svc.vhost ? ` on ${svc.vhost}` : ""} are counted.`}</Empty></div> : <>
         <div className="card p-4">
-          <div className="flex items-center mb-1"><div className="font-semibold">Failed calls <span className="text-xs text-muted font-normal">per {slot(bin)}</span></div><span className="ml-auto text-[11px] text-muted inline-flex items-center gap-1"><MousePointerClick size={12} />click a point for its failed calls</span></div>
-          <TimeChart stackTotal height={240} valueFormat={countFmt} series={charts.failed} xMin={stats.from} xMax={stats.to} onPick={pickFailed} />
+          <div className="flex items-center mb-1"><div className="font-semibold">Failed calls <span className="text-xs text-muted font-normal">per {slot(bin)}</span></div><span className="ml-auto text-[11px] text-muted inline-flex items-center gap-1"><MousePointerClick size={12} />click a point for its failed calls</span>{procUrl && <Link to={`${procUrl}&filter=failed`} className="ml-3 text-[11px] text-accent hover:underline inline-flex items-center gap-1" title="The failed calls next to the logs and resources of the process that serves this API"><PI size={12} />{svc.process_name}'s failed calls</Link>}</div>
+          <TimeChart stackTotal height={240} valueFormat={countFmt} series={charts.failed} xMin={stats.from} xMax={stats.to} onPick={pickFailed} onZoom={onZoom} onResetZoom={resetZoom} />
         </div>
         <div className="card p-4"><div className="font-semibold mb-1">Traffic <span className="text-xs text-muted font-normal">requests per {slot(bin)} — 2xx / 3xx, 4xx, 5xx stacked · click a bar for its requests</span></div>
-          <TimeChart stackTotal valueFormat={countFmt} series={charts.traffic} xMin={stats.from} xMax={stats.to} onPick={pick} /></div>
+          <TimeChart stackTotal valueFormat={countFmt} series={charts.traffic} xMin={stats.from} xMax={stats.to} onPick={pick} onZoom={onZoom} onResetZoom={resetZoom} /></div>
         <Latency id={id} range={range} refreshMs={refreshMs} onPick={pick} files={(svc.log_files ?? []).filter((f) => f.type === "access").map((f) => f.path)}
           label={svc.path_regex.replace(/^\^/, "").replace(/[$]$/, "") || svc.name} />
       </>}
