@@ -82,7 +82,9 @@ export async function raise(a: RaiseInput): Promise<number> {
        a.title, a.message, a.value ?? null, a.snapshot ? JSON.stringify(a.snapshot) : null]);
     id = row!.id;
   }
-  const alert = await one("SELECT * FROM alerts WHERE id=$1", [id]);
+  // with the process behind it (an API's mapped process) and the server that process runs on: the pop-up links there
+  const alert = await one(`SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, p.server_id AS process_server_id
+    FROM alerts a LEFT JOIN omn_services o ON o.id = a.service_id LEFT JOIN processes p ON p.id = COALESCE(a.process_id, o.process_id) WHERE a.id=$1`, [id]);
   hub.broadcast(isNew ? "alert:new" : "alert:update", alert);
 
   const notify = a.notify ?? a.rule?.notify_push ?? true;

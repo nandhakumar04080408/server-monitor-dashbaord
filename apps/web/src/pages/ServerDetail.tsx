@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useState, memo } from "react";
 import { useParams, useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Eye, EyeOff, Activity, LineChart as LineChartIcon } from "lucide-react";
+import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Download, Eye, EyeOff, Activity, LineChart as LineChartIcon } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
+import { DownloadDialog } from "../components/DownloadDialog";
 import { useServerLive } from "../lib/live";
 import type { Server, Proc, Rule, Alert } from "../lib/types";
 import { privilegeLabel } from "../lib/types";
@@ -57,6 +58,7 @@ export default function ServerDetail() {
   const [edit, setEdit] = useState(false);
   const [ruleFor, setRuleFor] = useState<string | null>(null);
   const [showFailed, setShowFailed] = useState(false);
+  const [dl, setDl] = useState(false);
   const { data: failedSum } = useQuery<any>({
     queryKey: ["server-failed-summary", id, range],
     queryFn: () => api(`/api/servers/${id}/failed-summary?range=${range}`),
@@ -189,7 +191,16 @@ export default function ServerDetail() {
         <div className="card p-4 space-y-2 border-accent/40">
           <div className="flex items-center justify-between">
             <div className="text-sm font-semibold">Services with failed API requests ({range})</div>
-            <button className="btn text-xs px-2 py-1" onClick={() => setShowFailed(false)}><X size={12} /> Close</button>
+            <div className="flex items-center gap-2">
+              <button className="btn text-xs px-2 py-1" onClick={() => setDl(true)} title="Save this server's failed API requests and the alerts of the period as a text file">
+                <Download size={12} /> Download .txt</button>
+              {dl && <DownloadDialog title="Download failed API requests" path={`/api/servers/${id}/failed-requests.txt`}
+                shown={failedSum?.from && failedSum?.to ? { from: failedSum.from, to: failedSum.to } : undefined}
+                statuses={[{ id: "failed", label: "All failed" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }]}
+                what="Each failed request of the APIs logged on this server, with its time, API, method, URL, Apache's answer, time taken, size and client IP, plus the alerts raised for those APIs in the period."
+                onClose={() => setDl(false)} />}
+              <button className="btn text-xs px-2 py-1" onClick={() => setShowFailed(false)}><X size={12} /> Close</button>
+            </div>
           </div>
           {!failedSum?.by_process?.length ? (
             <div className="text-xs text-muted py-3 text-center">No services have failed API requests in the last {range}.</div>

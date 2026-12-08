@@ -8,7 +8,7 @@ import { tailers, logFilesOf, maskSecrets, apiMatcher, parseAccessLine } from ".
 import { loadRules, ACTIVE, SHOWN } from "../alerts/engine.js";
 import { config } from "../config.js";
 import { sendPush, getServiceAccount } from "../notify/fcm.js";
-import { sendEmail, smtpPublic, saveSmtp } from "../notify/email.js";
+import { sendEmail, smtpPublic, saveSmtp, parseScope } from "../notify/email.js";
 import { manager } from "../monitor/manager.js";
 import { hub } from "../realtime.js";
 import { windowOf, fillSeries, barBin, lineBin } from "./range.js";
@@ -657,6 +657,8 @@ export async function miscRoutes(app: FastifyInstance) {
 
   // ---------------- email alerts ----------------
   const sev = z.enum(["info", "warning", "critical"]);
+  const ids = z.array(z.number().int().positive()).max(1000).optional();
+  const scopeBody = z.object({ servers: ids, processes: ids, services: ids, cost: z.boolean().optional() });
   app.get("/api/settings/email", { preHandler: app.adminOnly }, async () => smtpPublic());
   app.put("/api/settings/email", { preHandler: app.adminOnly }, async (req) => {
     const b = z.object({
@@ -669,16 +671,21 @@ export async function miscRoutes(app: FastifyInstance) {
     return smtpPublic();
   });
   app.get("/api/email/recipients", { preHandler: app.adminOnly }, async () =>
-    q("SELECT id, name, email, min_severity, enabled, last_success, last_error, created_at FROM email_recipients ORDER BY id"));
+    q<any>("SELECT id, name, email, min_severity, enabled, scoped, scope, last_success, last_error, created_at FROM email_recipients ORDER BY id")
+      .map((r) => ({ ...r, scoped: !!r.scoped, scope: parseScope(r.scope) })));
   app.post("/api/email/recipients", { preHandler: app.adminOnly }, async (req) => {
-    const b = z.object({ name: z.string().trim().min(1).max(100), email: z.string().trim().email().max(200), min_severity: sev.default("warning") }).parse(req.body);
-    return one(`INSERT INTO email_recipients(name, email, min_severity) VALUES ($1,$2,$3)
-                ON CONFLICT (email) DO UPDATE SET name=excluded.name, min_severity=excluded.min_severity, enabled=1 RETURNING id, name`, [b.name, b.email.toLowerCase(), b.min_severity]);
+    const b = z.object({ name: z.string().trim().min(1).max(100), email: z.string().trim().email().max(200), min_severity: sev.default("warning"),
+      scoped: z.boolean().default(false), scope: scopeBody.default({}) }).parse(req.body);
+    return one(`INSERT INTO email_recipients(name, email, min_severity, scoped, scope) VALUES ($1,$2,$3,$4,$5)
+                ON CONFLICT (email) DO UPDATE SET name=excluded.name, min_severity=excluded.min_severity, scoped=excluded.scoped, scope=excluded.scope, enabled=1 RETURNING id, name`,
+      [b.name, b.email.toLowerCase(), b.min_severity, b.scoped ? 1 : 0, JSON.stringify(b.scope)]);
   });
   app.patch<{ Params: { id: string } }>("/api/email/recipients/:id", { preHandler: app.adminOnly }, async (req) => {
-    const b = z.object({ enabled: z.boolean().optional(), min_severity: sev.optional(), name: z.string().trim().min(1).max(100).optional() }).parse(req.body);
-    return one(`UPDATE email_recipients SET enabled=COALESCE($2,enabled), min_severity=COALESCE($3,min_severity), name=COALESCE($4,name) WHERE id=$1 RETURNING id`,
-      [Number(req.params.id), b.enabled ?? null, b.min_severity ?? null, b.name ?? null]);
+    const b = z.object({ enabled: z.boolean().optional(), min_severity: sev.optional(), name: z.string().trim().min(1).max(100).optional(),
+      scoped: z.boolean().optional(), scope: scopeBody.optional() }).parse(req.body);
+    return one(`UPDATE email_recipients SET enabled=COALESCE($2,enabled), min_severity=COALESCE($3,min_severity), name=COALESCE($4,name),
+                  scoped=COALESCE($5,scoped), scope=COALESCE($6,scope) WHERE id=$1 RETURNING id`,
+      [Number(req.params.id), b.enabled ?? null, b.min_severity ?? null, b.name ?? null, b.scoped == null ? null : b.scoped ? 1 : 0, b.scope ? JSON.stringify(b.scope) : null]);
   });
   app.delete<{ Params: { id: string } }>("/api/email/recipients/:id", { preHandler: app.adminOnly }, async (req) => {
     q("DELETE FROM email_recipients WHERE id=$1", [Number(req.params.id)]);

@@ -7,7 +7,7 @@ import { tokenStore, currentUser, api } from "./lib/api";
 import { confirmDialog } from "./lib/confirm";
 import { connectLive, disconnectLive, useConnectionStatus, onAlertToast } from "./lib/live";
 import type { Alert, Product } from "./lib/types";
-import { AlertsPane, useActiveAlerts, AlertDetail } from "./components/alerts";
+import { AlertsPane, useActiveAlerts, AlertDetail, alertTarget } from "./components/alerts";
 import { Severity, STATUS_META, ConfirmHost } from "./components/ui";
 import Login from "./pages/Login";
 import Overview, { useOmnSummary, omnStatus, SERVICE_ICONS } from "./pages/Overview";
@@ -171,7 +171,7 @@ function Shell() {
 
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 space-y-2 w-[min(440px,92vw)]">
         {toasts.map((t) => (
-          <button key={t.id} onClick={() => setDetail(t.id)} className="card w-full text-left shadow-2xl p-3 border-l-4 animate-[fadeIn_.2s]" style={{ borderLeftColor: t.severity === "critical" ? "#dc3c3d" : "#fbb315" }}>
+          <button key={t.id} title="Open where it happened" onClick={() => { const to = alertTarget(t); setToasts((x) => x.filter((y) => y.id !== t.id)); if (to) navigate(to); else setDetail(t.id); }} className="card w-full text-left shadow-2xl p-3 border-l-4 animate-[fadeIn_.2s]" style={{ borderLeftColor: t.severity === "critical" ? "#dc3c3d" : "#fbb315" }}>
             <Severity s={t.severity} /><div className="text-sm font-medium mt-0.5">{t.title}</div>
             <div className="text-xs text-muted line-clamp-2">{t.message}</div>
           </button>

@@ -111,20 +111,19 @@ function Chip({ active, onClick, label, count, Icon }: { active: boolean; onClic
   );
 }
 
+/** Where an alert leads: the process behind it (on the server it runs on), else the server (an API's web server), cost → Cloud cost.
+ *  `serverOnly`: also for an alert about a server alone (CPU, offline…) — the pop-up; the pane opens those alerts' details instead. */
+export function alertTarget(a: Alert, serverOnly = true): string | null {
+  if (a.process_id && (a.process_server_id ?? a.server_id)) return `/servers/${a.process_server_id ?? a.server_id}/processes/${a.process_id}?alertId=${a.id}${a.category === "requests" ? "&filter=failed" : ""}`;
+  if (a.category === "cost") return "/cloud-cost";
+  if (a.server_id && (a.service_id || serverOnly)) return `/servers/${a.server_id}?alertId=${a.id}`;
+  return null;
+}
+
 export function AlertRow({ a, onOpen, onAck }: { a: Alert; onOpen: () => void; onAck?: () => void }) {
   const C = CATEGORIES[a.category] ?? CATEGORIES.metric;
   const nav = useNavigate();
-  const handleClick = () => {
-    if (a.process_id && a.server_id) {
-      nav(`/servers/${a.process_server_id ?? a.server_id}/processes/${a.process_id}?alertId=${a.id}${a.category === "requests" ? "&filter=failed" : ""}`);
-    } else if (a.service_id) {
-      nav(`/api-viz/${a.service_id}?alertId=${a.id}`);
-    } else if (a.category === "cost") {
-      nav("/cloud-cost");
-    } else {
-      onOpen();
-    }
-  };
+  const handleClick = () => { const to = alertTarget(a, false); if (to) nav(to); else onOpen(); };
   return (
     <div onClick={handleClick} className={clsx("px-4 py-3 border-b border-line/60 cursor-pointer hover:bg-panel2 border-l-[3px]", a.status !== "open" && "opacity-70")}
       style={{ borderLeftColor: a.status === "resolved" || a.status === "dismissed" ? "transparent" : SEV_COLOR[a.severity] }}>
@@ -168,7 +167,7 @@ export function AlertDetail({ id, onClose }: { id: number; onClose: () => void }
       <p className="text-sm leading-relaxed">{a.message}</p>
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4 text-sm">
         <Info k="Server" v={a.server_id ? <Link className="text-accent" to={`/servers/${a.server_id}`} onClick={onClose}>{a.server_name}</Link> : "—"} />
-        <Info k={a.service_id ? "API" : a.process_kind === "systemd" ? "Service" : "Process"} v={a.service_id ? <Link className="text-accent inline-flex items-center gap-1" to={`/api-viz/${a.service_id}`} onClick={onClose}>{a.service_name}<ExternalLink size={11} /></Link>
+        <Info k={a.service_id ? "API" : a.process_kind === "systemd" ? "Service" : "Process"} v={a.service_id ? <Link className="text-accent inline-flex items-center gap-1" to={alertTarget(a) ?? `/api-viz/${a.service_id}`} onClick={onClose} title={a.process_name ? `Open ${a.process_name}, the process that serves this API` : "Open the server this API is logged on"}>{a.service_name}<ExternalLink size={11} /></Link>
           : a.process_id && a.server_id ? <Link className="text-accent inline-flex items-center gap-1" to={`/servers/${a.process_server_id ?? a.server_id}/processes/${a.process_id}?alertId=${a.id}`} onClick={onClose}>{a.process_name}{a.process_kind ? ` (${a.process_kind})` : ""}<ExternalLink size={11} /></Link> : "—"} />
         <Info k="Triggered" v={dateTime(a.created_at)} />
         <Info k="Status" v={`${STATUS_LABEL[a.status] ?? a.status}${a.occurrences > 1 ? ` · happened ${a.occurrences}×` : ""}`} />

@@ -48,6 +48,22 @@ function transporter(s: Stored): Transporter {
   return transport.t;
 }
 
+/** what a recipient with "only for selected…" on gets: alerts of these servers / processes / APIs, and Cloud cost if ticked */
+export interface Scope { servers?: number[]; processes?: number[]; services?: number[]; cost?: boolean }
+export const parseScope = (v: unknown): Scope => { try { const s = typeof v === "string" ? JSON.parse(v) : v; return s && typeof s === "object" ? s as Scope : {}; } catch { return {}; } };
+
+/** the alert's server, API, the process behind it (an API's mapped process) and that process's server */
+function alertPlaces(alertId: number) {
+  return one<{ category: string; server_id: number | null; service_id: number | null; process_id: number | null; process_server_id: number | null }>(
+    `SELECT a.category, a.server_id, a.service_id, COALESCE(a.process_id, o.process_id) AS process_id, p.server_id AS process_server_id
+     FROM alerts a LEFT JOIN omn_services o ON o.id = a.service_id LEFT JOIN processes p ON p.id = COALESCE(a.process_id, o.process_id) WHERE a.id = $1`, [alertId]);
+}
+function inScope(scope: Scope, at: NonNullable<ReturnType<typeof alertPlaces>>): boolean {
+  const has = (list: number[] | undefined, id: number | null) => id != null && !!list?.includes(id);
+  return (at.category === "cost" && !!scope.cost) || has(scope.servers, at.server_id) || has(scope.servers, at.process_server_id)
+    || has(scope.processes, at.process_id) || has(scope.services, at.service_id);
+}
+
 const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 
 export async function sendEmail(
@@ -56,10 +72,12 @@ export async function sendEmail(
 ): Promise<{ sent: number; failed: number; configured: boolean; error?: string }> {
   const s = stored();
   if (!s) return { sent: 0, failed: 0, configured: false };
-  const rows = q<{ id: number; email: string; min_severity: string }>(
-    "SELECT id, email, min_severity FROM email_recipients WHERE enabled" + (onlyIds ? " AND id IN (SELECT value FROM json_each($1))" : ""),
+  const rows = q<{ id: number; email: string; min_severity: string; scoped: number; scope: string }>(
+    "SELECT id, email, min_severity, scoped, scope FROM email_recipients WHERE enabled" + (onlyIds ? " AND id IN (SELECT value FROM json_each($1))" : ""),
     onlyIds ? [JSON.stringify(onlyIds)] : []);
-  const targets = rows.filter((r) => (SEV_RANK[msg.severity] ?? 1) >= (SEV_RANK[r.min_severity] ?? 1));
+  // a real alert reaches a scoped recipient only when it is about one of their servers / processes / APIs (a test reaches everyone)
+  const at = msg.alertId ? alertPlaces(msg.alertId) : null;
+  const targets = rows.filter((r) => (SEV_RANK[msg.severity] ?? 1) >= (SEV_RANK[r.min_severity] ?? 1) && (!r.scoped || !at || inScope(parseScope(r.scope), at)));
   if (!targets.length) return { sent: 0, failed: 0, configured: true };
 
   const sev = SEV_LABEL[msg.severity] ?? msg.severity, color = SEV_COLOR[msg.severity] ?? "#6b6b6b";

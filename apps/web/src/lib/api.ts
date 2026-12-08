@@ -29,6 +29,21 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
   return data as T;
 }
 
+/** Download a file the API makes (signed in: a plain link would not carry the token); its name comes from the server. */
+export async function download(path: string): Promise<void> {
+  const res = await fetch(`${BASE}${path}`, { headers: tokenStore.get() ? { authorization: `Bearer ${tokenStore.get()}` } : {} });
+  if (!res.ok) {
+    const j = await res.json().catch(() => null);
+    throw new ApiError(j?.error ?? res.statusText, res.status);
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? "download.txt";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
 export function wsUrl() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   return `${proto}://${location.host}${BASE}/api/ws?token=${encodeURIComponent(tokenStore.get() ?? "")}`;
