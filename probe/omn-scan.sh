@@ -91,14 +91,24 @@ if heavy upd; then   # from the package cache only: nothing is downloaded
   fi
 fi
 
-if want cert; then   # certificates the web servers use: file, expiry (unix s), subject
+if want cert; then   # certificates of the sites that are switched on: file, expiry (unix s), subject, the site configs using it
   echo "@@CERT"
-  for f in $(grep -rhoE '^\s*(SSLCertificateFile|ssl_certificate)\s+[^ ;]+' /etc/apache2 /etc/httpd /etc/nginx 2>/dev/null | awk '{print $2}' | tr -d '";' | sort -u | head -30); do
-    [ -r "$f" ] || continue
-    end=$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | cut -d= -f2)
-    [ -n "$end" ] || continue
-    printf '%s\t%s\t%s\n' "$f" "$(date -d "$end" +%s 2>/dev/null)" "$(openssl x509 -subject -noout -in "$f" 2>/dev/null | sed 's/^subject= *//' | cut -c1-120)"
-  done
+  # only the configuration the web server loads: Apache / nginx sites-enabled (symlinks followed: -R), and on RHEL-type
+  # systems /etc/httpd/conf.d/*.conf and /etc/nginx/conf.d/*.conf. sites-available and disabled copies are not read.
+  confs=""
+  for d in /etc/apache2/sites-enabled /etc/nginx/sites-enabled; do [ -d "$d" ] && confs="$confs $d"; done
+  for d in /etc/httpd/conf.d /etc/nginx/conf.d; do [ -d "$d" ] && confs="$confs $d/*.conf"; done
+  # shellcheck disable=SC2086
+  [ -n "$confs" ] && grep -RHE '^[[:space:]]*(SSLCertificateFile|ssl_certificate)[[:space:]]+' $confs 2>/dev/null \
+    | awk '{i=index($0, ":"); site=substr($0, 1, i-1); sub(/.*\//, "", site); l=substr($0, i+1)
+            sub(/^[[:space:]]*[A-Za-z_]+[[:space:]]+/, "", l); gsub(/[";]/, "", l); sub(/[[:space:]].*/, "", l); print l "\t" site}' \
+    | sort -u | awk -F'\t' '{s[$1] = ($1 in s) ? s[$1] "," $2 : $2} END{for (c in s) print c "\t" s[c]}' | head -30 \
+    | while IFS=$'\t' read -r f sites; do
+      [ -r "$f" ] || continue
+      end=$(openssl x509 -enddate -noout -in "$f" 2>/dev/null | cut -d= -f2)
+      [ -n "$end" ] || continue
+      printf '%s\t%s\t%s\t%s\n' "$f" "$(date -d "$end" +%s 2>/dev/null)" "$(openssl x509 -subject -noout -in "$f" 2>/dev/null | sed 's/^subject= *//' | cut -c1-120)" "$sites"
+    done
 fi
 
 if want users; then

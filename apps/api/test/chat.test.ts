@@ -69,6 +69,28 @@ test("never-rotated logs: one finding with the files and a ready logrotate entry
   assert.match(f["rotate-big"].evidence, /access\.log 2 GB \(logrotate\)/);
 });
 
+test("logs nothing writes any more are to delete, not rotate; certificates name their enabled sites", () => {
+  const old = now - 90 * 86400;
+  const s = parseScan([
+    "@@CERT", `/etc/ssl/a.pem\t${now + 10 * 86400}\tCN = www.example.com\tsite-a.conf,site-b.conf`,
+    "@@ROTATE", `3145728\t${now}\tnone\t/srv/app/logs/server.log`, `2097152\t${old}\tnone\t/srv/app/logs/app-2026-01.log`,
+    `1048576\t${old}\tnone\t/home/app/.pm2/logs/gone-out.log`,
+    "@@BIG", `2097152\t${old}\t/srv/app/logs/app-2026-01.log`,
+    "@@END",
+  ].join("\n"));
+  assert.equal(s.certs[0].sites, "site-a.conf,site-b.conf");
+  const b = buildServer(1, azureCtx(), s);
+  const f = Object.fromEntries(b.findings.map((x) => [x.key, x]));
+  assert.match(f["logs-stale"].title, /^2 old log file\(s\) to delete \(3 GB\): not written for 90\+ days/);
+  assert.match(f["logs-stale"].evidence, /app-2026-01\.log 2 GB, last written/);
+  assert.ok(f["logs-stale"].detail?.steps?.some((x) => /lsof/.test(x)));
+  assert.match(f["rotate-none"].title, /^1 log file\(s\) need rotation/);
+  assert.ok(!f["rotate-none"].evidence.includes("app-2026-01"), "an old file is not sent to rotation");
+  assert.ok(!f["rotate-pm2"], "the stopped PM2 app's old log is to delete");
+  assert.ok(!f["big-files"], "the old log is not listed twice");
+  assert.match(f["cert:/etc/ssl/a.pem"].evidence, /site\(s\): site-a\.conf,site-b\.conf/);
+});
+
 test("a question runs only the checks it needs", () => {
   const pick = (q: string) => _test.CHECKS.filter((c) => c.words.test(q)).map((c) => c.name);
   assert.deepEqual(pick("Why is RAM high?"), ["memory"]);
@@ -156,6 +178,43 @@ test("a replaced VM: its disk still billed is found with the day its compute sto
   assert.match(snap, /CONCLUSIONS .*\nChange: this period .* vs the previous .* — (UP|DOWN) by/);
   assert.match(snap, /Savings available now .*about 300 a month in total:\n- VM app-dev \(resource group old_group\)/);
   assert.match(snap, /app-dev_datadisk_0 — Disk — old_group: .* — LEFT OVER: its VM app-dev \(rg old_group\) is stopped or deleted/);
+});
+
+test("a disk named after an old VM but attached (per Azure) to a running VM in another resource group is not a leftover", async () => {
+  const { buildCloud } = await import("../src/ai/insights.js");
+  const { vmParents } = await import("../src/routes/cloud.js");
+  const day = (n: number) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const base = "/subscriptions/s1/resourcegroups";
+  const oldVm = `${base}/grp-a/providers/microsoft.compute/virtualmachines/svc`;          // billed long ago, same group as the disk
+  const runVm = `${base}/grp-b/providers/microsoft.compute/virtualmachines/svc-dev`;      // running, another group
+  const disk = `${base}/grp-a/providers/microsoft.compute/disks/svc-dev_osdisk_1`, ip = `${base}/grp-a/providers/microsoft.network/publicipaddresses/svc-ip`;
+  const nic = `${base}/grp-b/providers/microsoft.network/networkinterfaces/svc-dev-nic`;
+  for (let n = 1; n <= 60; n++) {
+    run("INSERT INTO azure_cost_res_daily(sub, day, service, rg, resource, cost) VALUES ('s1',$1,'Storage','grp-a',$2,5)", [day(n), disk]);
+    run("INSERT INTO azure_cost_res_daily(sub, day, service, rg, resource, cost) VALUES ('s1',$1,'Virtual Network','grp-a',$2,1)", [day(n), ip]);
+    run("INSERT INTO azure_cost_res_daily(sub, day, service, rg, resource, cost) VALUES ('s1',$1,'Virtual Machines','grp-b',$2,50)", [day(n), runVm]);
+    if (n >= 55) run("INSERT INTO azure_cost_res_daily(sub, day, service, rg, resource, cost) VALUES ('s1',$1,'Virtual Machines','grp-a',$2,40)", [day(n), oldVm]);
+  }
+  run("UPDATE azure_cost_months SET res_at=$1", [Date.now() + 1]);   // the VM list is read again
+  const info = (id: string, json: unknown, error: string | null = null) => run(
+    "INSERT INTO azure_res_info(resource, json, error, at) VALUES ($1,$2,$3,$4) ON CONFLICT(resource) DO UPDATE SET json=excluded.json, error=excluded.error, at=excluded.at",
+    [id, JSON.stringify(json), error, Date.now()]);
+  // by name alone both look like leftovers of the old VM "svc"
+  assert.equal(vmParents([disk, ip]).get(disk), oldVm);
+  assert.ok(buildCloud(azureCtx()).find((x) => x.key === `orphan:${oldVm}`)?.evidence.match(/matched by name only/), "not confirmed by Azure: said so");
+  // Azure: the disk is the running VM's OS disk; the IP is free
+  info(disk, { kind: "disk", sku: "Premium_LRS", tier: "P10", sizeGb: 128, state: "Attached", managedBy: runVm, location: "x" });
+  info(ip, { kind: "ip", usedBy: null, location: "x" });
+  info(oldVm, {}, "deleted");
+  assert.equal(vmParents([disk, ip]).get(disk), runVm, "the disk belongs to the VM that uses it, across resource groups");
+  const f = buildCloud(azureCtx()).find((x) => x.key === `orphan:${oldVm}`)!;
+  assert.ok(!f.evidence.includes("svc-dev_osdisk_1"), "the running VM's disk is never a leftover");
+  assert.match(f.title, /VM svc \(resource group grp-a\) is deleted, but its public IP still cost/);
+  assert.match(f.evidence, /svc-ip .*\(Azure: attached to nothing\)/);
+  // an IP on a network card of the running VM is in use
+  info(ip, { kind: "ip", usedBy: `${nic}/ipconfigurations/ipconfig1`, location: "x" });
+  info(nic, { kind: "nic", vm: runVm, location: "x" });
+  assert.ok(!buildCloud(azureCtx()).some((x) => x.key === `orphan:${oldVm}`), "nothing left over");
 });
 
 test("a cost question on the AI insights page gets only the Azure data, even under Everything", async () => {

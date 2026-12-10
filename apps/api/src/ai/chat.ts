@@ -89,7 +89,7 @@ export function describeScan(d: ScanData): string {
   if (Object.keys(d.sshd).length) L.push(`SSH: ${Object.entries(d.sshd).map(([k, v]) => `${k} ${v}`).join(", ")}`);
   if (d.auth) L.push(`Failed SSH logins in 24 h: ${d.auth.total}${d.auth.ips.length ? ` (most from ${d.auth.ips.map(([ip, n]) => `${ip} ${n}`).join(", ")})` : ""}`);
   if (d.upd) L.push(`Pending updates: ${d.upd.total}, security ${d.upd.security}${d.info.reboot_required ? "; reboot required" : ""}`);
-  if (d.certs.length) L.push(`Certificates: ${d.certs.map((c) => `${c.subject} expires ${ts(c.end).slice(0, 10)}`).join(", ")}`);
+  if (d.certs.length) L.push(`Certificates of the enabled sites: ${d.certs.map((c) => `${c.subject}${c.sites ? ` (${c.sites})` : ""} expires ${ts(c.end).slice(0, 10)}`).join(", ")}`);
   if (d.uid0.length) L.push(`Extra uid-0 accounts: ${d.uid0.join(", ")}`);
   if (d.groups.length) L.push(`Admin groups: ${d.groups.map((g) => `${g.group}: ${g.members}`).join("; ")}`);
   if (d.failed.length) L.push(`Failed systemd units: ${d.failed.join(", ")}`);

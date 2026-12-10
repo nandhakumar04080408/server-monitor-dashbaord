@@ -473,6 +473,10 @@ export function standardDetail(key: string, quiet: string): Detail | null {
       verify: "Checked every night: this closes when the p95 is under 2 s." };
     case "rotate-none": case "rotate-pm2": case "rotate-big": return { steps: ["Add the entry shown in the action (check it first with logrotate -d).", "Run it once: sudo logrotate -f <file>.", "Check the next day that the files rotated."],
       verify: "The next scan no longer lists these files as never rotated." };
+    case "logs-stale": return { steps: ["For each file: sudo lsof <file> — no output means nothing uses it.", "If it may be needed later, copy it off the server first (or compress it: sudo gzip <file>).",
+      "Delete it: sudo rm <file>. A file a program still holds open frees its space only when emptied instead: sudo truncate -s 0 <file>.",
+      "If the program writes a new file every day or month, add a nightly cleanup so they do not pile up again: find <folder> -name '*.log' -mtime +30 -delete (in root's crontab)."],
+      verify: "The next scan no longer lists these files." };
     case "orphan": return { steps: ["Azure portal → the resource group → check nothing in it is still needed.", "A data disk may hold data: take a snapshot of it first (a snapshot costs much less than the disk).",
       "Delete in this order: network card, then public IP, then the disks.", "If the resource group held only the old VM, delete the whole group instead."],
       verify: "The resources' cost stops on the Cloud cost page within two days." };

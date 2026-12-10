@@ -124,7 +124,11 @@ export const monthly = (perHour: number | null | undefined) => (perHour == null 
 // ---------------- VM / disk properties ----------------
 export interface VmInfo { kind: "vm"; size: string; location: string; os: string; power: string | null; disks: string[] }
 export interface DiskInfo { kind: "disk"; sku: string; tier: string | null; sizeGb: number | null; state: string | null; managedBy: string | null; location: string }
-export function resInfo<T extends VmInfo | DiskInfo>(id: string): { info: T | null; error: string | null } | null {
+/** a network card and the VM it is attached to */
+export interface NicInfo { kind: "nic"; vm: string | null; location: string }
+/** a public IP and what uses it: the id of an IP configuration (of a network card, load balancer, gateway …) or a NAT gateway */
+export interface IpInfo { kind: "ip"; usedBy: string | null; location: string }
+export function resInfo<T extends VmInfo | DiskInfo | NicInfo | IpInfo>(id: string): { info: T | null; error: string | null } | null {
   const r = one<{ json: unknown; error: string | null }>("SELECT json, error FROM azure_res_info WHERE resource=$1", [id.toLowerCase()]);
   if (!r) return null;
   const j = parseJson(r.json);
@@ -143,17 +147,62 @@ async function readInfo(id: string): Promise<void> {
         power: (p.instanceView?.statuses ?? []).find((s: any) => String(s.code).startsWith("PowerState/"))?.displayStatus ?? null,
         disks: [p.storageProfile?.osDisk?.managedDisk?.id, ...(p.storageProfile?.dataDisks ?? []).map((d: any) => d.managedDisk?.id)].filter(Boolean).map((x: string) => x.toLowerCase()) } satisfies VmInfo;
       if ((json as VmInfo).size) noteVmSize(key, (json as VmInfo).size);
-    } else {
+    } else if (/\/disks\/[^/]+$/.test(key)) {
       const j = await armGet(id, "2023-10-02");
       const p = j.properties ?? {};
       json = { kind: "disk", sku: j.sku?.name ?? "", tier: p.tier ?? null, sizeGb: p.diskSizeGB ?? null, state: p.diskState ?? null,
         managedBy: j.managedBy ? String(j.managedBy).toLowerCase() : null, location: j.location ?? "" } satisfies DiskInfo;
-    }
+    } else if (/\/networkinterfaces\/[^/]+$/.test(key)) {
+      const j = await armGet(id, "2023-09-01");
+      const p = j.properties ?? {};
+      json = { kind: "nic", vm: p.virtualMachine?.id ? String(p.virtualMachine.id).toLowerCase() : null, location: j.location ?? "" } satisfies NicInfo;
+    } else if (/\/publicipaddresses\/[^/]+$/.test(key)) {
+      const j = await armGet(id, "2023-09-01");
+      const p = j.properties ?? {};
+      const by = p.ipConfiguration?.id ?? p.natGateway?.id ?? null;
+      json = { kind: "ip", usedBy: by ? String(by).toLowerCase() : null, location: j.location ?? "" } satisfies IpInfo;
+    } else return;   // other types are not read
   } catch (e: any) {
-    error = e instanceof AzureError && e.status === 403 ? "needs the Reader role on the subscription" : e instanceof AzureError && e.status === 400 && /not ?found/i.test(e.message) ? "deleted" : String(e?.message ?? e).slice(0, 200);
+    error = e instanceof AzureError && e.status === 403 ? "needs the Reader role on the subscription" : e instanceof AzureError && (e.status === 404 || (e.status === 400 && /not ?found/i.test(e.message))) ? "deleted" : String(e?.message ?? e).slice(0, 200);
   }
   run("INSERT INTO azure_res_info(resource, json, error, at) VALUES ($1,$2,$3,$4) ON CONFLICT(resource) DO UPDATE SET json=excluded.json, error=excluded.error, at=excluded.at",
     [key, JSON.stringify(json), error, Date.now()]);
+}
+
+const NIC_OF = /^(.*\/networkinterfaces\/[^/]+)\/ipconfigurations\//;
+/** Reads from Azure what really uses these disks / network cards / public IPs (and the VMs named), for partOwner.
+ *  Kept 20 hours like the other properties; needs the Reader role (without it each is "unknown"). */
+export async function readParts(ids: string[]): Promise<void> {
+  if (azureMissing().length) return;
+  for (const id of ids) await readInfo(id).catch(() => undefined);
+  for (const id of ids) {
+    const i = resInfo<IpInfo>(id)?.info;
+    const nic = i?.kind === "ip" && i.usedBy ? NIC_OF.exec(i.usedBy)?.[1] : null;
+    if (nic) await readInfo(nic).catch(() => undefined);
+  }
+}
+
+/** The Azure resource (9-segment id) an id belongs to: ".../loadbalancers/lb/frontendipconfigurations/x" → ".../loadbalancers/lb". */
+const resourceOf = (id: string) => id.split("/").slice(0, 9).join("/");
+
+export type PartState = "used" | "free" | "deleted" | "unknown";
+/** Who really uses a disk, network card or public IP, from its Azure properties (read by readParts / the nightly run):
+ *  used (owner: the VM, or another resource such as a load balancer), free (nothing uses it), deleted, or unknown
+ *  (not read yet, another type, or no Reader role — `why`). */
+export function partOwner(id: string): { state: PartState; owner: string | null; why?: string } {
+  if (!/\/(disks|networkinterfaces|publicipaddresses)\/[^/]+$/.test(id)) return { state: "unknown", owner: null };
+  const r = resInfo<DiskInfo | NicInfo | IpInfo>(id);
+  if (!r) return { state: "unknown", owner: null };
+  if (r.error === "deleted") return { state: "deleted", owner: null };
+  if (r.error || !r.info) return { state: "unknown", owner: null, why: r.error ?? undefined };
+  const i = r.info;
+  if (i.kind === "disk") return i.managedBy ? { state: "used", owner: resourceOf(i.managedBy) } : { state: "free", owner: null };
+  if (i.kind === "nic") return i.vm ? { state: "used", owner: i.vm } : { state: "free", owner: null };
+  if (!i.usedBy) return { state: "free", owner: null };
+  const nic = NIC_OF.exec(i.usedBy)?.[1];
+  if (!nic) return { state: "used", owner: resourceOf(i.usedBy) };
+  const n = partOwner(nic);   // an IP on a network card belongs to the card's VM; on a card nothing uses, it is free too
+  return n.state === "used" || n.state === "free" ? n : { state: "used", owner: nic };
 }
 
 /** Disk tier of the same size in another type: P10 (Premium SSD) → E10 (Standard SSD). */

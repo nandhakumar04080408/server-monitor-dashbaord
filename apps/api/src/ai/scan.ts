@@ -28,7 +28,7 @@ export interface ScanData {
   ports: Port[]; fw: Record<string, string>; sshd: Record<string, string>;
   auth: { total: number; ips: [string, number][] } | null;
   upd: { mgr: string; total: number; security: number } | null;
-  certs: { file: string; end: number; subject: string }[];
+  certs: { file: string; end: number; subject: string; sites: string }[];   // sites: the enabled site configs using it
   uid0: string[]; groups: { group: string; members: string }[];
   topCpu: Proc[]; topMem: Proc[]; failed: string[];
   df: { mount: string; type: string; sizeKb: number; usedKb: number; inodePct: number }[];
@@ -78,7 +78,7 @@ export function parseScan(out: string): ScanData {
         if (f[0] === "total") d.auth.total = num(f[1]); else if (f[0] === "ip") d.auth.ips.push([f[1], num(f[2])]);
         break;
       case "UPD": d.upd = { mgr: f[0], total: num(f[1]), security: num(f[2]) }; break;
-      case "CERT": if (num(f[1])) d.certs.push({ file: f[0], end: num(f[1]), subject: f[2] ?? "" }); break;
+      case "CERT": if (num(f[1])) d.certs.push({ file: f[0], end: num(f[1]), subject: f[2] ?? "", sites: f[3] ?? "" }); break;
       case "USERS": if (f[0] === "uid0") d.uid0.push(f[1]); else if (f[0] === "group") d.groups.push({ group: f[1], members: f[2] ?? "" }); break;
       // a process started a moment ago (the scan's own ps) shows a meaningless lifetime average
       case "TOPCPU": { const p = proc(f); if (p.ageS >= 60) d.topCpu.push(p); break; }

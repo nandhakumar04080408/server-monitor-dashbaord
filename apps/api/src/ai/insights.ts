@@ -15,7 +15,7 @@ import { generate, aiSettings, providerReady } from "./providers.js";
 import { scanServer, latestScan, serverConfig, type ScanData } from "./scan.js";
 import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, oversizedByHistory, type Detail, type ServerCtx } from "./decide.js";
 import { sizingHistory, resizedAt, rollupHours } from "./history.js";
-import { prefetchAzure, pruneAzureCache } from "../cloud/prices.js";
+import { prefetchAzure, pruneAzureCache, readParts, partOwner, resInfo, type VmInfo } from "../cloud/prices.js";
 
 export type Role = "security" | "performance" | "capacity" | "cost";
 export const ROLES: Role[] = ["security", "performance", "capacity", "cost"];
@@ -253,11 +253,12 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
       evidence: `${scan.oldLogs.count} rotated files in /var/log`, action: "Keep fewer rotations (logrotate rotate / maxage) or move them to cheap storage.", facts: [id] });
   }
   logRotation(scan, fact, find);
+  const staleLogs = new Set((scan?.rotate ?? []).filter(isStaleLog).map((r) => r.path));   // already in the "old logs to delete" finding
   if (scan?.busy?.length) fact("capacity", `Skipped in the last scan because the server was busy: ${scan.busy.join(", ")}`);
   const big = (scan?.big ?? []).filter((b) => b.kb >= 1048576);
   if (big.length) {
     const id = fact("capacity", `Files over 1 GB: ${big.slice(0, 6).map((b) => `${b.path} ${gb(b.kb)} GB (changed ${new Date(b.mtime * 1000).toISOString().slice(0, 10)})`).join(", ")}`);
-    const stale = big.filter((b) => b.mtime < nowS() - 30 * DAY);
+    const stale = big.filter((b) => b.mtime < nowS() - 30 * DAY && !staleLogs.has(b.path));
     if (stale.length) find({ role: "capacity", key: "big-files", severity: "info", title: `${stale.length} large file(s) not changed for 30+ days`,
       evidence: stale.slice(0, 3).map((b) => `${b.path} ${gb(b.kb)} GB`).join(", "), action: "Check whether they are still needed (old dumps, backups, logs); delete or move them.", facts: [id] });
   }
@@ -324,9 +325,9 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
     }
     for (const c of scan.certs) {
       const left = Math.floor((c.end - nowS()) / DAY);
-      const cid = fact("security", `Certificate ${c.file} (${c.subject}) expires in ${left} days`);
+      const cid = fact("security", `Certificate ${c.file} (${c.subject})${c.sites ? `, used by the enabled site(s) ${c.sites},` : ""} expires in ${left} days`);
       if (left < 30) find({ role: "security", key: `cert:${c.file}`, severity: left < 14 ? "critical" : "warning", title: left < 0 ? `Certificate expired ${-left} days ago` : `Certificate expires in ${left} days`,
-        evidence: `${c.subject} — ${c.file}`, action: "Renew it (certbot renew, or the provider's new certificate) and reload the web server.", facts: [cid] });
+        evidence: `${c.subject} — ${c.file}${c.sites ? ` — site(s): ${c.sites}` : ""}`, action: "Renew it (certbot renew, or the provider's new certificate) and reload the web server.", facts: [cid] });
     }
     if (scan.uid0.length) {
       const uid = fact("security", `Accounts with root rights (uid 0) besides root: ${scan.uid0.join(", ")}`);
@@ -346,12 +347,29 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
   return { serverId, name: srv.name, facts, findings };
 }
 
-/** Log files that are never rotated (or rotated but still huge), with the exact files and a ready logrotate entry. */
+/** A log file nothing has written for this long is finished: it needs deleting (or archiving), not rotation. */
+const STALE_LOG_DAYS = 30;
+const isStaleLog = (r: { mtime: number }) => r.mtime > 0 && r.mtime < nowS() - STALE_LOG_DAYS * DAY;
+
+/** Log files over 100 MB: the ones still written that are never rotated (or rotated but still huge), with the exact files
+ *  and a ready logrotate entry; and the ones nothing has written for 30+ days, which need deleting instead. */
 function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => string, find: (f: Omit<Finding, "facts"> & { facts?: string[] }) => void) {
-  const rot = scan?.rotate ?? [];
-  if (!rot.length) return;
+  const all = scan?.rotate ?? [];
+  if (!all.length) return;
   const size = (kb: number) => (kb >= 1048576 ? `${gb(kb)} GB` : `${Math.round(kb / 1024)} MB`);
-  const id = fact("capacity", `Log files over 100 MB: ${rot.slice(0, 8).map((r) => `${r.path} ${size(r.kb)} (rotated by: ${r.by})`).join(", ")}`);
+  const day = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
+  const id = fact("capacity", `Log files over 100 MB: ${all.slice(0, 8).map((r) => `${r.path} ${size(r.kb)} (rotated by: ${r.by}; last written ${day(r.mtime)})`).join(", ")}`);
+  const old = all.filter(isStaleLog);
+  if (old.length) {
+    const total = old.reduce((a, r) => a + r.kb, 0);
+    const newest = Math.max(...old.map((r) => r.mtime));
+    find({ role: "capacity", key: "logs-stale", severity: total >= 5 * 1048576 ? "warning" : "info",
+      title: `${old.length} old log file(s) to delete (${size(total)}): not written for ${Math.floor((nowS() - newest) / DAY)}+ days`,
+      evidence: old.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}, last written ${day(r.mtime)}`).join(", "),
+      action: `Delete them (rotation will not help: nothing writes them any more). Copy off first any that may be needed. Before deleting, check that no program holds the file open: sudo lsof <file>.`,
+      facts: [id] });
+  }
+  const rot = all.filter((r) => !isStaleLog(r));
   const none = rot.filter((r) => r.by === "none" && !r.path.includes("/.pm2/logs/"));
   if (none.length) {
     const total = none.reduce((a, r) => a + r.kb, 0);
@@ -365,13 +383,13 @@ function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => 
     const quote = (x: string) => (/\s/.test(x) ? `"${x}"` : x);
     const paths = [...groups].slice(0, 6).map(([k, fs]) => quote(fs.length === 1 ? fs[0].path : k));
     find({ role: "capacity", key: "rotate-none", severity: total >= 5 * 1048576 ? "warning" : "info",
-      title: `${none.length} log file(s) are never rotated (${size(total)})`,
+      title: `${none.length} log file(s) need rotation (${size(total)}): still written, never rotated`,
       evidence: none.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}`).join(", "),
       action: `Add /etc/logrotate.d/app-logs with:\n${paths.join(" ")} {\n  daily\n  rotate 7\n  maxsize 200M\n  compress\n  delaycompress\n  missingok\n  notifempty\n  copytruncate\n}\nCheck it first: logrotate -d /etc/logrotate.d/app-logs`, facts: [id] });
   }
   const pm2 = rot.filter((r) => r.by === "none" && r.path.includes("/.pm2/logs/"));
   if (pm2.length) find({ role: "capacity", key: "rotate-pm2", severity: "info",
-    title: `${pm2.length} PM2 log file(s) are never rotated (${size(pm2.reduce((a, r) => a + r.kb, 0))})`,
+    title: `${pm2.length} PM2 log file(s) need rotation (${size(pm2.reduce((a, r) => a + r.kb, 0))}): still written, never rotated`,
     evidence: pm2.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}`).join(", "),
     action: "As the PM2 user: pm2 install pm2-logrotate, then pm2 set pm2-logrotate:max_size 100M and pm2 set pm2-logrotate:retain 7", facts: [id] });
   const huge = rot.filter((r) => r.by !== "none" && r.kb >= 1048576);
@@ -380,15 +398,26 @@ function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => 
     action: "Rotate by size too: add maxsize 500M (and daily) to its logrotate entry, or pm2 set pm2-logrotate:max_size 100M.", facts: [id] });
 }
 
+/** The parts (and their VMs) that look left behind: still billed while the VM they are matched to is not. */
+function leftoverSuspects(az: AzureCtx): string[] {
+  const out = new Set<string>();
+  for (const [part, vm] of az.parent) if ((az.recent.get(part) ?? 0) > 0 && !((az.recent.get(vm) ?? 0) > 0)) { out.add(part); out.add(vm); }
+  return [...out];
+}
+
 /** Azure resources still billed after their VM stopped or was deleted (not about one server): one finding per VM, with
- *  the day its compute was last billed, what its leftovers cost since, and a VM of the same name elsewhere (replaced?). */
+ *  the day its compute was last billed, what its leftovers cost since, and a VM of the same name elsewhere (replaced?).
+ *  A part Azure shows attached to a running VM is never one (az.parent already follows Azure's answer); a part whose
+ *  owner Azure could not tell is marked "matched by name only". */
 export function buildCloud(az: AzureCtx): Finding[] {
   const out: Finding[] = [];
-  const byVm = new Map<string, { part: string; recent: number }[]>();
+  const byVm = new Map<string, { part: string; recent: number; state: string }[]>();
   for (const [part, vm] of az.parent) {
     const partRecent = az.recent.get(part) ?? 0;
     if (partRecent <= 0 || (az.recent.get(vm) ?? 0) > 0) continue;
-    (byVm.get(vm) ?? byVm.set(vm, []).get(vm)!).push({ part, recent: partRecent });
+    const own = partOwner(part);
+    if (own.state === "deleted") continue;
+    (byVm.get(vm) ?? byVm.set(vm, []).get(vm)!).push({ part, recent: partRecent, state: own.state });
   }
   const known = knownVms();
   const rgOfId = (id: string) => /\/resourcegroups\/([^/]+)/.exec(id)?.[1] ?? "?";
@@ -398,12 +427,27 @@ export function buildCloud(az: AzureCtx): Finding[] {
     const last = known.get(vm);
     const since = last ? one<{ c: number }>(`SELECT sum(cost) AS c FROM azure_cost_res_daily WHERE day > $1 AND resource IN (${parts.map((_, i) => `$${i + 2}`).join(",")})`, [last, ...parts.map((p) => p.part)])?.c ?? 0 : 0;
     const twin = [...known.keys()].filter((k) => k !== vm && resName(k) === resName(vm) && (az.recent.get(k) ?? 0) > 0);
-    const list = parts.sort((x, y) => y.recent - x.recent).map((p) => `${resType(p.part)} ${resName(p.part)} ≈ ${money((p.recent / 3) * 30, az.currency)}/month`);
-    out.push({ role: "cost", key: `orphan:${vm}`, severity: "warning", saving: perMonth, facts: [], detail: standardDetail("orphan", ""),
-      title: `VM ${resName(vm)} (resource group ${rgOfId(vm)}) is ${last ? "stopped or deleted" : "gone"}, but its ${parts.length === 1 ? resType(parts[0].part) : `${parts.length} parts`} still cost about ${money(perMonth, az.currency)} a month`,
+    const list = parts.sort((x, y) => y.recent - x.recent).map((p) => `${resType(p.part)} ${resName(p.part)} ≈ ${money((p.recent / 3) * 30, az.currency)}/month`
+      + (p.state === "free" ? " (Azure: attached to nothing)" : p.state === "used" ? " (Azure: attached to this VM)" : ""));
+    // the VM itself: still there but stopped (its disks are what a stopped VM costs) or deleted
+    const vmI = resInfo<VmInfo>(vm);
+    const exists = !!vmI?.info?.size, gone = vmI?.error === "deleted";
+    const unsure = parts.filter((p) => p.state === "unknown");
+    const why = unsure.length ? (partOwner(unsure[0].part).why ?? "not read yet") : "";
+    const what = parts.length === 1 ? resType(parts[0].part) : `${parts.length} parts`;
+    out.push({ role: "cost", key: `orphan:${vm}`, severity: unsure.length === parts.length ? "info" : "warning", saving: perMonth, facts: [],
+      detail: exists ? { steps: ["Ask its owner whether the VM is still needed.", "Not needed: take a snapshot of any data disk, then delete the VM and tick its disks, network card and IP in the delete dialog.",
+        "Kept for later: nothing to do — this is what it costs while stopped (a smaller disk tier lowers it)."], verify: "The resources' cost stops on the Cloud cost page within two days." }
+        : standardDetail("orphan", ""),
+      title: exists
+        ? `VM ${resName(vm)} (resource group ${rgOfId(vm)}) is stopped, but its ${what} still cost about ${money(perMonth, az.currency)} a month`
+        : `VM ${resName(vm)} (resource group ${rgOfId(vm)}) is ${gone ? "deleted" : last ? "stopped or deleted" : "gone"}, but its ${what} still cost about ${money(perMonth, az.currency)} a month`,
       evidence: `${last ? `its compute was last billed on ${last}; since then its leftovers cost ${money(since, az.currency)}` : "no compute billed for it in the copied history"}. Still billed: ${list.join(", ")}`
-        + (twin.length ? `. A running VM has the same name in resource group ${twin.map(rgOfId).join(", ")}: this one looks replaced` : ""),
-      action: `In the Azure portal check that nothing in resource group ${rgOfId(vm)} is still needed (a data disk may hold data: take a snapshot first), then delete the leftovers${twin.length ? ", or the whole resource group if it only held the old VM" : ""}.` });
+        + (twin.length ? `. A running VM has the same name in resource group ${twin.map(rgOfId).join(", ")}: this one looks replaced` : "")
+        + (unsure.length ? `. ${unsure.map((p) => resName(p.part)).join(", ")}: matched by name only — Azure could not say what uses ${unsure.length === 1 ? "it" : "them"} (${why}); check before deleting` : ""),
+      action: exists
+        ? `Decide whether VM ${resName(vm)} is still needed: if not, delete it together with its disks / IP (snapshot a data disk first); if it is kept, this is its cost while stopped.`
+        : `In the Azure portal check that nothing in resource group ${rgOfId(vm)} is still needed (a data disk may hold data: take a snapshot first), then delete the leftovers${twin.length ? ", or the whole resource group if it only held the old VM" : ""}.` });
   }
   return out;
 }
@@ -593,7 +637,14 @@ export async function runInsights(opts: { serverId?: number; force?: boolean } =
       await runServer(id, az, !!opts.force).catch((e) => { state.lastError = `${state.server}: ${e?.message ?? e}`; });
       state.done++;
     }
-    if (!opts.serverId) { saveFindings(0, buildCloud(az), ["cost"]); await runOverall(); }
+    if (!opts.serverId) {
+      // before calling anything a leftover, ask Azure what really uses each suspected part (a disk in this resource group
+      // may be attached to a running VM in another one); then match again with those answers
+      const sus = leftoverSuspects(az);
+      if (sus.length) await readParts(sus).catch((e) => { state.lastError = `Azure leftovers: ${e?.message ?? e}`; });
+      saveFindings(0, buildCloud(sus.length ? azureCtx() : az), ["cost"]);
+      await runOverall();
+    }
     if (!opts.serverId) saveInsightsSettings({ lastRun: Date.now() });
   } finally { state.running = false; state.server = ""; }
   return true;

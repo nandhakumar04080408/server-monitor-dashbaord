@@ -7,6 +7,7 @@ import { azureConfig, azureMissing, subscriptions, AzureError, DIMENSIONS, costA
 import { syncState, syncAzure, historyFrom } from "../cloud/sync.js";
 import { getBudget, setBudget, checkBudget } from "../cloud/budget.js";
 import { resourceTypeOf, typeLabel } from "../ai/snapshot.js";
+import { partOwner } from "../cloud/prices.js";
 
 const DAY = 86400000;
 /** longer periods are shown per month: a bar per day gets unreadable */
@@ -52,7 +53,9 @@ function where(sub: string, from: string, to: string, fs: { dim: string; values:
 const currencyOf = (sub: string) => one<{ c: string }>(`SELECT currency AS c FROM azure_cost_months WHERE currency<>'' ${sub === "all" ? "" : "AND sub=$1"} ORDER BY month DESC LIMIT 1`, sub === "all" ? [] : [sub])?.c ?? "";
 const fetchedAt = () => syncState.lastSync || null;
 
-/** For resource ids: the VM each disk / network card / public IP / NSG … belongs to — a resource in the same resource group
+/** For resource ids: the VM each disk / network card / public IP / NSG … belongs to. What Azure says first (a disk's
+ *  managedBy, a network card's VM, a public IP's card — read nightly, see partOwner), in any resource group; a part Azure
+ *  shows used by something else than a VM belongs to no VM. Otherwise by name: a resource in the same resource group
  *  whose name starts with the VM's name ("web-01_OsDisk_1_…", "web-01-ip", "web-01123"); the longest VM name wins. */
 /** Every VM ever billed, with the last day it had compute cost. A VM stopped or deleted months ago still owns the disks
  *  and IP it left behind, so they are matched to it (and shown as its leftovers) rather than as loose resources.
@@ -73,6 +76,11 @@ export function vmParents(ids: string[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const k of uniq) {
     if (vms.includes(k) || !k.startsWith("/subscriptions/")) continue;
+    const own = partOwner(k);
+    if (own.state === "used") {
+      if (own.owner && /\/providers\/microsoft\.compute\/virtualmachines\/[^/]+$/.test(own.owner)) out.set(k, own.owner);
+      continue;
+    }
     const i = k.indexOf("/providers/");
     const cand = byRg.get(i > 0 ? k.slice(0, i) : "") ?? [];
     const n = k.split("/").pop()!;
