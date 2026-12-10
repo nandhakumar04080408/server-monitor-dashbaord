@@ -13,7 +13,8 @@ import { manager } from "../monitor/manager.js";
 import { vmParents, knownVms } from "../routes/cloud.js";
 import { generate, aiSettings, providerReady } from "./providers.js";
 import { scanServer, latestScan, serverConfig, type ScanData } from "./scan.js";
-import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, type Detail, type ServerCtx } from "./decide.js";
+import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, oversizedByHistory, type Detail, type ServerCtx } from "./decide.js";
+import { sizingHistory, resizedAt, rollupHours } from "./history.js";
 import { prefetchAzure, pruneAzureCache } from "../cloud/prices.js";
 
 export type Role = "security" | "performance" | "capacity" | "cost";
@@ -207,8 +208,10 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
 
   // ---- capacity: oversized? disks ----
   fact("capacity", `Size ${size}; CPU 95% of the time under ${r0(cpuP95)}%, highest 1-hour average ${r0(hodAvg[0]?.v ?? 0)}%; memory 95% of the time under ${r0(ramP95)}%`);
-  const oversized = m.length && days >= 5 && cores >= 2 && cpuP95 < 25 && (hodAvg[0]?.v ?? 0) < 50 && cpuMax < 90 && ramP95 < 50;
   const vm = vmOf(serverId, az), own = vm ? az.month.get(vm) ?? 0 : 0;
+  // "larger than its load needs" only on months of history (since the VM's last resize), never on one week
+  const hist = sizingHistory(serverId, vm ? resizedAt(vm) ?? 0 : 0);
+  const oversized = cores >= 2 && oversizedByHistory(hist);
   const ctx: ServerCtx = { serverId, name: srv.name, cores, ramGb, days, m, cpuP95, ramP95, cpuAvg, cpuMax, logIds, vm, computeBill: own, currency: az.currency || "USD",
     quiet: quietShare != null ? { share: quietShare, start: quietStart } : null, nonProd: /dev|test|stag|uat|qa|demo/i.test(srv.name), since };
   const hours = m.length ? hourly(ctx) : [];
@@ -216,7 +219,7 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
   if (findings.some((f) => f.key === "peak-tight")) for (let i = findings.length - 1; i >= 0; i--) if (findings[i].key === "cpu-high" || findings[i].key === "ram-high") findings.splice(i, 1);
   const dec = vm && az.month.has(vm) ? vmDecisions(ctx, hours, find) : { rightsized: false, priced: false };
   if (oversized && !dec.priced) find({ role: "capacity", key: "oversized", severity: "info", title: "Larger than its load needs",
-    evidence: `CPU 95% of the time under ${r0(cpuP95)}%, memory under ${r0(ramP95)}% (${size})${peakUsers ? `, peak ${peakUsers} users an hour` : ""}`,
+    evidence: `over ${hist!.days} days: the busiest 5 minutes under ${r0(hist!.busyP95)}% in 95% of hours (highest ${r0(hist!.busyMax)}%), memory at most ${r0(hist!.ramMax)}% (${size})${peakUsers ? `, peak ${peakUsers} users an hour` : ""}`,
     action: `About half the size (${Math.max(1, cores / 2)} vCPU) would still leave room for peaks. Resize in a quiet hour after checking monthly peaks.`, facts: [facts.capacity[facts.capacity.length - 1].id, fUsers].filter(Boolean) });
 
   for (const d of scan?.df ?? []) {
@@ -431,7 +434,7 @@ const ROLE_TASK: Record<Role | "overall", string> = {
   performance: "Area: performance. Say what overloads the server or makes its APIs fail, which process is responsible, and how to reduce it.",
   capacity: "Area: capacity. Is the server too big or too small for its users and load? What disk space can be freed?",
   cost: "Area: cost. How to pay less for this server and its Azure resources without hurting users; state the saving.",
-  overall: "Area: the whole estate. From the findings below pick the 5 actions to do first and say why; cite them as [F<n>].",
+  overall: "Area: the whole estate. From the findings below pick the 5 actions to do first and say why; cite them as [F<n>]. Start every line with the server's name (or Azure) and never refer to another line or a fact number in the text.",
 };
 const CTX = 4096, MAX_OUT = 320;
 
@@ -458,11 +461,11 @@ export function cleanNote(text: string, ids: Set<string>): string {
   const out: string[] = [];
   for (const raw of text.split("\n")) {
     const l = raw.trim().replace(/^(?:[-*•]|\d+[.)])\s*/, "");
-    if (!l || l === raw.trim() && !/^[[(]?F\d+/.test(l)) continue;   // a list line, or one starting with a citation
-    const cites = [...l.matchAll(/[[(]\s*(F\d+(?:\s*[,;&]\s*F\d+)*)\s*[\])]/g)];
+    if (!l || l === raw.trim() && !/^[[(]?[A-Z]\d+/.test(l)) continue;   // a list line, or one starting with a citation
+    const cites = [...l.matchAll(/[[(]\s*([A-Z]\d+(?:\s*[,;&]\s*[A-Z]\d+)*)\s*[\])]/g)];
     const refs = cites.flatMap((c) => c[1].split(/\s*[,;&]\s*/));
     if (!refs.length || !refs.every((r) => ids.has(r))) continue;
-    const body = l.replace(/[[(]\s*F\d+(?:\s*[,;&]\s*F\d+)*\s*[\])]\s*/g, "").trim();
+    const body = l.replace(/[[(]\s*[A-Z]\d+(?:\s*[,;&]\s*[A-Z]\d+)*\s*[\])]\s*/g, "").trim();
     if (body.length < 8) continue;
     out.push(`- [${[...new Set(refs)].join(", ")}] ${body}`.slice(0, 320));
   }
@@ -507,12 +510,44 @@ async function runServer(id: number, az: AzureCtx, force: boolean) {
   }
   const b = buildServer(id, az, scan);
   saveFindings(id, b.findings);
+  try { if ((await noteServer(id, b)) === "limit") state.limitHit = true; }
+  catch (e: any) { state.lastError = `${b.name}: ${e?.message ?? e}`; }
+}
+
+/** The advice for one server: ONE model call for all its areas that have something to act on (each area's facts are
+ *  cited with its own letter: S security, P performance, C capacity, K cost); an area with nothing to act on gets
+ *  "No action needed" without a call; nothing is asked again while the facts stay the same. */
+const LETTER: Record<Role, string> = { security: "S", performance: "P", capacity: "C", cost: "K" };
+async function noteServer(serverId: number, b: Built): Promise<"asked" | "same" | "limit" | "none"> {
+  const header = `SERVER ${b.name} — last ${WINDOW_DAYS} days`;
+  const active: { role: Role; facts: Fact[]; findings: string[]; text: string }[] = [];
   for (const role of ROLES) {
-    const fs = b.findings.filter((f) => f.role === role && f.severity !== "info").map((f) => `${f.title} (${f.facts.join(",")})`);
-    const header = `SERVER ${b.name} — last ${WINDOW_DAYS} days`;
-    try { if ((await note(id, role, header, b.facts[role], fs)) === "limit") state.limitHit = true; }
-    catch (e: any) { state.lastError = `${b.name} / ${role}: ${e?.message ?? e}`; }
+    const map = new Map(b.facts[role].map((f, i) => [f.id, `${LETTER[role]}${i + 1}`]));
+    const facts = b.facts[role].map((f) => ({ id: map.get(f.id)!, text: f.text }));
+    const findings = b.findings.filter((f) => f.role === role && f.severity !== "info").map((f) => `${f.title} (${f.facts.map((x) => map.get(x) ?? x).join(",")})`);
+    if (!findings.length) { await note(serverId, role, header, b.facts[role], []); continue; }   // no call
+    active.push({ role, facts, findings, text: `${facts.map((f) => `[${f.id}] ${f.text}`).join("\n")}\nProblems found by rules:\n${findings.map((x) => `- ${x}`).join("\n")}` });
   }
+  if (!active.length) return "none";
+  const text = `${header}\n\n${active.map((a) => `AREA ${a.role.toUpperCase()}: ${ROLE_TASK[a.role].replace(/^Area: \w+\. /, "")}\n${a.text}`).join("\n\n")}`;
+  const hash = createHash("sha1").update(text).digest("hex");
+  const prev = q<{ role: string; facts_hash: string }>("SELECT role, facts_hash FROM ai_notes WHERE server_id=$1", [serverId]);
+  if (active.every((a) => prev.find((p) => p.role === a.role)?.facts_hash === hash)) return "same";
+  if (!providerReady("local")) return "none";
+  if (tokensUsed() >= insightsSettings().monthlyTokens) return "limit";
+  const task = `For each AREA below give at most 3 lines, each citing that area's facts. Areas: ${active.map((a) => a.role).join(", ")}.`;
+  const a = await generate("local", SYSTEM, `${task}\n\n${text}`, undefined, { ctx: CTX, maxTokens: Math.min(480, 140 * active.length), direct: true });
+  const ti = a.tokensIn ?? Math.ceil((SYSTEM.length + text.length) / 3.5), to = a.tokensOut ?? Math.ceil(a.text.length / 3.5);
+  recordUsage(ti, to);
+  const ids = new Set(active.flatMap((x) => x.facts.map((f) => f.id)));
+  const lines = cleanNote(a.text, ids).split("\n").filter(Boolean);
+  for (const x of active) {
+    const own = lines.filter((l) => new RegExp(`^- \\[${LETTER[x.role]}\\d`).test(l)).slice(0, 3).join("\n") || "- The model gave no usable advice for these facts.";
+    run(`INSERT INTO ai_notes(server_id, role, text, facts, facts_hash, model, tokens_in, tokens_out) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      ON CONFLICT(server_id, role) DO UPDATE SET text=excluded.text, facts=excluded.facts, facts_hash=excluded.facts_hash, model=excluded.model,
+        tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, created_at=unixepoch()`, [serverId, x.role, own, `${header}\n${x.text}`, hash, a.model, ti, to]);
+  }
+  return "asked";
 }
 
 /** The overall note: the open findings of every server, most severe first (at most 25). */
@@ -522,8 +557,23 @@ async function runOverall() {
      WHERE f.status='open' AND f.severity <> 'info' ORDER BY CASE f.severity WHEN 'critical' THEN 0 ELSE 1 END, COALESCE(f.saving,0) DESC LIMIT 25`);
   const facts = rows.map((r, i) => ({ id: `F${i + 1}`, text: `${r.severity.toUpperCase()} ${r.server ?? "Azure"}: ${r.title} — ${r.evidence}`.slice(0, 260) }));
   if (!facts.length) { run("DELETE FROM ai_notes WHERE server_id=0 AND role='overall'"); return; }
-  try { if ((await note(0, "overall", "ALL SERVERS — open findings", facts, [])) === "limit") state.limitHit = true; }
-  catch (e: any) { state.lastError = `overall: ${e?.message ?? e}`; }
+  try {
+    const r = await note(0, "overall", "ALL SERVERS — open findings", facts, []);
+    if (r === "limit") state.limitHit = true;
+    if (r === "asked") {
+      const where = new Map(rows.map((x, i) => [`F${i + 1}`, x.server ?? "Azure"]));
+      const cur = one<{ text: string }>("SELECT text FROM ai_notes WHERE server_id=0 AND role='overall'")?.text ?? "";
+      const named = cur.split("\n").map((l) => {
+        const m = /^- \[([^\]]+)\]\s*(.*)$/.exec(l);
+        if (!m) return l;
+        const names = [...new Set(m[1].split(/,\s*/).map((id) => where.get(id)).filter(Boolean))] as string[];
+        const body = m[2].replace(/\s*\(?\b(?:same as|see|like|as in)\s+F\d+\)?[;:,.]?/gi, "").replace(/\s*\(F\d+(?:,\s*F\d+)*\)/g, "").replace(/\bF\d+\b/g, "").trim();
+        const missing = names.filter((n) => !body.toLowerCase().includes(n.toLowerCase()));
+        return `- [${m[1]}] ${missing.length ? `${missing.join(", ")}: ` : ""}${body}`;
+      }).join("\n");
+      run("UPDATE ai_notes SET text=$1 WHERE server_id=0 AND role='overall'", [named]);
+    }
+  } catch (e: any) { state.lastError = `overall: ${e?.message ?? e}`; }
 }
 
 /** One server (`serverId`) or all of them. Runs one at a time; a second call while running is refused. */
@@ -533,6 +583,7 @@ export async function runInsights(opts: { serverId?: number; force?: boolean } =
     : q<{ id: number }>("SELECT id FROM servers WHERE enabled AND NOT deleting ORDER BY sort_order, name").map((r) => r.id);
   Object.assign(state, { running: true, startedAt: Date.now(), done: 0, total: ids.length, lastError: null, limitHit: false, server: "" });
   try {
+    rollupHours();
     const az = azureCtx();
     const linked = [...new Set(ids.map((id) => vmOf(id, az)).filter((v): v is string => !!v))];
     if (linked.length) await prefetchAzure(linked, az.currency).then((r) => { if (r.errors.length) state.lastError = `Azure sizes / prices: ${r.errors.slice(0, 2).join("; ")}`; })
@@ -542,8 +593,7 @@ export async function runInsights(opts: { serverId?: number; force?: boolean } =
       await runServer(id, az, !!opts.force).catch((e) => { state.lastError = `${state.server}: ${e?.message ?? e}`; });
       state.done++;
     }
-    if (!opts.serverId) saveFindings(0, buildCloud(az), ["cost"]);
-    await runOverall();
+    if (!opts.serverId) { saveFindings(0, buildCloud(az), ["cost"]); await runOverall(); }
     if (!opts.serverId) saveInsightsSettings({ lastRun: Date.now() });
   } finally { state.running = false; state.server = ""; }
   return true;
@@ -551,11 +601,23 @@ export async function runInsights(opts: { serverId?: number; force?: boolean } =
 
 /** Every 10 minutes: the nightly run, once a day after the report hour (UTC). */
 export function startInsights(log: (m: string) => void) {
+  const retried = new Map<number, number>();
   const tick = () => {
+    try { rollupHours(); } catch (e: any) { log(`AI insights history: ${e?.message ?? e}`); }
     const s = aiSettings(), last = insightsSettings().lastRun, now = new Date();
-    if (state.running || now.getUTCHours() < s.reportHour) return;
-    if (last && new Date(last).toISOString().slice(0, 10) === now.toISOString().slice(0, 10)) return;
-    void runInsights().catch((e) => log(`AI insights: ${e?.message ?? e}`));
+    if (state.running) return;
+    if (now.getUTCHours() >= s.reportHour && !(last && new Date(last).toISOString().slice(0, 10) === now.toISOString().slice(0, 10))) {
+      void runInsights().catch((e) => log(`AI insights: ${e?.message ?? e}`));
+      return;
+    }
+    // a server whose last scan failed is scanned again once it is reachable (at most once an hour each)
+    const failed = q<{ server_id: number }>(`SELECT a.server_id FROM ai_scans a JOIN servers v ON v.id=a.server_id JOIN (SELECT server_id, max(id) AS id FROM ai_scans GROUP BY server_id) m ON m.id=a.id
+      WHERE NOT a.ok AND v.enabled AND NOT v.deleting`).map((r) => r.server_id)
+      .filter((id) => manager.get(id)?.live.online && Date.now() - (retried.get(id) ?? 0) > 3600_000 && (serverConfig(id)?.scan ?? 1));
+    if (!failed.length) return;
+    void (async () => {
+      for (const id of failed) { retried.set(id, Date.now()); await runInsights({ serverId: id, force: true }).catch((e) => log(`AI insights: ${e?.message ?? e}`)); }
+    })();
   };
   setTimeout(tick, 120_000);
   setInterval(tick, 10 * 60_000);

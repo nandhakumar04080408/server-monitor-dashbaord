@@ -304,7 +304,7 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
       {(up || cfg.groupBy === "ResourceId") && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
           {up && !cfg.widgets.trend && <button className="btn text-xs" onClick={back}><ChevronLeft size={13} />Back to all {dimLabel(st.dimensions, up.dim).toLowerCase()}s</button>}
-          {cfg.groupBy === "ResourceId" && <span className="text-xs text-muted">Each resource by its Azure name. Click one for its daily cost, its parts and what it is charged for.</span>}
+          
           {cfg.groupBy === "ResourceId" && (
             <span className="ml-auto inline-flex items-center gap-2 text-xs" title="A VM's OS / data disks, network card and public IP are billed separately (under Storage, Virtual Network …). On: each VM shows its full cost.">
               <Toggle checked={cfg.combine} onChange={(v) => set({ combine: v })} />Count each VM with its disks, network card and IP</span>)}
@@ -350,7 +350,6 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
       )}
       {cfg.widgets.table && data.data && data.data.rows.length > 0 && <CostTable d={data.data} groupBy={cfg.groupBy} dims={st.dimensions} money={money} onPick={drill} />}
 
-      <p className="text-[11px] text-muted">Azure updates cost data a few times a day, so the latest day is usually incomplete. The dashboard keeps its own copy, read again from Azure every {st.cacheMin ?? 60} minutes; Refresh reads this month now. Dates are UTC.</p>
 
       {budgetOpen && <BudgetModal value={st.budget ?? { amount: null, warnForecast: true }} onClose={() => setBudgetOpen(false)} onSaved={() => { setBudgetOpen(false); qc.invalidateQueries({ queryKey: ["azure-status"] }); }} />}
       {customize && <CustomizeModal cfg={cfg} onClose={() => setCustomize(false)} onApply={(c) => { setCfg(c); setCustomize(false); }} />}
@@ -581,14 +580,14 @@ function BudgetModal({ value, onClose, onSaved }: { value: { amount: number | nu
       <button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!b || m.isPending} onClick={() => m.mutate(b)}>Save</button></>}>
       {m.error && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2 mb-3">{String((m.error as any).message)}</div>}
       <div className="space-y-4">
-        <Field label="Budget per month" hint="For the whole Azure bill (all subscriptions). Everyone sees it on this page.">
+        <Field label="Budget per month">
           <NumberInput decimals min={0} placeholder="e.g. 5000" value={b} onChange={setB} />
         </Field>
         <div className="text-xs rounded-lg bg-panel2 px-3 py-2 space-y-1">
           <div><b>Alert when this month's cost goes over the budget</b> — critical, with a push notification. Checked every time costs are read from Azure (hourly).</div>
         </div>
         <div className="flex items-center justify-between gap-3">
-          <div><div className="text-sm">Also warn early</div><div className="text-[11px] text-muted">A warning as soon as the month's forecast goes over the budget, checked hourly from the first days of the month. It can come weeks before the money is actually spent.</div></div>
+          <div><div className="text-sm">Also warn early</div></div>
           <Toggle checked={warn} onChange={setWarn} />
         </div>
       </div>
@@ -630,7 +629,6 @@ function CustomizeModal({ cfg, onClose, onApply }: { cfg: ViewConfig; onClose: (
         <Field label="Cost over time drawn as">
           <Segmented value={c.chart} onChange={(v) => setC({ ...c, chart: v })} options={[{ id: "bar", label: "Stacked bars" }, { id: "area", label: "Stacked area" }, { id: "line", label: "Lines" }]} />
         </Field>
-        <p className="text-[11px] text-muted">Changes apply to what you see now. Save them as a view (Save / Save as) to keep them and open the page with them.</p>
       </div>
     </Modal>
   );

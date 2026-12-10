@@ -82,7 +82,7 @@ test("a question runs only the checks it needs", () => {
 
 test("the pane's title and suggestions follow the page", () => {
   assert.equal(scopeInfo({ kind: "server", id: 1 }).title, "Server web-1");
-  assert.match(scopeInfo({ kind: "azure" }).hint, /Azure cost/);
+  assert.equal(scopeInfo({ kind: "azure" }).title, "Azure cost");
   assert.equal(scopeInfo({ kind: "global" }).title, "All servers");
 });
 

@@ -28,27 +28,27 @@ const ts = (s: number) => new Date(s * 1000).toISOString().slice(0, 16).replace(
 const list = (items: string[]) => items.map((x) => `\n  - ${x}`).join("");
 
 // ---------------- what the pane shows for each page ----------------
-export function scopeInfo(s: Scope): { title: string; hint: string; suggestions: string[] } {
+export function scopeInfo(s: Scope): { title: string; suggestions: string[] } {
   if (s.kind === "server" && s.id) {
     const r = one<{ name: string }>("SELECT name FROM servers WHERE id=$1", [s.id]);
-    return { title: r ? `Server ${r.name}` : "Server", hint: "Ask about this server — the answer checks it live (read-only).",
+    return { title: r ? `Server ${r.name}` : "Server",
       suggestions: ["Why is RAM high?", "What uses CPU right now?", "Which log files need rotation?", "Find issues on this server", "Is this server too big for its load?"] };
   }
   if (s.kind === "process" && s.id) {
     const r = one<{ name: string; server: string }>("SELECT p.display_name AS name, s.name AS server FROM processes p JOIN servers s ON s.id=p.server_id WHERE p.id=$1", [s.id]);
-    return { title: r ? `${r.name} on ${r.server}` : "Process", hint: "Ask about this process: its memory, CPU, restarts and recent errors.",
+    return { title: r ? `${r.name} on ${r.server}` : "Process",
       suggestions: ["Why does it restart?", "Show its recent errors", "Is its memory growing?", "How much CPU does it use?"] };
   }
   if (s.kind === "service" && s.id) {
     const r = one<{ name: string }>("SELECT name FROM omn_services WHERE id=$1", [s.id]);
-    return { title: r ? `API ${r.name}` : "API", hint: "Ask about this API: failures, slow endpoints, traffic.",
+    return { title: r ? `API ${r.name}` : "API",
       suggestions: ["Why are requests failing?", "Which endpoints are slowest?", "When is traffic highest?", "Is its server the cause?"] };
   }
-  if (s.kind === "azure") return { title: "Azure cost", hint: "Ask about Azure cost: what changed, what to cut, per resource.",
+  if (s.kind === "azure") return { title: "Azure cost",
     suggestions: ["Why did the cost go up?", "What can we cut this month?", "Which VMs are too big?", "Which resources are left without a VM?"] };
-  if (s.kind === "alerts") return { title: "Alerts", hint: "Ask about the alerts: what needs attention, what repeats.",
+  if (s.kind === "alerts") return { title: "Alerts",
     suggestions: ["What needs attention now?", "Which alerts repeat most?", "Which server causes most alerts?"] };
-  return { title: "All servers", hint: "Ask about the whole estate: servers, APIs, cost and findings.",
+  return { title: "All servers",
     suggestions: ["Which server needs attention first?", "Where can we save money?", "Any security risks?", "Which APIs fail most?"] };
 }
 

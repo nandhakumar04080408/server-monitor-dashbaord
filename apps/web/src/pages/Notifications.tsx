@@ -21,7 +21,7 @@ export default function NotificationsPage() {
   });
   return (
     <div className="space-y-4">
-      <div><h1 className="text-2xl font-semibold">Notifications</h1><p className="text-sm text-muted">Alerts are pushed to phones through Firebase Cloud Messaging (FCM) and sent by email to the people below.</p></div>
+      <div><h1 className="text-2xl font-semibold">Notifications</h1></div>
       <h2 className="text-lg font-semibold pt-1">Push to phones</h2>
       <div className="card p-4 flex flex-wrap items-center gap-3">
         {cfg?.configured ? <CheckCircle2 className="text-good" /> : <AlertTriangle className="text-warn" />}
@@ -34,10 +34,10 @@ export default function NotificationsPage() {
       <div className="card">
         <div className="px-4 py-3 border-b border-line flex items-center"><div className="font-semibold">Subscribers (devices)</div>
           {isAdmin() && <button className="btn-primary ml-auto" onClick={() => setAdd(true)}><Plus size={14} />Add device</button>}</div>
-        {!subs.length ? <Empty title="No devices yet">Add the FCM registration token from your monitoring app for every person who should get alerts.</Empty> : (
-          <table className="w-full"><thead><tr>{["Name", "Token", "Platform", "Receives", "Last delivered", "Enabled", ""].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+        {!subs.length ? <Empty title="No devices yet" /> : (
+          <table className="w-full"><thead><tr>{["Name", "Platform", "Receives", "Last delivered", "Enabled", ""].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
             <tbody>{subs.map((s) => (
-              <tr key={s.id}><td className="td font-medium">{s.name}</td><td className="td font-mono text-xs">{s.token_preview}</td><td className="td">{s.platform}</td>
+              <tr key={s.id}><td className="td font-medium">{s.name}</td><td className="td">{s.platform}</td>
                 <td className="td"><select className="input py-1" value={s.min_severity} disabled={!isAdmin()} onChange={(e) => patch.mutate({ id: s.id, min_severity: e.target.value })}>
                   <option value="info">Everything</option><option value="warning">Warnings + critical</option><option value="critical">Critical only</option></select></td>
                 <td className="td text-xs">{s.last_error ? <span className="text-crit" title={s.last_error}>failed</span> : ago(s.last_success)}</td>
@@ -228,8 +228,7 @@ function ScopeEditor({ scoped, scope, onChange }: { scoped: boolean; scope: Scop
     <div className="rounded-lg border border-line p-3 space-y-3">
       <label className="flex items-start gap-2 text-sm cursor-pointer">
         <Toggle checked={scoped} onChange={(v) => onChange(v, scope)} />
-        <span><span className="font-medium">Only for selected servers, processes and APIs</span>
-          <span className="block text-[11px] text-muted">Off: every alert of the chosen severity. On: only alerts about what is ticked below — a server includes everything on it; a process includes the APIs it serves.</span></span>
+        <span><span className="font-medium">Only for selected servers, processes and APIs</span></span>
       </label>
       {scoped && <>
         <div className="relative"><Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" /><input className="input pl-8" value={find} onChange={(e) => setFind(e.target.value)} placeholder="Find a server, process or API…" /></div>

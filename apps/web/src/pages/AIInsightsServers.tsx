@@ -35,18 +35,18 @@ const ROLES: { id: Role; label: string; icon: any }[] = [
 const SEV: Record<Severity, string> = { critical: "bg-crit/15 text-crit", warning: "bg-warn/15 text-warn", info: "bg-panel2 text-muted" };
 const money = (v: number, cur: string) => `${v >= 100 ? Math.round(v).toLocaleString() : v.toFixed(1)} ${cur}`.trim();
 /** the model cites facts as [F3]: kept for checking ("Data sent"), not shown in the advice */
-const adviceLines = (t: string) => t.split("\n").map((l) => l.replace(/^-\s*/, "").replace(/\s*\[F\d+(?:,\s*F\d+)*\]\s*/g, " ").trim()).filter(Boolean);
-const kTokens = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+const adviceLines = (t: string) => t.split("\n").map((l) => l.replace(/^-\s*/, "").replace(/\s*\[[A-Z]\d+(?:,\s*[A-Z]\d+)*\]\s*/g, " ").trim()).filter(Boolean);
 
 export function InsightsTab({ admin }: { admin: boolean }) {
   const qc = useQueryClient();
   const v = useQuery<View>({ queryKey: ["ai-insights"], queryFn: () => api("/api/ai/insights"),
     refetchInterval: (q) => (q.state.data?.state.running ? 4000 : 60000) });
-  const runAll = useMutation({ mutationFn: () => api("/api/ai/insights/run", { confirm: "Scan every server and update the insights now? Each server runs a light read-only scan.", body: {} }),
+  const runAll = useMutation({ mutationFn: () => api("/api/ai/insights/run", { confirm: "Check all servers now?", body: {} }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-insights"] }) });
   const [open, setOpen] = useState<number | null>(null);
   const [cfg, setCfg] = useState<ServerView | null>(null);
   const [data, setData] = useState<{ serverId: number; role: string; title: string } | null>(null);
+  const [list, setList] = useState<"critical" | "warning" | "saving" | null>(null);
 
   if (v.isLoading) return <Spinner />;
   if (v.error) return <div className="card p-4 text-sm text-crit">{String((v.error as any).message)}</div>;
@@ -57,24 +57,22 @@ export function InsightsTab({ admin }: { admin: boolean }) {
     <div className="space-y-4">
       {/* summary */}
       <div className="card p-4 flex flex-wrap items-center gap-x-6 gap-y-2">
-        <Stat label="Critical" value={d.overall.critical} tone={d.overall.critical ? "text-crit" : ""} />
-        <Stat label="Warnings" value={d.overall.warning} tone={d.overall.warning ? "text-warn" : ""} />
-        <Stat label="Possible saving / month" value={d.overall.saving ? money(d.overall.saving, d.currency) : "–"} tone={d.overall.saving ? "text-good" : ""} />
+        <Stat label="Critical" value={d.overall.critical} tone={d.overall.critical ? "text-crit" : ""} onClick={d.overall.critical ? () => setList("critical") : undefined} />
+        <Stat label="Warnings" value={d.overall.warning} tone={d.overall.warning ? "text-warn" : ""} onClick={d.overall.warning ? () => setList("warning") : undefined} />
+        <Stat label="Possible saving / month" value={d.overall.saving ? money(d.overall.saving, d.currency) : "–"} tone={d.overall.saving ? "text-good" : ""} onClick={d.overall.saving ? () => setList("saving") : undefined} />
         <div className="text-xs text-muted">
           {st.running ? <span className="inline-flex items-center gap-1.5 text-accent"><Loader2 size={13} className="animate-spin" />Checking {st.server || "…"} ({st.done + 1} of {st.total})</span>
             : d.lastRun ? `Last checked ${ago(d.lastRun)}` : "Not checked yet"}
-          <div title="Tokens the local model used this month for the advice (the findings need none)">Model: {kTokens(d.usage.used)} of {kTokens(d.usage.limit)} tokens this month</div>
         </div>
         {admin && <button className="btn-primary ml-auto" disabled={st.running || runAll.isPending} onClick={() => runAll.mutate()}>
           {st.running ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}Check all now</button>}
       </div>
-      {st.limitHit && <div className="rounded-lg bg-warn/10 text-sm px-3 py-2">The monthly token limit is reached: findings still update, the model's advice waits for next month (or a higher limit in Settings).</div>}
+      {st.limitHit && <div className="rounded-lg bg-warn/10 text-sm px-3 py-2">Monthly token limit reached.</div>}
       {st.lastError && !st.running && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{st.lastError}</div>}
       {runAll.error && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{String((runAll.error as any).message)}</div>}
 
       {never ? (
-        <div className="card"><Empty icon={ShieldCheck} title="No insights yet">
-          <span className="text-xs text-muted">They are worked out every night after the hour set in Settings{admin ? ", or now with “Check all now”" : ""}.</span></Empty></div>
+        <div className="card"><Empty icon={ShieldCheck} title="No insights yet"></Empty></div>
       ) : <>
         {d.overall.note && d.overall.note.text !== "- No action needed." && (
           <div className="card p-4">
@@ -99,12 +97,32 @@ export function InsightsTab({ admin }: { admin: boolean }) {
 
       {cfg && <ServerSettings s={cfg} onClose={() => setCfg(null)} />}
       {data && <DataModal {...data} onClose={() => setData(null)} />}
+      {list && <FindingsList d={d} kind={list} onClose={() => setList(null)} />}
     </div>
   );
 }
 
-function Stat({ label, value, tone }: { label: string; value: string | number; tone?: string }) {
-  return <div><div className={clsx("text-xl font-semibold tabular-nums", tone)}>{value}</div><div className="text-[11px] text-muted">{label}</div></div>;
+function Stat({ label, value, tone, onClick }: { label: string; value: string | number; tone?: string; onClick?: () => void }) {
+  const body = <><div className={clsx("text-xl font-semibold tabular-nums", tone)}>{value}</div><div className="text-[11px] text-muted">{label}</div></>;
+  return onClick ? <button className="text-left rounded-lg -mx-2 -my-1 px-2 py-1 hover:bg-panel2" onClick={onClick}>{body}</button> : <div>{body}</div>;
+}
+
+/** The open findings behind a summary number: the savings (largest first), or the critical / warning ones — each with
+ *  its options, steps and check. */
+function FindingsList({ d, kind, onClose }: { d: View; kind: "critical" | "warning" | "saving"; onClose: () => void }) {
+  const all = [...d.cloud.map((f) => ({ f, where: "Azure" })), ...d.servers.flatMap((s) => s.findings.map((f) => ({ f, where: s.name })))].filter((x) => x.f.status === "open");
+  const rows = kind === "saving" ? all.filter((x) => (x.f.saving ?? 0) > 0).sort((a, b) => (b.f.saving ?? 0) - (a.f.saving ?? 0))
+    : all.filter((x) => x.f.severity === kind);
+  const title = kind === "saving" ? `Possible saving — ${money(d.overall.saving, d.currency)} / month` : kind === "critical" ? "Critical" : "Warnings";
+  return (
+    <Modal wide title={title} onClose={onClose}>
+      <div className="divide-y divide-line -mx-1 max-h-[75vh] overflow-y-auto">
+        {rows.map(({ f, where }) => (
+          <div key={f.id}><div className="px-3 pt-2 text-[11px] uppercase tracking-wide text-muted">{where}</div><FindingRow f={f} currency={d.currency} expanded={kind === "saving"} /></div>))}
+        {!rows.length && <div className="text-sm text-muted p-3">None open.</div>}
+      </div>
+    </Modal>
+  );
 }
 
 function ServerRow({ s, open, onToggle, admin, running, currency, onSettings, onData }: {
@@ -132,7 +150,7 @@ function ServerRow({ s, open, onToggle, admin, running, currency, onSettings, on
           {!s.counts.critical && !s.counts.warning && openF.length === 0 && s.scan && <span className="text-good">No issues</span>}
           {s.saving > 0 && <span className="text-good">save {money(s.saving, currency)}/mo</span>}
           <span className="text-muted w-[150px] text-right truncate" title={s.scan?.error ?? undefined}>
-            {!s.config.scan ? "scan off" : !s.scan ? "not scanned yet" : s.scan.ok ? `scanned ${ago(s.scan.ts)}` : <span className="text-crit">scan failed {ago(s.scan.ts)}</span>}</span>
+            {!s.config.scan ? "scan off" : !s.scan ? "not scanned yet" : s.scan.ok ? `scanned ${ago(s.scan.ts)}` : <span className="text-crit" title={s.scan.error ?? undefined}>scan failed {ago(s.scan.ts)}</span>}</span>
         </span>
       </button>
       {open && (
@@ -152,7 +170,7 @@ function ServerRow({ s, open, onToggle, admin, running, currency, onSettings, on
 
           {note && (
             <div className="rounded-lg bg-accent/5 border border-accent/20 px-3 py-2">
-              <div className="flex items-baseline gap-2 text-xs text-muted mb-1"><span className="font-medium text-ink">Advice</span><span>— check each step before running it</span>
+              <div className="flex items-baseline gap-2 text-xs text-muted mb-1"><span className="font-medium text-ink">Advice</span>
                 {note.model ? `${note.model} · ${ago(note.created_at)}` : ""}
                 <button className="ml-auto text-accent hover:underline inline-flex items-center gap-1" onClick={() => onData(role, `${s.name} — ${ROLES.find((r) => r.id === role)!.label}`)}><Eye size={12} />Data sent</button></div>
               <ul className="list-disc pl-5 text-sm space-y-0.5">{adviceLines(note.text).map((l, i) => <li key={i}>{l}</li>)}</ul>
@@ -166,11 +184,11 @@ function ServerRow({ s, open, onToggle, admin, running, currency, onSettings, on
   );
 }
 
-function FindingRow({ f, currency }: { f: Finding; currency: string }) {
+function FindingRow({ f, currency, expanded }: { f: Finding; currency: string; expanded?: boolean }) {
   const qc = useQueryClient();
   const set = useMutation({ mutationFn: (status: Finding["status"]) => api(`/api/ai/findings/${f.id}`, { method: "PUT", confirm: false, body: { status } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-insights"] }) });
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!expanded);
   const d = f.detail, has = !!d && !!(d.why?.length || d.options?.length || d.steps?.length || d.verify || d.hours?.length);
   return (
     <div className={clsx("px-3 py-2.5 flex gap-3", f.status !== "open" && "opacity-60")}>
@@ -211,8 +229,7 @@ function ServerSettings({ s, onClose }: { s: ServerView; onClose: () => void }) 
         <div className="space-y-4">
           {save.error && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{String((save.error as any).message)}</div>}
           <div className="flex items-start justify-between gap-3">
-            <div><div className="text-sm">Daily scan</div>
-              <div className="text-[11px] text-muted">Read-only, once a day at the lowest priority, at most 5 minutes; skipped when the server is busy. Needed for security, disk and process findings.</div></div>
+            <div className="text-sm">Daily scan</div>
             <Toggle checked={scan ?? c.data!.scan} onChange={setScan} />
           </div>
           <Field label="Azure VM" hint={c.data!.vms.length ? (c.data!.matched && !cur ? `Matched by name: ${c.data!.matched.split("/").pop()}` : "Its cost is used for the cost findings.") : "No Azure cost data on this dashboard."}>

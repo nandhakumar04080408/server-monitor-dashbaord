@@ -125,6 +125,10 @@ export async function runScanScript(serverId: number, only: string[] | null, tim
 
 /** Run the daily scan of one server (all sections) and keep it. Throws when the server cannot be scanned. */
 export async function scanServer(serverId: number): Promise<ScanData> {
+  // just after the dashboard (re)starts its SSH sessions are still connecting: wait up to a minute rather than fail
+  for (let i = 0; i < 12 && manager.get(serverId) && !manager.get(serverId)!.live.online; i++) await new Promise((r) => setTimeout(r, 5000));
+  // still unreachable: nothing to record (the last good scan stays shown); it is tried again once the server is back
+  if (!manager.get(serverId)?.live.online) throw new Error("the server is offline");
   const t0 = Date.now();
   try {
     const data = parseScan(await runScanScript(serverId, null));

@@ -14,7 +14,7 @@ type Kind = "server" | "process" | "service" | "azure" | "alerts" | "global";
 interface Scope { kind: Kind; id?: number }
 interface Check { title: string; text: string; ok: boolean }
 interface Msg { q: string; a?: string | null; checks?: Check[]; model?: string | null; tokens?: number | null; ms?: number; note?: string; error?: string; at: number }
-interface ScopeInfo { title: string; hint: string; suggestions: string[]; live: boolean }
+interface ScopeInfo { title: string; suggestions: string[]; live: boolean }
 
 const ICONS: Record<Kind, typeof Server> = { server: Server, process: Cpu, service: Activity, azure: Cloud, alerts: BellRing, global: LayoutDashboard };
 const MAX_KEEP = 20;
@@ -98,7 +98,6 @@ export function AiChatPane({ onClose }: { onClose: () => void }) {
         <div className="inline-flex items-center gap-1.5 rounded-full bg-panel2 px-2.5 py-1 text-xs max-w-full">
           <Icon size={13} className="shrink-0 text-muted" /><span className="truncate">{info?.title ?? "…"}</span>
         </div>
-        {info && <div className="text-xs text-muted mt-1.5">{info.hint}</div>}
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4">
@@ -142,7 +141,7 @@ function Turn({ m, pending, live }: { m: Msg; pending: boolean; live: boolean })
       ))}
       {m.a && <div className="text-sm break-words"><Markdown text={m.a} /></div>}
       {m.note && <div className="text-xs text-muted">{m.note}</div>}
-      {m.a !== undefined && !m.error && <div className="text-[11px] text-muted">{[m.model, m.tokens != null ? `${m.tokens} tokens` : null, m.ms != null ? `${(m.ms / 1000).toFixed(1)} s` : null].filter(Boolean).join(" · ")}</div>}
+      {m.a !== undefined && !m.error && <div className="text-[11px] text-muted">{[m.model, m.ms != null ? `${(m.ms / 1000).toFixed(1)} s` : null].filter(Boolean).join(" · ")}</div>}
     </div>
   );
 }

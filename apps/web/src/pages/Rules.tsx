@@ -31,7 +31,7 @@ export default function RulesPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <div><h1 className="text-2xl font-semibold">Alert rules</h1><p className="text-sm text-muted">Built-in rules cover the basics; add your own for any server, group, process, API or endpoint. A more specific rule overrides the general one of the same metric.</p></div>
+        <div><h1 className="text-2xl font-semibold">Alert rules</h1></div>
         {isAdmin() && <button className="btn-primary ml-auto" onClick={() => setEdit("new")}><Plus size={15} />New rule</button>}
       </div>
       <div className="card">

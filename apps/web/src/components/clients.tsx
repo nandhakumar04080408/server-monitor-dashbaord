@@ -67,7 +67,6 @@ export function ClientsTable({ base, range, title = "Clients (IP addresses)", hi
         </table></div>
       )}
       <Pager page={data?.page ?? 1} total={data?.total ?? 0} onPage={setPage} noun="clients" />
-      <div className="text-[10px] text-muted px-4 -mt-1">A client is flagged <b>possible scan</b> when, in the selected period, it sent 30+ requests and at least half were refused (4xx — e.g. probing for /.env, /wp-admin), or asked for 20+ different URLs with at least a third refused. Busy clients whose requests succeed (an app loading many tiles) are never flagged. <b>Show only possible scans</b> filters the list down to the flagged IPs.</div>
       {ip && <ClientModal base={base} ip={ip} range={range} onClose={() => setIp(null)} />}
     </div>
   );
@@ -104,7 +103,7 @@ function RequestBody({ r }: { r: any }) {
     if (/^[[{]/.test(text)) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* cut: show as kept */ } }
     return (
       <div className="mb-2">
-        <div className="text-[11px] text-muted mb-0.5">Request body{p.content_type ? ` · ${p.content_type}` : ""}{p.truncated ? " · cut at 8 KB" : ""} · passwords, tokens and keys masked</div>
+        <div className="text-[11px] text-muted mb-0.5">Request body{p.content_type ? ` · ${p.content_type}` : ""}{p.truncated ? " · cut at 8 KB" : ""}</div>
         <pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all max-h-60 overflow-auto">{text}</pre>
       </div>
     );
@@ -141,8 +140,7 @@ export function RequestResponse({ r, serviceId }: { r: any; serviceId?: number }
           <span className="text-muted">Size</span><span>{num(r.bytes)} bytes</span>
           <span className="text-muted">Time taken</span><span>{r.duration_us != null ? ms(r.duration_us / 1000) : r.duration_ms != null ? ms(r.duration_ms) : "not in the log format (%D)"}</span>
         </div>
-        <div className="text-[11px] text-muted mb-1.5">The access log never stores the response body — only its status, size and time.</div>
-        {serviceId ? <AppLogAt serviceId={serviceId} ts={r.ts} tzo={r.tzo} /> : <div className="text-[11px] text-muted">This request belongs to no API, so there is no app log to show.</div>}
+        {serviceId ? <AppLogAt serviceId={serviceId} ts={r.ts} tzo={r.tzo} /> : <div className="text-[11px] text-muted">No app log.</div>}
       </div>
     </div>
   );

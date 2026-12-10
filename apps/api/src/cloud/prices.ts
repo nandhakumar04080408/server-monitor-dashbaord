@@ -6,6 +6,7 @@
 //     are sent), kept 7 days: pay-as-you-go, 1- and 3-year reserved, spot per hour; managed disks per month.
 // Everything is fetched once a night (prefetchAzure) so the rules can read it without waiting.
 import { q, one, run } from "../db/index.js";
+import { noteVmSize } from "../ai/history.js";
 import { armGet, azureMissing, AzureError } from "./azure.js";
 
 const HOURS_MONTH = 730;
@@ -141,6 +142,7 @@ async function readInfo(id: string): Promise<void> {
       json = { kind: "vm", size: p.hardwareProfile?.vmSize ?? "", location: j.location ?? "", os: String(p.storageProfile?.osDisk?.osType ?? "Linux").toLowerCase(),
         power: (p.instanceView?.statuses ?? []).find((s: any) => String(s.code).startsWith("PowerState/"))?.displayStatus ?? null,
         disks: [p.storageProfile?.osDisk?.managedDisk?.id, ...(p.storageProfile?.dataDisks ?? []).map((d: any) => d.managedDisk?.id)].filter(Boolean).map((x: string) => x.toLowerCase()) } satisfies VmInfo;
+      if ((json as VmInfo).size) noteVmSize(key, (json as VmInfo).size);
     } else {
       const j = await armGet(id, "2023-10-02");
       const p = j.properties ?? {};

@@ -623,7 +623,7 @@ export async function miscRoutes(app: FastifyInstance) {
   });
 
   // ---------------- FCM ----------------
-  app.get("/api/fcm/subscribers", async () => q("SELECT id, name, platform, min_severity, enabled, last_success, last_error, created_at, substr(token, 1, 12) || '…' || substr(token, -6) AS token_preview FROM fcm_subscribers ORDER BY id"));
+  app.get("/api/fcm/subscribers", async () => q("SELECT id, name, platform, min_severity, enabled, last_success, last_error, created_at FROM fcm_subscribers ORDER BY id"));
   app.post("/api/fcm/subscribers", { preHandler: app.adminOnly }, async (req) => {
     const b = z.object({ name: z.string().min(1), token: z.string().min(20), platform: z.string().default("android"), min_severity: z.enum(["info", "warning", "critical"]).default("warning") }).parse(req.body);
     return one(`INSERT INTO fcm_subscribers(name, token, platform, min_severity) VALUES ($1,$2,$3,$4)

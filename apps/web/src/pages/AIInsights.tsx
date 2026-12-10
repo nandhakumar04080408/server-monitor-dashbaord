@@ -16,7 +16,7 @@ import { InsightsTab } from "./AIInsightsServers";
 type Provider = "local" | "claude";
 type Kind = "daily" | "weekly" | "monthly" | "adhoc" | "question";
 interface Status {
-  local: { configured: boolean; host: string; api: "ollama" | "openai" | "generate"; model: string; tokenSet: boolean };
+  local: { configured: boolean; model: string };
   claude: { configured: boolean; keyFrom: "env" | "page" | null; model: string; models: { id: string; label: string }[] };
   settings: { provider: Provider; localModel: string; claudeModel: string; reports: { daily: boolean; weekly: boolean; monthly: boolean }; reportProvider: Provider; reportHour: number };
   queue: { queued: number; running: number };
@@ -68,7 +68,7 @@ export default function AIInsightsPage() {
         <h1 className="text-2xl font-semibold flex items-center gap-2"><Sparkles size={22} />AI insights</h1>
         <Segmented value={tab} onChange={setTab} options={[{ id: "insights", label: "Servers" }, { id: "reports", label: "Reports & questions" }]} />
         <div className="ml-auto flex items-center gap-2">
-          <ModelChip icon={Bot} label="Local model" ok={st.local.configured} detail={st.local.configured ? `${st.settings.localModel} · ${st.local.host}` : "AI_LOCAL_URL not set"} />
+          <ModelChip icon={Bot} label="Local model" ok={st.local.configured} detail={st.local.configured ? st.settings.localModel : "Not set up"} />
           {admin && <button className="btn" onClick={() => setSettingsOpen(true)}><Settings2 size={14} />Settings</button>}
         </div>
       </div>
@@ -142,13 +142,7 @@ function StatusIcon({ s }: { s: Report["status"] }) {
 function SetupHelp() {
   return (
     <div className="card p-5 text-sm space-y-2 max-w-3xl">
-      <div className="font-semibold flex items-center gap-2"><Bot size={16} />Connect the local model</div>
-      <p>Add to the dashboard's <code>.env</code> and restart it:</p>
-      <pre className="rounded-lg bg-panel2 p-3 text-xs overflow-x-auto">{`AI_LOCAL_URL=https://llm.example.com      # the proxy's address (Ollama: without /api)
-AI_LOCAL_API=ollama                       # or: openai, generate
-AI_LOCAL_MODEL=qwen3-vl:8b
-AI_LOCAL_TOKEN=                           # only if the proxy asks for a bearer token`}</pre>
-      <p className="text-xs text-muted">Findings on the Servers tab are worked out without the model; it only adds advice.</p>
+      <div className="font-semibold flex items-center gap-2"><Bot size={16} />Local model not set up</div>
     </div>
   );
 }
@@ -188,8 +182,6 @@ function AskCard({ st, onQueued }: { st: Status; onQueued: (id: number) => void 
       </div>
       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
         <button className="inline-flex items-center gap-1 text-accent hover:underline" onClick={() => setPreview(true)} disabled={bad}><Eye size={12} />See the data the model gets</button>
-        <span>{question.trim() ? "The local model answers from the dashboard's own numbers; nothing leaves your network except to your proxy."
-          : "The analysis is worked out by the dashboard (decisions with options, prices, steps); the local model writes only its short summary."}</span>
       </div>
       {m.error && <div className="rounded-lg bg-crit/10 text-crit text-sm px-3 py-2">{String((m.error as any).message)}</div>}
       {preview && <PreviewModal scope={scope} from={p.from} to={p.to} kind={question.trim() ? "question" : "report"} onClose={() => setPreview(false)} />}
@@ -215,7 +207,7 @@ function ReportView({ id, admin, onDeleted }: { id: number; admin: boolean; onDe
   if (r.error || !r.data) return <div className="card p-4 text-sm text-crit">{String((r.error as any)?.message ?? "Not found")}</div>;
   const d = r.data;
   const stats = [d.model, d.duration_ms != null ? `${(d.duration_ms / 1000).toFixed(d.duration_ms < 10000 ? 1 : 0)} s` : "",
-    d.tokens_in != null ? `${d.tokens_in.toLocaleString()} tokens in, ${(d.tokens_out ?? 0).toLocaleString()} out` : "", d.created_by === "schedule" ? "scheduled" : `asked by ${d.created_by}`].filter(Boolean).join(" · ");
+    d.created_by === "schedule" ? "scheduled" : `asked by ${d.created_by}`].filter(Boolean).join(" · ");
   return (
     <div className="card min-w-0">
       <div className="px-4 py-3 border-b border-line flex flex-wrap items-start gap-2">
@@ -270,17 +262,16 @@ function SettingsModal({ st, onClose, onSaved }: { st: Status; onClose: () => vo
       {save.isSuccess && !save.isPending && <div className="rounded-lg bg-good/10 text-sm px-3 py-2 mb-3">Saved.</div>}
       <div className="space-y-5">
         <div className="rounded-lg border border-line p-3 space-y-2">
-          <div className="font-semibold text-sm flex items-center gap-2"><Bot size={14} />Local model
-            <span className="text-xs font-normal text-muted">{st.local.configured ? `${st.local.api === "openai" ? "OpenAI-compatible" : st.local.api === "generate" ? "single endpoint (generate)" : "Ollama"} at ${st.local.host}${st.local.tokenSet ? " · token set" : ""}` : "not set up: AI_LOCAL_URL in .env"}</span></div>
+          <div className="font-semibold text-sm flex items-center gap-2"><Bot size={14} />Local model{!st.local.configured && <span className="text-xs font-normal text-muted">Not set up</span>}</div>
           {st.local.configured && <>
-            <Field label="Model" hint={models.data?.localError ?? "Models the server has; the address and token stay in .env."}>
+            <Field label="Model" hint={models.data?.localError}>
               <select className="input" value={s.localModel} onChange={(e) => setS({ ...s, localModel: e.target.value })}>{localList.map((m) => <option key={m} value={m}>{m}</option>)}</select>
             </Field>
             <div className="flex items-center gap-2"><button className="btn text-xs" onClick={runTest}>Test</button>
               {test === "busy" ? <span className="text-xs text-muted inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" />Testing…</span>
                 : test ? <span className={clsx("text-xs", test.ok ? "text-good" : "text-crit")}>{test.text}</span> : null}</div>
           </>}
-          <Field label="Tokens per month (server insights)" hint={ins.data ? `${ins.data.usage.used.toLocaleString()} used this month. Above the limit, findings still update; only the advice waits for next month.` : undefined}>
+          <Field label="Tokens per month">
             <NumberInput min={0} placeholder="5000000" value={limit} onChange={setLimit} />
           </Field>
         </div>
@@ -292,7 +283,7 @@ function SettingsModal({ st, onClose, onSaved }: { st: Status; onClose: () => vo
               <div><div className="text-sm">{KIND_LABEL[k]}</div><div className="text-[11px] text-muted">{k === "daily" ? "Yesterday" : k === "weekly" ? "Last Monday – Sunday" : "Last calendar month"} · latest: {periodText(st.next[k].from, st.next[k].to)}</div></div>
               <Toggle checked={s.reports[k]} onChange={(v) => setS({ ...s, reports: { ...s.reports, [k]: v } })} />
             </div>))}
-          <Field label="After (hour, UTC)" hint="The server insights and the reports run once a day after this hour">
+          <Field label="Daily run after (hour, UTC)">
             <NumberInput min={0} max={23} placeholder="3" value={s.reportHour} onChange={(v) => setS({ ...s, reportHour: v ?? 3 })} />
           </Field>
         </div>

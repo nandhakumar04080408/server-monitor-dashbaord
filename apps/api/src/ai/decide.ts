@@ -15,12 +15,13 @@ import { normalizeEndpoint } from "../omn/endpoint.js";
 import { maskSecrets } from "../omn/tailer.js";
 import { parseSize, candidates, vmPrice, diskPrice, monthly, resInfo, diskTierAs, type VmInfo, type DiskInfo } from "../cloud/prices.js";
 import type { ScanData } from "./scan.js";
+import { sizingHistory, resizedAt, SIZING_MIN_DAYS, type History } from "./history.js";
 import type { Finding, Role } from "./insights.js";
 
 export type Level = "low" | "medium" | "high";
 export interface Option { option: string; monthly?: number | null; change?: number | null; effort: Level; risk: Level; note?: string; pick?: boolean }
 export interface HourRow { h: number; cpu: number; ram: number; users: number | null; req: number | null }
-export interface Detail { why?: string[]; options?: Option[]; steps?: string[]; verify?: string; hours?: HourRow[] }
+export interface Detail { why?: string[]; options?: Option[]; steps?: string[]; verify?: string; hours?: HourRow[]; target?: string }
 type Find = (f: Omit<Finding, "facts"> & { facts?: string[]; detail?: Detail }) => void;
 
 const DAY = 86400;
@@ -65,27 +66,43 @@ function runsOf(hours: number[]): number[][] {
 }
 
 // ---------------- prices of the server's VM ----------------
-interface Priced { size: string; label: string; kind: string; vcpu: number; ramGb: number; monthly: number; r1: number | null; r3: number | null; spot: number | null; fits: boolean; burst: boolean }
+interface Priced { size: string; label: string; kind: string; vcpu: number; ramGb: number; monthly: number; r1: number | null; r3: number | null; spot: number | null;
+  fits: boolean; burst: boolean; cpuPeak: number; ramPeak: number }
+/** The VM's size, list prices and alternatives, each judged against the server's history since its last resize (at most
+ *  6 months): it fits when the hours' busiest 5 minutes stay under 75% in 99% of hours and under 95% at their highest,
+ *  memory's highest point stays under 85% — all 6 months ahead at the present growth — and it takes the data disks. */
 function vmOptions(c: ServerCtx) {
   if (!c.vm) return null;
   const info = resInfo<VmInfo>(c.vm)?.info;
   if (!info?.size || !info.location) return null;
   const spec = parseSize(info.size);
   const cur = vmPrice(info.location, info.size, c.currency, info.os);
-  if (!spec || !cur?.payg) return { info, spec, current: null, alts: [] as Priced[] };
-  // what the load needs, with room: CPU under 70% and memory under 80% at the 95th percentile
-  const vcpuNeed = Math.max(1, (c.cores || spec.vcpu) * (c.cpuP95 / 100) / 0.7), ramNeed = (c.ramGb || spec.ramGb) * (c.ramP95 / 100) / 0.8;
+  const resized = resizedAt(c.vm);
+  const H = sizingHistory(c.serverId, resized ?? 0);
+  if (!spec || !cur?.payg) return { info, spec, current: null, alts: [] as Priced[], H, resized };
+  const cores = c.cores || spec.vcpu, ram = c.ramGb || spec.ramGb;
+  const g = 1 + (H?.growth ?? 0) * 6;
+  const vcpuNeed = H ? Math.max(1, (cores * H.busyP99 / 100) * g / 0.75, (cores * H.busyMax / 100) * g / 0.95) : Infinity;
+  const ramNeed = H ? (ram * H.ramMax / 100) * g / 0.85 : Infinity;
+  const dataDisks = Math.max(0, info.disks.length - 1);
   const price = (size: string, label: string, kind: string): Priced | null => {
     const s = parseSize(size), p = vmPrice(info.location, size, c.currency, info.os);
     if (!s || !p?.payg) return null;
-    const burstOk = !s.burst || c.cpuAvg * (c.cores || spec.vcpu) / s.vcpu <= 30;   // a B-series runs at its baseline most of the time
+    const cpuPeak = H ? (H.busyMax * cores) / s.vcpu : 0, ramPeak = H ? (H.ramMax * ram) / s.ramGb : 0;
+    // a B-series runs at a baseline: only for a load that is low on average and rarely busy
+    const busyShare = H ? H.busy.filter((b) => (b * cores) / s.vcpu > 70).length / Math.max(1, H.busy.length) : 1;
+    const burstOk = !s.burst || (!!H && (H.cpuAvg * cores) / s.vcpu <= 30 && busyShare < 0.05);
+    const disksOk = dataDisks <= Math.max(s.burst ? 2 : 4, 2 * s.vcpu);
     return { size, label, kind, vcpu: s.vcpu, ramGb: s.ramGb, monthly: monthly(p.payg)!, r1: monthly(p.r1), r3: monthly(p.r3), spot: monthly(p.spot), burst: s.burst,
-      fits: s.vcpu >= vcpuNeed && s.ramGb >= ramNeed && burstOk && c.cpuMax < 95 };
+      cpuPeak, ramPeak, fits: !!H && s.vcpu >= vcpuNeed && s.ramGb >= ramNeed && burstOk && disksOk };
   };
   const current = price(info.size, "current size", "current")!;
   const alts = candidates(spec).map((x) => price(x.size, x.label, x.kind)).filter((x): x is Priced => !!x);
-  return { info, spec, current, alts, vcpuNeed, ramNeed };
+  return { info, spec, current, alts, vcpuNeed, ramNeed, H, resized, g, dataDisks };
 }
+/** a VM looks larger than its load over months (the same history the sizing uses) */
+export const oversizedByHistory = (H: History | null) => !!H && H.days >= SIZING_MIN_DAYS && H.busyP95 < 25 && H.busyMax < 70 && H.ramMax < 50;
+const fmtDay = (s: number) => new Date(s * 1000).toISOString().slice(0, 10);
 const sizeText = (p: { size: string; vcpu: number; ramGb: number }) => `${p.size.replace(/^Standard_/, "")} (${p.vcpu} vCPU, ${p.ramGb} GB)`;
 
 // ---------------- capacity: tight at peak hours? growth ----------------
@@ -173,41 +190,61 @@ function memoryGrowth(c: ServerCtx): { name: string; from: number; to: number }[
 // ---------------- cost: the VM and its disks ----------------
 export function vmDecisions(c: ServerCtx, hours: HourRow[], find: Find): { rightsized: boolean; priced: boolean } {
   const p = vmOptions(c);
-  if (!p?.current || c.days < 5) { nightStop(c, null, find); return { rightsized: false, priced: !!p?.current }; }
-  const cur = p.current, curr = c.currency;
+  if (!p?.current) { nightStop(c, null, find); return { rightsized: false, priced: false }; }
+  const cur = p.current, curr = c.currency, H = p.H;
+  // a VM is not resized on a few days of data, nor again soon after a resize: one change, on months of history
+  const settled = !p.resized || nowS() - p.resized >= 30 * DAY;
+  const enough = !!H && H.days >= SIZING_MIN_DAYS && settled;
   const bill = c.computeBill > 0 ? ` (your bill for its compute, last 30 days: ${fmtMoney(c.computeBill, curr)})` : "";
-  const quiet = [...hours].sort((a, b) => (a.users ?? a.cpu) - (b.users ?? b.cpu))[0];
-  /** a "b" size (E8bs_v5) has more remote-disk throughput than the same size without it */
-  const lostB = (a: { size: string }) => (p.spec?.flags.includes("b") && !parseSize(a.size)?.flags.includes("b") ? "without the higher disk throughput of the \"b\" size" : null);
-  const loadWhy = `CPU under ${r0(c.cpuP95)}% and memory under ${r0(c.ramP95)}% 95% of the time (highest CPU ${r0(c.cpuMax)}%) over ${c.days} days on ${sizeText(cur)}`;
-  // 1. a smaller size that still fits the load, ≥ 10% cheaper
-  const smaller = p.alts.filter((a) => a.fits && a.monthly <= cur.monthly * 0.9 && (a.vcpu < cur.vcpu || a.ramGb < cur.ramGb)).sort((a, b) => a.monthly - b.monthly);
+  const quiet = [...hours].sort((a, b) => (a.users ?? a.cpu) - (b.users ?? b.cpu))[0] ?? { h: 2, users: null };
+  /** a "b" size (E8bs_v5) has more remote-disk throughput than the same size without it; a "d" size has a local temp disk */
+  const lostB = (a: { size: string }) => {
+    const f = parseSize(a.size)?.flags ?? "", own = p.spec?.flags ?? "";
+    return [own.includes("b") && !f.includes("b") ? "without the higher disk throughput of the \"b\" size" : null,
+      own.includes("d") && !f.includes("d") ? "no local temp disk (/mnt): check nothing is kept there" : null].filter(Boolean).join("; ") || null;
+  };
   let rightsized = false;
-  if (smaller.length) {
-    // the cheapest that fits; a burstable one only when it is clearly cheaper than the cheapest steady one
-    const steady = smaller.find((a) => !a.burst), cheapest = smaller[0];
-    const pick = steady && cheapest.burst && cheapest.monthly > steady.monthly * 0.85 ? steady : cheapest;
-    const saving = cur.monthly - pick.monthly;
-    const options: Option[] = [{ option: `Keep ${sizeText(cur)}`, monthly: cur.monthly, change: 0, effort: "low", risk: "low" },
-      ...smaller.slice(0, 4).map((a) => ({ option: `${sizeText(a)} — ${a.label}`, monthly: a.monthly, change: a.monthly - cur.monthly, effort: "low" as Level,
-        risk: (a.burst || lostB(a) ? "medium" : "low") as Level, note: [a.burst ? "burstable: fine while CPU stays mostly low" : a.size.includes("as_") ? "AMD: same Linux software" : null, lostB(a)].filter(Boolean).join("; ") || undefined, pick: a === pick }))];
-    if (pick.r1) options.push({ option: `${sizeText(pick)} reserved for 1 year`, monthly: pick.r1, change: pick.r1 - cur.monthly, effort: "low", risk: "medium", note: "a 1-year commitment" });
-    rightsized = true;
-    find({ role: "cost", key: "rightsize", severity: saving >= cur.monthly * 0.25 ? "warning" : "info", saving,
-      title: `${sizeText(pick)} instead of ${cur.size.replace(/^Standard_/, "")} saves about ${fmtMoney(saving, curr)} a month`,
-      evidence: `${loadWhy}; list price now ${fmtMoney(cur.monthly, curr)} a month${bill}`,
-      action: `Resize to ${pick.size.replace(/^Standard_/, "")} in a quiet hour.`,
-      detail: { why: [loadWhy, `it needs about ${r1(p.vcpuNeed!)} vCPU and ${r1(p.ramNeed!)} GB to keep CPU under 70% and memory under 80% at its 95th percentile`, `list prices (pay as you go, ${p.info.location}, ${p.info.os})${bill}`],
-        options, hours,
-        steps: [`Check no monthly job needs more (the dashboard has ${c.days} days; highest CPU ${r0(c.cpuMax)}%).`,
-          `Pick a quiet hour: ${hh(quiet.h)} UTC${quiet.users != null ? ` (${quiet.users} users an hour)` : ""}.`,
-          `Azure portal → the VM → Size → ${pick.size.replace(/^Standard_/, "")} → Resize. It restarts; if the size is not offered while running, stop (deallocate) it first.`,
-          "Check on the server page that every process came back."],
-        verify: "The next nights compare CPU and memory on the new size; if the peak passes 80%, size back up." } });
+  if (enough && H) {
+    const loadWhy = `over ${H.days} days${p.resized ? " since its last resize" : ""} on ${sizeText(cur)}: the busiest 5 minutes stay under ${r0(H.busyP95)}% in 95% of hours (highest ${r0(H.busyMax)}%), memory at most ${r0(H.ramMax)}%`;
+    // 1. a smaller size that fits months of peaks and the growth, at least 15% cheaper; the same target as before while it still fits
+    const smaller = p.alts.filter((a) => a.fits && a.monthly <= cur.monthly * 0.85 && (a.vcpu < cur.vcpu || a.ramGb < cur.ramGb)).sort((a, b) => a.monthly - b.monthly);
+    if (smaller.length) {
+      const prior = one<{ detail: unknown }>("SELECT detail FROM ai_findings WHERE server_id=$1 AND key='rightsize' AND status <> 'resolved'", [c.serverId]);
+      let priorTarget: string | undefined;
+      try { priorTarget = (typeof prior?.detail === "string" ? JSON.parse(prior.detail) : prior?.detail as any)?.target; } catch { /* none */ }
+      const steady = smaller.find((a) => !a.burst), cheapest = smaller[0];
+      const pick = smaller.find((a) => a.size === priorTarget) ?? (steady && cheapest.burst && cheapest.monthly > steady.monthly * 0.85 ? steady : cheapest);
+      const saving = cur.monthly - pick.monthly;
+      const peaks = (a: Priced) => `peaks on it: CPU about ${r0(a.cpuPeak)}%, memory ${r0(a.ramPeak)}%`;
+      const options: Option[] = [{ option: `Keep ${sizeText(cur)}`, monthly: cur.monthly, change: 0, effort: "low", risk: "low", note: peaks(cur) },
+        ...smaller.slice(0, 4).map((a) => ({ option: `${sizeText(a)} — ${a.label}`, monthly: a.monthly, change: a.monthly - cur.monthly, effort: "low" as Level,
+          risk: (a.burst || lostB(a) ? "medium" : "low") as Level,
+          note: [peaks(a), a.burst ? "burstable" : a.size.includes("as_") ? "AMD" : null, lostB(a)].filter(Boolean).join("; "), pick: a === pick }))];
+      if (pick.r1) options.push({ option: `${sizeText(pick)} reserved for 1 year`, monthly: pick.r1, change: pick.r1 - cur.monthly, effort: "low", risk: "medium", note: "a 1-year commitment" });
+      rightsized = true;
+      const months = H.months.slice(-6).map((m) => `${m.month} ${r0(m.cpu)}% / ${r0(m.ram)}%`).join(", ");
+      find({ role: "cost", key: "rightsize", severity: saving >= cur.monthly * 0.25 ? "warning" : "info", saving,
+        title: `${sizeText(pick)} instead of ${cur.size.replace(/^Standard_/, "")} saves about ${fmtMoney(saving, curr)} a month`,
+        evidence: `${loadWhy[0].toUpperCase()}${loadWhy.slice(1)}; list price now ${fmtMoney(cur.monthly, curr)} a month${bill}`,
+        action: `Resize once to ${pick.size.replace(/^Standard_/, "")} in a quiet hour.`,
+        detail: { target: pick.size,
+          why: [loadWhy,
+            `each month's peak (busiest 5 minutes / memory): ${months}`,
+            H.growth > 0.005 ? `CPU grows about ${r0(H.growth * 100)}% a month: sized for 6 months ahead` : "no growth trend in the history",
+            `it needs ${r1(p.vcpuNeed!)} vCPU and ${r1(p.ramNeed!)} GB: the busiest 5 minutes under 75% in 99% of hours and under 95% at the highest, memory's highest point under 85%${p.dataDisks ? `, ${p.dataDisks} data disk(s)` : ""}`,
+            `disk ${r0(H.diskMax)}% full: the disks stay as they are`,
+            `list prices (pay as you go, ${p.info.location}, ${p.info.os})${bill}`],
+          options, hours,
+          steps: [`The size is judged on ${H.days} days (since ${fmtDay(H.from)}): a job that runs less often (quarter end, yearly) is not in it — check before resizing.`,
+            `Pick a quiet hour: ${hh(quiet.h)} UTC${quiet.users != null ? ` (${quiet.users} users an hour)` : ""}.`,
+            `Azure portal → the VM → Size → ${pick.size.replace(/^Standard_/, "")} → Resize. It restarts; if the size is not offered while running, stop (deallocate) it first.`,
+            "Check on the server page that every process came back."],
+          verify: "After the resize no size change is suggested for 30 days; the nights compare CPU and memory on the new size and the history starts again from the resize." } });
+    }
   }
   // 2. the same size, cheaper (AMD / newer generation)
   const same = p.alts.filter((a) => (a.kind === "amd" || a.kind === "newer") && a.vcpu >= cur.vcpu && a.ramGb >= cur.ramGb).sort((a, b) => a.monthly - b.monthly)[0];
-  const cheaper = !rightsized && !!same && same.monthly <= cur.monthly * 0.9;
+  const cheaper = !rightsized && settled && !!H && H.days >= 14 && !!same && same.monthly <= cur.monthly * 0.9;
   if (cheaper) find({ role: "cost", key: "vm-cheaper", severity: "info", saving: cur.monthly - same.monthly,
     title: `The same size as ${same.size.replace(/^Standard_/, "")} costs ${fmtMoney(cur.monthly - same.monthly, curr)} a month less`,
     evidence: `${sizeText(cur)} ${fmtMoney(cur.monthly, curr)} vs ${sizeText(same)} ${fmtMoney(same.monthly, curr)} (list, ${p.info.location})${bill}`,
@@ -222,7 +259,7 @@ export function vmDecisions(c: ServerCtx, hours: HourRow[], find: Find): { right
   const since30 = new Date(Date.now() - 30 * DAY * 1000).toISOString().slice(0, 10);
   const daysBilled = Math.min(30, one<{ n: number }>("SELECT count(DISTINCT day) AS n FROM azure_cost_res_daily WHERE resource=$1 AND cost > 0 AND day > $2", [c.vm, since30])?.n ?? 0);
   const reserve = [cur, ...(same && same.monthly < cur.monthly ? [same] : [])].filter((x) => x.r1).sort((a, b) => a.r1! - b.r1!);
-  if (!rightsized && daysBilled >= 28 && reserve.length && reserve[0].r1! < cur.monthly * 0.85) {
+  if (!rightsized && enough && daysBilled >= 28 && reserve.length && reserve[0].r1! < cur.monthly * 0.85) {
     const best = reserve[0];
     const options: Option[] = [{ option: `Pay as you go, ${cur.size.replace(/^Standard_/, "")} (now)`, monthly: cur.monthly, change: 0, effort: "low", risk: "low" }];
     for (const x of reserve) {

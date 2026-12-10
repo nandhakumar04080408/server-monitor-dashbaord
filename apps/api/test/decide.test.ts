@@ -15,6 +15,7 @@ const D = await import("../src/ai/decide.js");
 const R = await import("../src/ai/decisionReport.js");
 const { buildServer, azureCtx, saveFindings } = await import("../src/ai/insights.js");
 const { parseScan } = await import("../src/ai/scan.js");
+const { rollupHours } = await import("../src/ai/history.js");
 migrate(() => undefined);
 after(() => setTimeout(() => process.exit(0), 50));
 
@@ -73,7 +74,41 @@ price("Standard_D4s_v5", 13700); price("Standard_D8s_v3", 28486); price("Standar
 price("Standard_B4ms", 12140); price("Standard_B2ms", 6077); price("Standard_E2s_v5", 8817); price("Standard_F4s_v2", 11530);
 run("INSERT INTO azure_cost_months(sub, month, fetched_at, currency, res_at) VALUES ($1,$2,$3,'INR',$3)", [SUB, day(0).slice(0, 7), now]);
 
+/** `days` of hourly history: every hour's busiest 5 minutes `busy`%, memory at most `ram`% */
+function history(serverId: number, days: number, busy: (hr: number) => number, ram = 22) {
+  run("DELETE FROM server_metrics_1h WHERE server_id=$1", [serverId]);
+  const start = now - (now % 3600) - days * 86400;
+  for (let hr = start; hr < now; hr += 3600)
+    run("INSERT INTO server_metrics_1h(server_id, ts, n, cpu_avg, cpu_busy, cpu_max, ram_avg, ram_max, disk_max) VALUES ($1,$2,12,8,$3,$4,20,$5,30)", [serverId, hr, busy(hr), busy(hr) + 8, ram]);
+}
+
+test("VM size: never on a week of data", () => {
+  rollupHours(0);   // the week of 5-minute samples, folded into hours
+  const keys = buildServer(1, azureCtx(), null).findings.map((x) => x.key);
+  assert.ok(!keys.includes("rightsize") && !keys.includes("vm-reserve"), `no size change on 7 days: ${keys}`);
+});
+
+test("VM size: on months of history, once, the same target while it fits, not soon after a resize", () => {
+  history(1, 60, () => 12);
+  let b = buildServer(1, azureCtx(), null);
+  let f = b.findings.find((x) => x.key === "rightsize")!;
+  assert.ok(f, `rightsize in ${b.findings.map((x) => x.key)}`);
+  assert.equal(f.detail!.target, "Standard_D2as_v5");
+  assert.ok(f.detail!.why!.some((w) => /each month's peak/.test(w)) && f.detail!.why!.some((w) => /over 6[01] days/.test(w)), f.detail!.why!.join(" | "));
+  // a peak once a month (a report job at 60%) does not fit 2 vCPUs any more: the 4-vCPU AMD size instead
+  history(1, 60, (hr) => (Math.floor(hr / 86400) % 30 === 0 && Math.floor(hr / 3600) % 24 === 1 ? 60 : 12));
+  f = buildServer(1, azureCtx(), null).findings.find((x) => x.key === "rightsize")!;
+  assert.ok(!f || !/D2as_v5|D2s_v3|B2ms/.test(f.title), `a monthly 60% peak needs more than 2 vCPU: ${f?.title}`);
+  // resized 5 days ago: nothing about its size until it has settled
+  history(1, 60, () => 12);
+  run("INSERT INTO azure_vm_sizes(resource, size, since) VALUES ($1,'Standard_D8s_v3',$2), ($1,'Standard_D4s_v3',$3)", [VM, now - 90 * 86400, now - 5 * 86400]);
+  const keys = buildServer(1, azureCtx(), null).findings.map((x) => x.key);
+  assert.ok(!keys.includes("rightsize") && !keys.includes("vm-cheaper") && !keys.includes("vm-reserve"), `just resized: ${keys}`);
+  run("DELETE FROM azure_vm_sizes");
+});
+
 test("right-size: the cheapest size that still fits, priced, with steps and a check", () => {
+  history(1, 60, () => 12);
   const b = buildServer(1, azureCtx(), null);
   const f = b.findings.find((x) => x.key === "rightsize")!;
   assert.ok(f, `rightsize in ${b.findings.map((x) => x.key)}`);

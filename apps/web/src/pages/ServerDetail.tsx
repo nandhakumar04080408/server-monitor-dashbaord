@@ -629,7 +629,6 @@ function ApacheTraffic({ serverId }: { serverId: number }) {
                 {(data.log_apis?.[l.id] ?? []).length > 0 && <span className="text-muted">· used by {(data.log_apis[l.id] as any[]).map((a) => a.name).join(", ")}</span>}
               </span>
             ))}
-            <span className="text-muted">— the access logs configured on this server's APIs (API Visualization → Edit API → Log files).</span>
           </div>
           <div className="flex flex-wrap items-center gap-3 text-sm">
             <span><b>{num(total)}</b> <span className="text-muted">requests</span></span>
@@ -669,7 +668,7 @@ function ApacheTraffic({ serverId }: { serverId: number }) {
           </div>
           <AccessFailures serverId={serverId} range={range} logs={data.logs} />
           {pick != null && <AccessIntervalModal serverId={serverId} from={pick} to={pick + (data.bin ?? 60000)} onClose={() => setPick(null)} />}
-          <div className="border-t border-line pt-3"><ClientsTable base={`/api/servers/${serverId}`} range={range} hint="every site and URL — find scanners and heavy clients" /></div>
+          <div className="border-t border-line pt-3"><ClientsTable base={`/api/servers/${serverId}`} range={range} /></div>
         </div>
       )}
     </div>
@@ -692,7 +691,7 @@ function AccessFailures({ serverId, range, logs }: { serverId: number; range: st
   return (
     <div className="border-t border-line pt-3">
       <div className="flex flex-wrap items-center gap-2 mb-2">
-        <span className="text-sm font-medium">Failed requests</span><span className="text-xs text-muted">every site and URL in these logs — including the ones that belong to no API</span>
+        <span className="text-sm font-medium">Failed requests</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Segmented value={/^\d{3}$/.test(status) ? "all" : status} onChange={setStatus} options={[{ id: "all", label: "All" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }]} />
           {logs.length > 1 && <select className="input py-1 w-auto text-xs" value={logId} onChange={(e) => setLogId(e.target.value)}><option value="">Every log</option>{logs.map((l) => <option key={l.id} value={l.id}>{l.path.split("/").pop()}</option>)}</select>}
@@ -740,7 +739,7 @@ function WebLatency({ data, onPick }: { data: any; onPick: (t: number) => void }
   const msFmt = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`);
   return (
     <div className="border-t border-line pt-3">
-      <div className="text-sm font-medium mb-1">Response time <span className="text-xs text-muted font-normal">a line per path group — slots without a timed request are bridged</span></div>
+      <div className="text-sm font-medium mb-1">Response time</div>
       {!lat.length ? <div className="text-xs text-muted py-3">No response times in these access logs ({(data.logs ?? []).map((l: any) => l.path).join(", ")}). Apache writes them with <code>%D</code> as the last field of the LogFormat, and the access log must be added to an API on this server (API Visualization → Edit API → Log files).</div> : <>
         <TimeChart dots connect height={220} unit=" ms" valueFormat={msFmt} series={series} xMin={data.from} xMax={data.to} onPick={onPick} tooltipExtra={extra} />
         <div className="overflow-x-auto mt-2"><table className="w-full text-xs">
@@ -776,7 +775,6 @@ function LaunchInfo({ p, kind }: { p: Proc; kind: string }) {
       </div>
       {all && <table className="w-full mt-2"><tbody>{data.slice(1).map((l) => (
         <tr key={l.ts}><td className="td whitespace-nowrap text-muted">until {dateTime(l.ts)}</td><td className="td font-mono break-all">{l.cmd}</td><td className="td font-mono text-muted">{l.cwd}</td></tr>))}</tbody></table>}
-      <div className="text-[11px] text-muted mt-1">Kept when it stops, crashes or disappears — the alert then names this command and folder.</div>
     </div>
   );
 }
@@ -823,7 +821,6 @@ function ProxyMappings({ p }: { p: Proc }) {
   return (
     <div className="rounded-lg border border-line p-2.5 text-xs">
       <button className="font-medium inline-flex items-center gap-1" onClick={() => setOpen(!open)}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}Reverse proxies to this {p.kind === "tmux" ? "pane" : "app"}</button>
-      <span className="text-muted ml-2">the ports it listens on and the Apache ProxyPass routes that forward to them</span>
       {open && <div className="mt-2 space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted">Access log of these sites:</span>
@@ -849,7 +846,6 @@ function ProxyMappings({ p }: { p: Proc }) {
                   </tr>
                 );
               })}</tbody></table>
-            {!data.log_has_vhost && proxies.some((r) => r.vhost) && <div className="text-muted">The access log has no virtual host field, so routes are told apart by their path only.</div>}
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5"><Toggle checked={addToViz} onChange={setAddToViz} />Add the checked routes to API Visualization</label>
               {addToViz && <button className="btn-primary text-xs py-1" disabled={!logs.length || !proxies.some((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r))} onClick={add}>Add {proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r)).length} API(s)</button>}

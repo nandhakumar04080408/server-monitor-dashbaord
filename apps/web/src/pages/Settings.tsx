@@ -37,7 +37,7 @@ export default function SettingsPage() {
               return (
                 <tr key={u.id}>
                   <td className="td"><span className="inline-flex items-center gap-1.5">{u.username}{u.is_primary && <span className="text-[10px] rounded bg-accent/15 text-accent px-1.5 inline-flex items-center gap-0.5"><Crown size={10} />Primary</span>}{u.username === me && <span className="text-[10px] text-muted">(you)</span>}</span></td>
-                  <td className="td">{u.role === "admin" ? "Admin — can change everything" : "Viewer — read only"}</td>
+                  <td className="td">{u.role === "admin" ? "Admin" : "Viewer"}</td>
                   <td className="td text-right">{locked ? <span className="text-[11px] text-muted" title={locked}>{locked}</span> : <button className="btn-danger text-xs" onClick={() => rmUser.mutate(u.id)} title="Delete user"><Trash2 size={12} /></button>}</td>
                 </tr>
               );

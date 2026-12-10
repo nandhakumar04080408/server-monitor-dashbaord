@@ -71,13 +71,11 @@ export function saveAiSettings(p: Partial<Omit<AiSettings, "claudeKeyEnc" | "rep
 }
 
 const claudeKey = () => aiEnv.claudeKey || decrypt(aiSettings().claudeKeyEnc) || "";
-/** what the page shows about each model (never a key or the token) */
+/** what the page shows about each model: whether it is set up and the model name — never its address, kind or token */
 export function providerStatus() {
   const s = aiSettings();
-  let host = "";
-  try { host = aiEnv.localUrl ? new URL(aiEnv.localUrl).host : ""; } catch { host = "(invalid AI_LOCAL_URL)"; }
   return {
-    local: { configured: !!aiEnv.localUrl, host, api: aiEnv.localApi, model: s.localModel, tokenSet: !!aiEnv.localToken },
+    local: { configured: !!aiEnv.localUrl, model: s.localModel },
     claude: { configured: !!claudeKey(), keyFrom: aiEnv.claudeKey ? "env" : s.claudeKeyEnc ? "page" : null, model: s.claudeModel, models: CLAUDE_MODELS },
   };
 }
@@ -115,7 +113,12 @@ async function askLocal(system: string, prompt: string, model?: string, opts: Ge
       const parts = txt.split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
       if (parts.length) j = { ...parts[parts.length - 1], response: parts.map((p: any) => p.response ?? p.message?.content ?? "").join("") };
     }
-    if (!res.ok) throw new AiError(`Local model: HTTP ${res.status} ${j?.error?.message ?? j?.error ?? j?.detail ?? (txt.slice(0, 200) || "")}`.trim(), res.status === 404 ? 404 : 502);
+    if (!res.ok) {
+      // an HTML error page (a proxy's or the server's "Not Found") says nothing useful: name the address instead
+      // never the address, nor a proxy's HTML error page
+      const why = /^\s*</.test(txt) ? "" : String(j?.error?.message ?? j?.error ?? j?.detail ?? "").slice(0, 200);
+      throw new AiError(res.status === 404 ? "Local model not found (HTTP 404)" : `Local model: HTTP ${res.status}${why ? ` ${why}` : ""}`, res.status === 404 ? 404 : 502);
+    }
     if (!j && plainOk && txt.trim()) return { response: txt };
     if (!j) throw new AiError("Local model: the answer was not JSON — check AI_LOCAL_URL and AI_LOCAL_API");
     return j;
@@ -126,14 +129,14 @@ async function askLocal(system: string, prompt: string, model?: string, opts: Ge
   if (opts.direct && /qwen/i.test(m) && aiEnv.localApi !== "openai") {
     const raw = `<|im_start|>system\n${system}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`;
     const url = aiEnv.localApi === "generate" ? aiEnv.localUrl : `${aiEnv.localUrl}/api/generate`;
-    const j = await post(url, { model: m, prompt: raw, raw: true, stream: false, options }, true).catch(() => null);
+    const j = await post(url, { model: m, prompt: raw, raw: true, stream: false, keep_alive: "30m", options }, true).catch(() => null);
     const text = j && typeof j.response === "string" ? stripThinking(j.response) : "";
     if (text) return { text, model: String(j.model ?? m), tokensIn: j.prompt_eval_count ?? null, tokensOut: j.eval_count ?? null };
   }
   if (aiEnv.localApi === "generate") {
     // one endpoint, Ollama's generate body; the instructions go in the prompt (a proxy may not pass "system" on)
     const base = { model: m, prompt: `${system}\n\n${prompt}`, stream: false };
-    const full = { ...base, think: false, options };
+    const full = { ...base, think: false, keep_alive: "30m", options };
     // the extras (no reasoning pass, a context large enough for the data) are dropped if the proxy refuses them
     const j = await post(aiEnv.localUrl, full, true).catch((e) => (e instanceof AiError && /HTTP (400|422)/.test(e.message) ? post(aiEnv.localUrl, base, true) : Promise.reject(e)));
     const text = j.response ?? j.message?.content ?? j.choices?.[0]?.message?.content ?? j.output ?? j.text ?? j.result;
@@ -145,7 +148,7 @@ async function askLocal(system: string, prompt: string, model?: string, opts: Ge
     const j = await post(`${base}/chat/completions`, { model: m, messages, temperature: 0.3, stream: false, ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}) });
     return { text: stripThinking(String(j.choices?.[0]?.message?.content ?? "")), model: String(j.model ?? m), tokensIn: j.usage?.prompt_tokens ?? null, tokensOut: j.usage?.completion_tokens ?? null };
   }
-  const body = { model: m, messages, stream: false, think: false, options };
+  const body = { model: m, messages, stream: false, think: false, keep_alive: "30m", options };
   // `think: false` (no reasoning pass, a direct answer) is refused by models / Ollama versions without the switch: asked again without it
   const j = await post(`${aiEnv.localUrl}/api/chat`, body).catch((e) => (e instanceof AiError && /think/i.test(e.message) ? post(`${aiEnv.localUrl}/api/chat`, { ...body, think: undefined }) : Promise.reject(e)));
   return { text: stripThinking(String(j.message?.content ?? "")), model: String(j.model ?? m), tokensIn: j.prompt_eval_count ?? null, tokensOut: j.eval_count ?? null };

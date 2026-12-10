@@ -69,7 +69,6 @@ export function CodeTable({ codes, onPick, exact = true }: { codes: { status: nu
           <span className="w-24 text-right tabular-nums">{num(c.n)} <span className="text-muted">({((c.n / Math.max(1, total)) * 100).toFixed(1)}%)</span></span>
         </button>
       ))}
-      {!exact && <div className="text-[10px] text-muted">Counted from stored request rows (sampled under heavy traffic).</div>}
     </div>
   );
 }
@@ -128,7 +127,6 @@ export function RequestsTable({ serviceId, window: w, range, status: initialStat
       )}
       {!isLoading && !data?.rows.length && <div className="text-xs text-muted py-3 text-center">No requests match.</div>}
       <Pager page={data?.page ?? page} total={data?.total ?? 0} onPage={setPage} noun="requests" />
-      {data?.sampling && <div className="text-[10px] text-muted px-4 -mt-1 pb-1">Counts in the tiles and charts are exact. This list keeps every failure (up to {data.sampling.failed_per_min}/min) and up to {data.sampling.ok_per_min} successful requests per minute.</div>}
       {entry && <LogEntryModal serviceId={serviceId} ts={entry.ts} seq={entry.seq} onClose={() => setEntry(null)} />}
     </div>
   );
@@ -263,7 +261,7 @@ export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClos
           <Box k="CPU (average)" v={data.metrics?.cpu != null ? `${data.metrics.cpu}%` : "—"} /><Box k="CPU (peak)" v={data.metrics?.cpu_max != null ? `${data.metrics.cpu_max}%` : "—"} />
           <Box k="Memory (average)" v={data.metrics?.mem_mb != null ? `${data.metrics.mem_mb} MB` : "—"} /><Box k="Memory (peak)" v={data.metrics?.mem_max != null ? `${data.metrics.mem_max} MB` : "—"} />
         </div>
-        {!data.metrics?.samples && <div className="text-xs text-muted">No sample was recorded in this interval (process samples are taken every 60 s).</div>}
+        {!data.metrics?.samples && <div className="text-xs text-muted">No samples in this interval.</div>}
         {data.requests ? <>
           <div className="text-sm font-medium">Requests handled by {data.apis.map((a: any) => a.name).join(", ")} · {windowLabel(win.from, win.to)}</div>
           <SummaryGrid s={data.requests} />
@@ -274,7 +272,6 @@ export function ProcPointModal({ processId, t, bin, from: rFrom, to: rTo, onClos
           <div className="rounded-lg border border-line p-3">
             <div className="flex flex-wrap items-center gap-2 mb-2">
               <span className="text-sm font-medium">API calls with this process's CPU / memory at that moment</span>
-              <span className="text-[11px] text-muted">expand a call: Apache's answer next to what the app logged — e.g. the app returned 200 but Apache answered 404</span>
               {data.apis.length === 1 && <button className="btn text-xs ml-auto" onClick={() => setDrill(data.apis[0].id)}><ExternalLink size={12} />Status codes</button>}
             </div>
             <ProcRequestsTable processId={processId} from={win.from} to={win.to} />
@@ -345,7 +342,7 @@ export function ServerPointModal({ serverId, t, bin, onClose }: { serverId: numb
         </div>
         <div>
           <div className="text-sm font-medium mb-1">Processes using the most CPU / memory then <span className="text-xs text-muted font-normal">sorted by average CPU, then memory · click one to open it</span></div>
-          {!data.top.length ? <div className="text-xs text-muted">No process samples in this interval (PM2 apps and monitored processes are sampled every 60 s).</div> : (
+          {!data.top.length ? <div className="text-xs text-muted">No process samples in this interval.</div> : (
             <table className="w-full text-xs"><thead><tr>{["Process", "CPU avg", "CPU peak", "Memory avg", "Memory peak"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
               <tbody>{data.top.map((p: any) => { const I = KIND_ICON[p.kind] ?? Boxes; return (
                 <tr key={p.id} className="hover:bg-panel2/60"><td className="td"><Link to={`/servers/${serverId}?proc=${p.id}&kind=${p.kind}&name=${encodeURIComponent(p.display_name)}`} onClick={onClose}

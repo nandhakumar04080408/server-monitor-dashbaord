@@ -40,7 +40,7 @@ export default function AlertsPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end gap-2">
-        <div><h1 className="text-2xl font-semibold">Alerts</h1><p className="text-sm text-muted">Every stop, crash, restart, limit crossing and API problem — with the logs captured at that moment. Active = not acknowledged yet; acknowledging moves an alert to the Acknowledged tab (it comes back if the problem happens again).</p></div>
+        <div><h1 className="text-2xl font-semibold">Alerts</h1></div>
         {isAdmin() && n("open") > 0 && <button className="btn ml-auto" onClick={() => ackAll.mutate()}><CheckCheck size={14} />Acknowledge all new ({n("open")})</button>}
       </div>
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">

@@ -125,7 +125,7 @@ export default function ComparePage() {
       </div>
 
       <div className="card p-4">
-        <div className="font-semibold mb-2">Search the API's logs <span className="text-xs text-muted font-normal">access and error logs · 5 lines before / 10 after each match</span></div>
+        <div className="font-semibold mb-2">Search the API's logs</div>
         <LogSearch source={{ serviceId: id }} files={files} apiScoped />
         {pid && <div className="mt-4 pt-4 border-t border-line"><div className="font-semibold mb-2">Search the process logs <span className="text-xs text-muted font-normal">{procName}</span></div><ProcSearch processId={pid} /></div>}
       </div>
@@ -346,7 +346,7 @@ function LiveMatch({ access, proc, procName }: { access: { t: number; text: stri
     <div className="card p-4">
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <span className="font-semibold">Live: each request and what {procName} logged with it</span>
-        <span className="text-xs text-muted">requests arriving while this page is open, paired with the app lines that came in within -1 s … +3 s</span>
+        
       </div>
       {!items.length ? <div className="text-xs text-muted">Waiting for the next request to this API…</div> : (
         <div className="space-y-2 max-h-[50vh] overflow-auto">{items.map((it, i) => (

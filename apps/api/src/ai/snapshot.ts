@@ -7,7 +7,8 @@ import { monthTotals, getBudget } from "../cloud/budget.js";
 import { azureMissing } from "../cloud/azure.js";
 import { vmParents, knownVms } from "../routes/cloud.js";
 import { azureCtx, vmOf, buildCloud } from "./insights.js";
-import { alertBursts } from "./decide.js";
+import { alertBursts, oversizedByHistory } from "./decide.js";
+import { sizingHistory, resizedAt, SIZING_MIN_DAYS } from "./history.js";
 import { manager } from "../monitor/manager.js";
 import { windowSummary, endpointTable } from "../omn/analytics.js";
 
@@ -139,7 +140,7 @@ function costSection(from: string, to: string, prevFrom: string, prevTo: string,
       if (own <= 0 || (last != null && last < recentEnd)) continue;   // stopped / deleted: under the leftovers, not sized
       const n = `${nameOf(vm)} (rg ${rgOfVm(vm)})`;
       if (!u) { sizing.push({ k: "none", t: `- ${n}: CANNOT BE JUDGED — not monitored by this dashboard` }); continue; }
-      if (u.verdict.startsWith("too few")) { sizing.push({ k: "few", t: `- ${n}: CANNOT BE JUDGED YET — monitored as "${u.server}" for only ${u.span} (needs 5 days)` }); continue; }
+      if (u.verdict.startsWith("too few")) { sizing.push({ k: "few", t: `- ${n}: CANNOT BE JUDGED YET — monitored as "${u.server}" — ${u.verdict}` }); continue; }
       sizing.push({ k: u.verdict.startsWith("LARGER") ? "big" : u.verdict.startsWith("AT ITS") ? "full" : "ok",
         t: `- ${n}: ${u.verdict} — monitored as "${u.server}", ${u.size}: CPU under ${u.cpu_p95}% and RAM under ${u.ram_p95}% for 95% of the time, CPU max ${u.cpu_max}% (${u.span})` });
     }
@@ -242,10 +243,12 @@ function vmUtilization(from: string, to: string) {
     const u = { cpu_avg: r1(avg(c)), cpu_p95: r1(p95(c)), cpu_max: r1(Math.max(...rows.map((x) => x.cm ?? x.c))), ram_avg: r1(avg(r)), ram_p95: r1(p95(r)), disk_max: r1(Math.max(...rows.map((x) => x.d ?? 0))) };
     const live = manager.get(srv.id)?.live;
     const size = live?.cores ? `${live.cores} vCPU, ${live.ramTotalGb} GB RAM` : "size unknown";
-    const verdict = days < 5 ? "too few days of samples to judge its size"
-      : u.cpu_p95 < 25 && u.ram_p95 < 50 && u.cpu_max < 90 ? "LARGER THAN ITS LOAD NEEDS: about half the vCPUs would still cover its peaks (rule: CPU under 25% and RAM under 50% for 95% of the time, never above 90%)"
-      : u.cpu_p95 > 80 || u.ram_p95 > 85 ? "AT ITS LIMIT: busy most of the time — do not make it smaller"
-      : "sized about right for its load";
+    // the size verdict is the nightly sizing rule's: months of history since the VM's last resize, never one week
+    const H = sizingHistory(srv.id, resizedAt(vm) ?? 0);
+    const verdict = !H || H.days < SIZING_MIN_DAYS ? `too few days of history to judge its size (${H?.days ?? 0} of ${SIZING_MIN_DAYS})`
+      : oversizedByHistory(H) ? `LARGER THAN ITS LOAD NEEDS over ${H.days} days: the busiest 5 minutes under ${Math.round(H.busyP95)}% in 95% of hours (highest ${Math.round(H.busyMax)}%), memory at most ${Math.round(H.ramMax)}% — see the right-size finding for the size and price`
+      : H.busyP95 > 80 || H.ramMax > 90 ? "AT ITS LIMIT: busy most of the time — do not make it smaller"
+      : `sized about right for its load over ${H.days} days`;
     out.set(vm, { server: srv.name, size, ...u, span: `${Math.max(1, Math.round(days))} day(s) of samples`, verdict });
   }
   return out;

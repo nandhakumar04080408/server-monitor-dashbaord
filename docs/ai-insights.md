@@ -28,7 +28,7 @@ with **Check all now** / **Check now** (admins). Four areas per server:
 | Security | ports open to the network and the process on each (a database port open to all networks is critical), host firewall, SSH root / password login, failed SSH logins in 24 h, pending security updates, reboot needed, certificate expiry, extra root accounts — and **what is new since the previous scan**: a port newly open to the network, a new admin (sudo / wheel / uid 0), failed logins jumping 3× |
 | Performance | CPU and memory **hour by hour**: the hours where the server is tight (CPU at 80% or memory at 90% for 5% of the time), the process using it then and any memory that grows day by day — with the options *optimise that process first* or *upscale* (the larger size and its price); restarts, stopped processes, failed systemd units; each API's errors and slowness, whether it fails when the server is loaded, and **where its failures concentrate**: one client IP, one endpoint, one value in the URL (an id in the path or a query parameter such as a map unit; parameters that look like secrets are never shown), or one hour |
 | Capacity | is the server larger than its load needs; growth headroom (requests growing for 30 days: when the busiest hour reaches 80% CPU); users a day and in the peak hour; disks (use, inodes, days until full), largest folders and files, old logs, swap; **log files over 100 MB that nothing rotates** (with a ready `/etc/logrotate.d` entry to check with `logrotate -d`), PM2 logs without pm2-logrotate, rotated logs still over 1 GB |
-| Cost | the server's Azure VM cost (with its disks, network card and IP) and, from the VM's real size and the Azure list prices: **right-size** to the cheapest size that still fits the load (smaller, AMD, newer generation, burstable B-series, memory or compute optimised — each priced), **the same size cheaper** (AMD / newer), **reserved 1 or 3 years** for a VM billed every day, **stopping a non-production VM** at its quiet 8 hours (also weekends, or spot), **Premium → Standard SSD** for lightly used disks; and, per VM that stopped or was deleted (even months ago), the disks / IP it left behind that are still billed — with the day its compute stopped, what they cost since, and a VM of the same name elsewhere (replaced) |
+| Cost | the server's Azure VM cost (with its disks, network card and IP) and, from the VM's real size and the Azure list prices: **right-size** to the cheapest size that still fits the load — judged only on 30+ days of hourly history since the VM's last resize (kept 400 days): every month's busiest 5 minutes, memory's highest point, 6 months of growth and the data disks; never again within 30 days of a resize, and the same target while it still fits (smaller, AMD, newer generation, burstable B-series, memory or compute optimised — each priced), **the same size cheaper** (AMD / newer), **reserved 1 or 3 years** for a VM billed every day, **stopping a non-production VM** at its quiet 8 hours (also weekends, or spot), **Premium → Standard SSD** for lightly used disks; and, per VM that stopped or was deleted (even months ago), the disks / IP it left behind that are still billed — with the day its compute stopped, what they cost since, and a VM of the same name elsewhere (replaced) |
 
 How it works:
 - **Findings** come from rules over the dashboard's own numbers and a daily scan — no model. Each has its evidence, an
@@ -54,7 +54,7 @@ How it works:
   to servers (Azure Resource Manager, the **Reader** role) and their list prices from the public Azure price list
   (`prices.azure.com`: only the size names, region and currency are sent). Properties are kept 20 hours, prices 7 days.
   Prices are list prices without discounts; the finding shows your bill next to them. Without the Reader role the cost
-  findings fall back to an estimate from the bill. Sizes are judged only after 5 days of samples.
+  findings fall back to an estimate from the bill. Sizes are judged only on 30 days or more of history.
 
 ## Ask AI (the pane on the right)
 
@@ -82,7 +82,7 @@ Live checks are parts of the daily scan, picked from the question's words — ne
 | security, SSH, firewall, updates, certificates | the security part of the scan |
 | "find issues", "full scan", "health check" | the whole scan, which also refreshes the server's findings |
 
-Each answer shows the checks it ran (expand **Live check …** to see exactly what was found), the model, tokens and time.
+Each answer shows the checks it ran (expand **Live check …** to see exactly what was found), the model and the time.
 One server runs one scan at a time, each user can ask 20 questions in 10 minutes, and the answers count toward the
 monthly token limit (a question is about 1,000 tokens). Viewers get answers from the stored numbers only.
 

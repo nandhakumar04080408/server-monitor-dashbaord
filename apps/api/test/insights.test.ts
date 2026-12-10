@@ -16,7 +16,7 @@ const llm = createServer((req, res) => {
   req.on("end", () => {
     calls++;
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ model: "test-model", response: "Sure, here is my advice:\n- [F1] Bind MySQL to 127.0.0.1 — closes the exposure\n- Upgrade everything — made up, no fact", prompt_eval_count: 400, eval_count: 40 }));
+    res.end(JSON.stringify({ model: "test-model", response: "Sure, here is my advice:\n- [P1] Move the batch job out of the busy hours — frees CPU at peak\n- Upgrade everything — made up, no fact", prompt_eval_count: 400, eval_count: 40 }));
   });
 });
 await new Promise<void>((r) => llm.listen(0, "127.0.0.1", () => r()));
@@ -98,6 +98,7 @@ test("a run asks the model once per role with something to act on, and not again
   const perf = one<{ text: string; model: string }>("SELECT text, model FROM ai_notes WHERE server_id=1 AND role='performance'")!;
   assert.equal(perf.model, "test-model");
   assert.ok(!/made up/.test(perf.text), "uncited line dropped");
+  assert.match(perf.text, /^- \[P1\] Move the batch job/, "one call for all areas: each line goes to its own area");
   assert.equal(one<{ text: string }>("SELECT text FROM ai_notes WHERE server_id=1 AND role='security'")!.text, "- No action needed.", "no scan, nothing to act on: no call");
   assert.ok(one<{ n: number }>("SELECT tokens_in + tokens_out AS n FROM ai_usage")!.n >= 440);
   await runInsights({ serverId: 1 });

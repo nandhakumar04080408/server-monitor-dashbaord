@@ -167,7 +167,7 @@ export default function ServiceDetail() {
           label={svc.path_regex.replace(/^\^/, "").replace(/[$]$/, "") || svc.name} />
       </>}
 
-      <div className="card p-4"><ClientsTable base={`/api/omn-services/${id}`} range={range} title="Clients of this API" hint="only requests to this API's endpoints — click an IP for what it asked and got back" /></div>
+      <div className="card p-4"><ClientsTable base={`/api/omn-services/${id}`} range={range} title="Clients of this API" /></div>
 
       <PeakHours peaks={peaks} range={range} onPick={(h) => setInterval_({ from: h.hour_start, to: h.hour_end, title: `${hourLabel(h.hour_start)} — ${num(h.total)} requests` })} />
 

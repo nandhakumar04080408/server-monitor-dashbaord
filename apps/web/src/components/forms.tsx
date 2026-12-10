@@ -30,9 +30,9 @@ export function GroupForm({ group, onClose }: { group?: Group | null; onClose: (
       footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!f.name || m.isPending} onClick={() => m.mutate()}>Save</button></>}>
       {box}
       <div className="space-y-3">
-        <Field label="Group name" hint="For example: Production, Staging, Web servers"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus /></Field>
+        <Field label="Group name"><input className="input" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} autoFocus /></Field>
         <Field label="Description"><input className="input" value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></Field>
-        <Field label="Colour" hint="Arrange groups and their servers with the arrows on the Servers & groups page"><input type="color" className="input h-10 p-1 w-24" value={f.color} onChange={(e) => setF({ ...f, color: e.target.value })} /></Field>
+        <Field label="Colour"><input type="color" className="input h-10 p-1 w-24" value={f.color} onChange={(e) => setF({ ...f, color: e.target.value })} /></Field>
       </div>
     </Modal>
   );
@@ -333,7 +333,6 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
               <option value="">Same as the hosted server</option>
               {servers.filter((s) => s.id !== f.server_id).map((s) => <option key={s.id} value={s.id}>{s.name} ({s.host})</option>)}
             </select>
-            <div className="text-[11px] text-muted mt-1">When the web server (Apache, access logs) and the app are on different servers, choose the app's server here.</div>
           </Field>
           <Field label="Runs on (PM2 / tmux)">
             <select className="input" value={f.process_id ?? ""} disabled={!procServerId} onChange={(e) => { set({ process_id: e.target.value ? Number(e.target.value) : null }); setSelectedProxies([]); }}>
@@ -348,7 +347,6 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
           </Field>
           {!!f.process_id && <div className="rounded-lg border border-line p-3 space-y-2">
             <div className="text-sm font-medium">Apache reverse proxies</div>
-            <div className="text-[11px] text-muted">Finds listening ports owned by this process and matching Apache ProxyPass routes{procServer != null ? " on the hosted server that point to the process's server" : ""}. Select routes to create API visualizations.</div>
             {proxies.isLoading ? <div className="text-xs text-muted">Checking process ports and Apache configuration…</div>
               : proxies.error ? <div className="text-xs text-crit">{String((proxies.error as Error).message)}</div>
                 : proxies.data && <>
@@ -401,12 +399,12 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
               </div>
             </>}
           </div>
-          <Field label="Virtual host (optional)" hint="Only count requests to this host name, when the log format records it (vhost_combined). Comma-separate several.">
+          <Field label="Virtual host (optional)">
             <input className="input font-mono text-xs" value={f.vhost} onChange={(e) => set({ vhost: e.target.value })} placeholder="api.example.com" />
           </Field>
-          <Field label="API endpoint prefix" hint="e.g. /api/v1/ — only requests whose path starts with it are this API's. Everything else in the log (other sites, scanners, 404s) stays in the server's web traffic view. A regular expression also works.">
+          <Field label="API endpoint prefix">
             <input className={clsx("input font-mono text-xs", !f.path_regex.trim() && "border-crit/60")} value={f.path_regex} onChange={(e) => set({ path_regex: e.target.value })} placeholder="/api/v1/" /></Field>
-          <Field label="Refresh data every (seconds)" hint="How often the dashboard fetches this API's numbers (5 – 3600; empty = 15). The log itself is read continuously; Sync now on the API page fetches at once.">
+          <Field label="Refresh data every (seconds)">
             <NumberInput min={5} max={3600} className="input w-32" placeholder="15" value={f.refresh_sec} onChange={(v) => set({ refresh_sec: v })} />
           </Field>
           {sourceChanged && <div className="text-[11px] rounded-md bg-serious/10 text-serious px-2 py-1.5">Saving collects this API's data again from the whole history of its log files (every rotated file of the retention period).</div>}
@@ -452,7 +450,7 @@ function LogFilePicker({ files, loading, error, selected, onToggle }: { files: {
       {open && (
         <div className="absolute z-40 mt-1 w-full card shadow-xl max-h-72 overflow-y-auto py-1">
           {error && <div className="text-xs text-crit px-3 py-2">{error} — type the path below instead.</div>}
-          {!error && !files.length && <div className="text-xs text-muted px-3 py-2">No .log file was written in the last hour — type the path below.</div>}
+          {!error && !files.length && <div className="text-xs text-muted px-3 py-2">No recent .log file — type the path below.</div>}
           {files.map((x) => (
             <button key={x.path} type="button" onClick={() => { onToggle(x.path, x.type); setOpen(false); }} className="w-full text-left px-3 py-1.5 text-xs hover:bg-panel2 flex items-center gap-2">
               <span className={clsx("h-4 w-4 rounded border flex items-center justify-center shrink-0", isSel(x.path) ? "bg-accent border-accent text-white" : "border-line")}>{isSel(x.path) && <Check size={11} />}</span>
@@ -624,7 +622,7 @@ export function RuleForm({ rule, preset, onClose }: { rule?: Rule | null; preset
                 <option value="info">Info</option><option value="warning">Warning</option><option value="critical">Critical</option>
               </select>
             </Field>
-            <Field label="Notify again at most every (sec)" hint="While it stays active; empty = 300"><NumberInput placeholder="300" value={f.cooldown_sec} onChange={(v) => set({ cooldown_sec: v })} /></Field>
+            <Field label="Notify again at most every (sec)"><NumberInput placeholder="300" value={f.cooldown_sec} onChange={(v) => set({ cooldown_sec: v })} /></Field>
           </div>
           <div className="flex items-center justify-between"><span className="text-sm">Push notification (FCM)</span><Toggle checked={f.notify_push} onChange={(v) => set({ notify_push: v })} /></div>
           {rule && <div className="flex items-center justify-between"><span className="text-sm">Rule enabled</span><Toggle checked={f.enabled} onChange={(v) => set({ enabled: v })} /></div>}
