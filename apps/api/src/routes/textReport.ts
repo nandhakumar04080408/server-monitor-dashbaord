@@ -26,8 +26,9 @@ export function zoneOf(tzRaw: unknown) {
 }
 
 type Cell = string | number | null | undefined;
-/** A header block, then fixed-width columns; the last column (the request URL) is never cut. */
-export function textTable(head: (string | null | false)[], cols: string[], rows: Cell[][], empty: string): string {
+/** A header block, then fixed-width columns; the last column (the request URL) is never cut.
+ *  `notes[i]`: lines printed under row i, indented (e.g. the request body). */
+export function textTable(head: (string | null | false)[], cols: string[], rows: Cell[][], empty: string, notes?: (string[] | null)[]): string {
   const cell = (v: Cell) => (v == null || v === "" ? "-" : String(v));
   const w = cols.map((c) => c.length);
   for (const r of rows) for (let i = 0; i < cols.length - 1; i++) w[i] = Math.min(48, Math.max(w[i], cell(r[i]).length));
@@ -35,7 +36,7 @@ export function textTable(head: (string | null | false)[], cols: string[], rows:
   return [
     ...head.filter((h): h is string => typeof h === "string"), "",
     line(cols), line(cols.map((c, i) => "-".repeat(i === cols.length - 1 ? Math.max(c.length, 7) : w[i]))),
-    ...(rows.length ? rows.map(line) : [empty]), "",
+    ...(rows.length ? rows.flatMap((r, i) => [line(r), ...(notes?.[i] ?? []).map((n) => `      ${n}`)]) : [empty]), "",
   ].join("\n");
 }
 
@@ -60,6 +61,15 @@ export function alertLines(z: ReturnType<typeof zoneOf>, alerts: AlertRow[]): st
   }
   return out;
 }
+
+/** The lines printed under a request for its body (see omn/payloads.ts). */
+export function bodyNote(p: { content_type: string | null; truncated: boolean; body: string } | null): string[] | null {
+  if (!p) return null;
+  return [`body${p.content_type ? ` (${p.content_type})` : ""}: ${p.body.replace(/\s*\n\s*/g, " ")}${p.truncated ? "  [cut at 8 KB]" : ""}`];
+}
+export const bodyHeader = (capture: boolean) => capture
+  ? "Request bodies: from the ModSecurity audit log (only the requests it keeps), passwords / tokens / keys masked as ***."
+  : "Request bodies: not collected — no \"body\" log (ModSecurity audit log) is set on these APIs.";
 
 export function sendText(reply: FastifyReply, name: string, body: string) {
   const file = name.replace(/[^\w.-]+/g, "-");

@@ -9,7 +9,8 @@ import { config } from "./config.js";
 import { migrate, one, db, retention, dbStats } from "./db/index.js";
 import { resumePurges } from "./db/purge.js";
 import { manager } from "./monitor/manager.js";
-import { tailers, tailSpec, maskSecrets, logFilesOf, apiMatcher, parseAccessLine } from "./omn/tailer.js";
+import { tailers, tailSpec, recentLines, maskSecrets, logFilesOf, apiMatcher, parseAccessLine } from "./omn/tailer.js";
+import { liveLogs } from "./monitor/live-logs.js";
 import { loadRules, housekeeping } from "./alerts/engine.js";
 import { hub } from "./realtime.js";
 import { serverRoutes } from "./routes/servers.js";
@@ -18,6 +19,9 @@ import { logRoutes } from "./routes/logs.js";
 import { trafficRoutes } from "./routes/traffic.js";
 import { cloudRoutes } from "./routes/cloud.js";
 import { startAzureSync } from "./cloud/sync.js";
+import { aiRoutes } from "./routes/ai.js";
+import { startAiReports } from "./ai/reports.js";
+import { startInsights } from "./ai/insights.js";
 
 declare module "fastify" {
   interface FastifyInstance { adminOnly: (req: FastifyRequest, reply: FastifyReply) => Promise<void> }
@@ -55,7 +59,11 @@ app.setErrorHandler((err: any, _req, reply) => {
 });
 
 app.get(`${config.basePath}/api/health`, async () => {
-  return { ok: true, agents: manager.agents.size, ws: hub.count(), db: dbStats() };
+  // counts only (this route is public): what the dashboard holds open on the servers' side
+  const pools = manager.logPoolStatus();
+  const logs = { connections: pools.reduce((n, p) => n + p.connections, 0), channels: pools.reduce((n, p) => n + p.channels, 0),
+    tails: tailers.status().filter((t) => t.connected).length, liveViews: liveLogs.status().length };
+  return { ok: true, agents: manager.agents.size, ws: hub.count(), db: dbStats(), logs };
 });
 
 await app.register(serverRoutes, { prefix: config.basePath });
@@ -63,6 +71,7 @@ await app.register(miscRoutes, { prefix: config.basePath });
 await app.register(logRoutes, { prefix: config.basePath });
 await app.register(trafficRoutes, { prefix: config.basePath });
 await app.register(cloudRoutes, { prefix: config.basePath });
+await app.register(aiRoutes, { prefix: config.basePath });
 
 // ---------------- WebSocket: live updates + log streaming ----------------
 app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { websocket: true }, async (socket, req) => {
@@ -77,7 +86,24 @@ app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { webs
     if (msg.type === "logs:subscribe") {
       const subId = String(msg.subId ?? msg.processId ?? msg.serviceId);
       client.subs.get(subId)?.();
-      let agent: ReturnType<typeof manager.get> | undefined, spec: { cmd: string; sudo: boolean } | null | undefined;
+      // registered at once: an unsubscribe, a second subscribe or the tab closing while this one starts stops it too
+      let stopped = false, timer: NodeJS.Timeout | null = null;
+      const cleanups: (() => void)[] = [];
+      let batch: string[] = [];
+      const flush = () => { if (batch.length) { hub.send(client, "logs:lines", { subId, lines: batch }); batch = []; } };
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        if (timer) clearInterval(timer);
+        for (const c of cleanups) { try { c(); } catch { /* */ } }
+        if (client.subs.get(subId) === stop) client.subs.delete(subId);
+      };
+      client.subs.set(subId, stop);
+      const fail = (error: string) => { if (!stopped) { stop(); hub.send(client, "logs:error", { subId, error }); } };
+      const end = () => { if (!stopped) { flush(); stop(); hub.send(client, "logs:end", { subId }); } };
+
+      let agent: ReturnType<typeof manager.get> | undefined, serverId = 0;
+      let file: { path: string; lines: number; access: boolean } | null = null, cmd: { cmd: string; sudo: boolean } | null | undefined;
       let keep: (l: string) => boolean = () => true;
       let mask = (l: string) => l;
       if (msg.serviceId) {
@@ -85,11 +111,13 @@ app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { webs
         const svc: any = await one("SELECT * FROM omn_services WHERE id=$1", [Number(msg.serviceId)]);
         agent = svc?.server_id ? manager.get(svc.server_id) : undefined;
         if (agent && svc) {
+          serverId = svc.server_id;
           // one of the API's own log files only (default: its first access log)
-          const files = logFilesOf(svc);
+          // never the raw ModSecurity audit log ("body"): it holds unmasked headers and bodies — only its masked copies are shown
+          const files = logFilesOf(svc).filter((x) => x.type !== "body");
           const f = files.find((x) => x.path === msg.file) ?? files.find((x) => x.type === "access") ?? files[0];
           // an access log holds every site's requests: read far enough back that this API's recent ones are there at once (filtered below)
-          spec = f ? tailSpec(agent.transport, f.path, f.type === "access" ? 20000 : Math.min(2000, Number(msg.lines) || 400)) : null;
+          if (f) file = { path: f.path, lines: f.type === "access" ? 20000 : Math.min(2000, Number(msg.lines) || 400), access: f.type === "access" };
           // access log: only this API's requests (virtual host + URL filter), never the rest of the file
           if (f?.type === "access") {
             const match = apiMatcher(svc);
@@ -100,19 +128,41 @@ app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { webs
       } else {
         const p: any = await one("SELECT * FROM processes WHERE id=$1", [Number(msg.processId)]);
         agent = p ? manager.get(p.server_id) : undefined;
-        spec = p ? agent?.logCommand(p) : null;
+        serverId = p?.server_id ?? 0;
+        cmd = p ? agent?.logCommand(p) : null;
       }
-      if (!agent || !spec) { hub.send(client, "logs:error", { subId, error: "Logs are not available (server not connected or nothing to read)" }); return; }
-      try {
-        const stream = await agent.transport.stream(spec.cmd, { sudo: spec.sudo });
-        let batch: string[] = [];
-        const timer = setInterval(() => { if (batch.length) { hub.send(client, "logs:lines", { subId, lines: batch }); batch = []; } }, 300);
-        stream.on("line", (l: string) => { if (batch.length < 2000 && keep(l)) batch.push(mask(l)); });
-        stream.on("close", () => { clearInterval(timer); hub.send(client, "logs:end", { subId }); });
-        client.subs.set(subId, () => { clearInterval(timer); stream.kill(); client.subs.delete(subId); });
-      } catch (e: any) {
-        hub.send(client, "logs:error", { subId, error: String(e.message ?? e) });
+      if (stopped) return;
+      if (!agent || (!file && !cmd)) return fail("Logs are not available (server not connected or nothing to read)");
+      const push = (l: string) => { if (!stopped && batch.length < 2000 && keep(l)) batch.push(mask(l)); };
+      timer = setInterval(flush, 300);
+
+      // An access log the collector already tails: its lines are shown from there (no second tail on the server),
+      // after the file's last lines read once.
+      if (file?.access) {
+        let held: string[] | null = [];   // live lines that come while the last lines are read
+        const unwatch = tailers.watch(serverId, file.path, { line: (l) => { if (held) { if (held.length < 5000) held.push(l); } else push(l); }, end });
+        if (unwatch) {
+          cleanups.push(unwatch);
+          try {
+            const hist = await recentLines(serverId, file.path, file.lines);
+            if (stopped) { hist?.kill(); return; }
+            if (hist) {
+              cleanups.push(() => hist.kill());
+              hist.on("line", push);
+              await new Promise<void>((r) => hist.on("close", () => r()));
+            }
+          } catch { /* the history only: live lines still come */ }
+          for (const l of held ?? []) push(l);
+          held = null;
+          return;
+        }
       }
+      // any other log: one command on the server per log, shared by every tab showing it
+      const f = file, c = cmd;
+      const key = f ? `file|${f.lines}|${f.path}` : `cmd|${c!.sudo ? 1 : 0}|${c!.cmd}`;
+      cleanups.push(liveLogs.subscribe(serverId, key, f?.lines ?? 2000,
+        () => manager.logStream(serverId, (t) => f ? tailSpec(t, f.path, f.lines) : c!),
+        { line: push, end, error: fail }));
     } else if (msg.type === "logs:unsubscribe") {
       client.subs.get(String(msg.subId))?.();
     }
@@ -135,6 +185,8 @@ await loadRules();
 await app.listen({ port: config.port, host: config.host });
 await manager.startAll();
 startAzureSync((m) => app.log.warn(m));
+startAiReports((m) => app.log.warn(m));
+startInsights((m) => app.log.warn(m));
 await tailers.startAll();
 
 setInterval(() => void housekeeping().catch(() => {}), 60_000);

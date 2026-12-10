@@ -19,7 +19,8 @@ import { windowOf, fillSeries, barBin, lineBin, type Window } from "./range.js";
 import { windowSummary, statusCodes, endpointTable } from "../omn/analytics.js";
 import { parseApacheProxyRoutes } from "../omn/proxy.js";
 import { shQuote } from "../ssh/transport.js";
-import { TEXT_ROW_LIMIT, statusText, zoneOf, textTable, sendText, alertsSql, alertLines, type AlertRow } from "./textReport.js";
+import { TEXT_ROW_LIMIT, statusText, zoneOf, textTable, sendText, alertsSql, alertLines, bodyNote, bodyHeader, type AlertRow } from "./textReport.js";
+import { payloadSql, parsePayload, bodyCaptureIds } from "../omn/payloads.js";
 export { rangeOf } from "./range.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
@@ -392,9 +393,10 @@ export async function serverRoutes(app: FastifyInstance) {
     const cond = st === "4xx" ? "r.status BETWEEN 400 AND 499" : st === "5xx" ? "r.status >= 500"
       : "(r.status >= 400 OR (o.empty_200_bytes > 0 AND r.status = 200 AND r.bytes < o.empty_200_bytes))";
     // q() returns ts in epoch ms
-    const rows = q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null }>(`
+    const cap = bodyCaptureIds(q<{ id: number }>("SELECT id FROM omn_services WHERE server_id=$1 AND NOT deleting", [id]).map((s) => s.id));
+    const rows = q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null; payload: string | null }>(`
       SELECT r.ts, r.status, ${methodSql("r.method")} AS method, o.name AS api, r.vhost, COALESCE(r.path, e.endpoint) AS path,
-        r.duration_ms AS ms, r.bytes, r.client_ip AS ip
+        r.duration_ms AS ms, r.bytes, r.client_ip AS ip, ${cap.size ? payloadSql() : "NULL"} AS payload
       FROM omn_services o
       JOIN api_requests r ON r.service_id = o.id AND r.ts >= $2 AND r.ts <= $3
       LEFT JOIN api_endpoints e ON e.id = r.ep_id
@@ -413,12 +415,13 @@ export async function serverRoutes(app: FastifyInstance) {
       `Period: ${z.at(w.from * 1000)} → ${z.at(w.to * 1000)} (${z.zone})`,
       `Showing: ${st === "failed" ? "all failed requests (4xx, 5xx and empty 200 answers)" : `${st} only`}`,
       `APIs logged on this server: ${c.apis} · failed requests counted: ${c.failed} (4xx ${c.e4}, 5xx ${c.e5}${c.empty ? `, empty 200 ${c.empty}` : ""}) · listed below: ${shown.length}`,
+      bodyHeader(cap.size > 0),
       shown.length < counted ? `The dashboard keeps up to ${config.failedSamplePerMin} failed requests per API per minute: in busier minutes the rest are counted above but not listed.` : null,
       rows.length > TEXT_ROW_LIMIT ? `Only the first ${TEXT_ROW_LIMIT} are listed: choose a shorter period for the rest.` : null,
       "", ...alertLines(z, alerts),
     ], [`TIME (${z.zone})`, "APACHE ANSWERED", "METHOD", "API", "TIME TAKEN", "BYTES", "CLIENT IP", "REQUEST"],
     shown.map((r) => [z.at(r.ts), r.status === 200 ? "200 OK (empty)" : statusText(r.status), r.method, r.api, r.ms != null ? `${r.ms} ms` : null, r.bytes, r.ip, `${r.vhost ?? ""}${r.path ?? ""}`]),
-    "(no failed requests in this period)");
+    "(no failed requests in this period)", shown.map((r) => bodyNote(parsePayload(r.payload))));
     return sendText(reply, `failed-requests_${srv.name}_${z.stamp(w.from * 1000)}_to_${z.stamp(w.to * 1000)}.txt`, body);
   });
 
@@ -640,6 +643,7 @@ export async function serverRoutes(app: FastifyInstance) {
     if (!from || !to || to <= from) return reply.code(400).send({ error: "from and to are required" });
     const sids = q<{ id: number }>("SELECT id FROM omn_services WHERE process_id=$1", [id]).map((s) => s.id);
     if (!sids.length) return { rows: [], total: 0, page: 1, pageSize: 10, has_api: false };
+    const cap = bodyCaptureIds(sids);
     const cond = PROC_STATUS[req.query.status ?? "all"]?.cond ?? "";
     const base = `FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id LEFT JOIN omn_services o ON o.id = r.service_id
       WHERE r.service_id IN (${sids.join(",")}) AND r.ts >= $1 AND r.ts < $2 ${cond}`;
@@ -647,14 +651,14 @@ export async function serverRoutes(app: FastifyInstance) {
     const pageSize = Math.min(100, Number(req.query.pageSize) || 10);
     const page = Math.min(Math.max(1, Math.ceil(total / pageSize)), Math.max(1, Number(req.query.page) || 1));
     const rows = q(`SELECT r.service_id, o.name AS api, r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint,
-        r.client_ip, r.vhost, r.duration_ms, r.bytes,
+        r.client_ip, r.vhost, r.duration_ms, r.bytes, ${cap.size ? payloadSql() : "NULL"} AS payload,
         -- the process sample nearest the request: the last one at / before it (within 90 s), else the first one after it
         COALESCE((SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts BETWEEN r.ts - 90 AND r.ts ORDER BY m.ts DESC LIMIT 1),
                  (SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS cpu,
         COALESCE((SELECT m.mem_mb FROM process_metrics m WHERE m.process_id = ${id} AND m.ts BETWEEN r.ts - 90 AND r.ts ORDER BY m.ts DESC LIMIT 1),
                  (SELECT m.mem_mb FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS mem_mb
       ${base} ORDER BY r.ts DESC, r.seq DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, [from, to]);
-    return { rows, total, page, pageSize, has_api: true };
+    return { rows: rows.map((r: any) => ({ ...r, payload: parsePayload(r.payload), body_capture: cap.has(r.service_id) })), total, page, pageSize, has_api: true };
   });
 
   /** The API requests of a process in a chosen period (from / to epoch ms), with the process CPU and memory at each one, as a text file. */
@@ -669,8 +673,10 @@ export async function serverRoutes(app: FastifyInstance) {
     const st = PROC_STATUS[req.query.status ?? "all"] ? (req.query.status ?? "all") : "all";
     const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE process_id=$1 AND NOT deleting ORDER BY name", [id]);
     // q() returns ts in epoch ms
-    const rows = svcs.length ? q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null }>(`
-      SELECT r.ts, r.status, ${methodSql("r.method")} AS method, o.name AS api, r.vhost, COALESCE(r.path, e.endpoint) AS path, r.duration_ms AS ms, r.bytes, r.client_ip AS ip
+    const cap = bodyCaptureIds(svcs.map((s) => s.id));
+    const rows = svcs.length ? q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null; payload: string | null }>(`
+      SELECT r.ts, r.status, ${methodSql("r.method")} AS method, o.name AS api, r.vhost, COALESCE(r.path, e.endpoint) AS path, r.duration_ms AS ms, r.bytes, r.client_ip AS ip,
+        ${cap.size ? payloadSql() : "NULL"} AS payload
       FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id JOIN omn_services o ON o.id = r.service_id
       WHERE r.service_id IN (${svcs.map((s) => s.id).join(",")}) AND r.ts >= $1 AND r.ts < $2 ${PROC_STATUS[st].cond}
       ORDER BY r.ts, r.seq LIMIT ${TEXT_ROW_LIMIT + 1}`, [from, to]) : [];
@@ -703,12 +709,13 @@ export async function serverRoutes(app: FastifyInstance) {
       `Showing: ${PROC_STATUS[st].label} · listed: ${shown.length}`,
       `APIs answered by this process: ${svcs.length ? svcs.map((s) => s.name).join(", ") : "none mapped"}`,
       `The dashboard keeps up to ${config.failedSamplePerMin} failed and ${config.okSamplePerMin} successful requests per API per minute: in busier minutes not every request is listed.`,
-      "Process CPU / memory: the sample nearest each request. The access log keeps no response body, only its status, size and time.",
+      "Process CPU / memory: the sample nearest each request. Responses: only their status, size and time are logged, never the response body.",
+      bodyHeader(cap.size > 0),
       rows.length > TEXT_ROW_LIMIT ? `Only the first ${TEXT_ROW_LIMIT} are listed: choose a shorter period for the rest.` : null,
       "", ...alertLines(z, alerts),
     ], [`TIME (${z.zone})`, "API", "METHOD", "APACHE ANSWERED", "TIME TAKEN", "BYTES", "PROCESS CPU", "PROCESS MEMORY", "CLIENT IP", "REQUEST"],
     shown.map((r) => { const m = proc(r.ts); return [z.at(r.ts), r.api, r.method, statusText(r.status), r.ms != null ? `${r.ms} ms` : null, r.bytes, m.cpu, m.mem, r.ip, `${r.vhost ?? ""}${r.path ?? ""}`]; }),
-    svcs.length ? "(no requests in this period)" : "(no API is mapped to this process)");
+    svcs.length ? "(no requests in this period)" : "(no API is mapped to this process)", shown.map((r) => bodyNote(parsePayload(r.payload))));
     return sendText(reply, `api-requests_${p.display_name}_${st}_${z.stamp(from * 1000)}_to_${z.stamp(to * 1000)}.txt`, body);
   });
 
@@ -770,8 +777,9 @@ function pm2Verdict(out: string, err: string, who: string): ["ok" | "info" | "wa
   return ["ok", apps ? `PM2 running for ${who} with ${apps} running app${apps > 1 ? "s" : ""}` : `PM2 running for ${who} — no app is running`];
 }
 
-function guessLogType(path: string): "access" | "error" | "app" {
+function guessLogType(path: string): "access" | "error" | "app" | "body" {
   const f = path.split("/").pop()!.toLowerCase();
+  if (/modsec|audit/.test(f)) return "body";
   if (/err/.test(f)) return "error";
   if (/access|_log$|request|vhost|ssl_|other_vhosts/.test(f) || /\/(apache2|httpd|nginx)\//.test(path)) return "access";
   return "app";

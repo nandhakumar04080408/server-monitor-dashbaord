@@ -7,8 +7,10 @@ import { hub } from "../realtime.js";
 import { evaluateService, evaluateEndpoints } from "../alerts/engine.js";
 import { normalizeEndpoint, endpointGroup, histIndex, emptyHist, histPercentile, methodCode } from "./endpoint.js";
 import { literalPrefix } from "./proxy.js";
+import { payloadTails } from "./payloads.js";
 
-export interface LogFile { path: string; type: "access" | "error" | "app" }
+/** access: counted as requests · error / app: for search · body: ModSecurity audit log with request bodies (see omn/payloads.ts) */
+export interface LogFile { path: string; type: "access" | "error" | "app" | "body" }
 export interface Svc {
   id: number; name: string; kind: string; server_id: number; log_path: string; log_files: LogFile[] | string;
   path_regex: string; exclude_regex: string; vhost: string;
@@ -153,14 +155,28 @@ const newBucket = (): Bucket => ({ total: 0, ok: 0, e4: 0, e5: 0, empty: 0, lat:
 const COMMIT_REQS = 5000, COMMIT_MINUTES = 1440, COMMIT_CLIENTS = 20000;
 
 interface TailEntry {
-  stream: RemoteStream | null; transport: Transport | null; services: Compiled[]; logId: number; retry?: NodeJS.Timeout; stopped: boolean;
+  stream: RemoteStream | null; services: Compiled[]; logId: number; retry?: NodeJS.Timeout; stopped: boolean;
+  /** a start is in progress (connecting / opening the channel): never a second one meanwhile */
+  starting?: boolean;
+  /** failed or short-lived starts in a row: the wait before the next one grows (15 s … 5 min) */
+  fails: number;
   /** size of the file when this tail started: the bytes before are history (read back), the bytes after are counted live */
   startSize?: number | null;
 }
+/** A live log view watching an access log through its collector (no second tail of the file). */
+interface Watcher { line: (l: string) => void; end: () => void }
+
+/** Wait before restarting a tail that ended / failed `fails` times in a row: 15 s, 30 s, 60 s … at most 5 min, ±20 %. */
+const retryDelay = (fails: number) => Math.min(300_000, 15_000 * 2 ** Math.max(0, fails - 1)) * (0.8 + Math.random() * 0.4);
 
 /** One `tail -F` per (server, access log file); every line is counted for the whole log and dispatched to the APIs it belongs to. */
 class TailerManager {
   private tails = new Map<string, TailEntry>();
+  /** live log views of each tailed file (`serverId|path`) */
+  private watchers = new Map<string, Set<Watcher>>();
+  /** start / reload run one at a time: two at once would start a second tail of the same file */
+  private serial: Promise<unknown> = Promise.resolve();
+  private failureReads = new Set<number>();   // logs whose recent failures are being read back
   private buckets = new Map<string, Bucket>();   // `${svcId}|${minute}`
   private logBuckets = new Map<string, LogB>(); // `${logId}|${minute}|${vhost}`
   private logKept = new Map<string, number>();
@@ -177,8 +193,19 @@ class TailerManager {
 
   constructor() { retentionHooks.push(() => this.epIds.clear()); }
 
-  /** `skip`: APIs the caller reads back itself (reload). */
-  async startAll(skip: Set<number> = new Set()) {
+  /** Run one start / reload after the others. */
+  private queue<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.serial.then(job, job);
+    this.serial = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Start a tail for every access log of the enabled APIs (one per server and file, shared by the APIs logging to it). */
+  startAll() { return this.queue(() => this.sync()); }
+
+  /** Make the running tails match the API settings: a tail per (server, access log) — one already running keeps running
+   *  (its APIs updated), one no API needs any more is stopped, a missing one is started. `skip`: APIs the caller reads back itself. */
+  private async sync(skip: Set<number> = new Set()) {
     const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND NOT deleting AND server_id IS NOT NULL AND server_id NOT IN (SELECT id FROM servers WHERE deleting)");
     // Once after start-up, before any tail runs, each API's stored data is checked: data that does not add up (left by an
     // older version, or a read-back cut short) is deleted and collected again from the API's whole log history.
@@ -203,7 +230,9 @@ class TailerManager {
         (groups.get(k) ?? groups.set(k, []).get(k)!).push(c);
       }
     }
+    for (const [k, t] of [...this.tails]) if (!groups.has(k)) this.stopTail(k, t);
     for (const [k, list] of groups) await this.startTail(k, list);
+    payloadTails.sync(svcs);
     for (const id of plan) void this.backfill(id, since).catch((e) => console.error("tailer backfill", e));
     this.flushTimer ??= setInterval(() => void this.flush().catch((e) => console.error("tailer flush", e)), 15000);
   }
@@ -234,15 +263,39 @@ class TailerManager {
 
   /** Restart every tail with the current API settings. `resetIds`: APIs collected again ("Re-read logs", or their log files /
    *  endpoint filter changed): everything collected for them is deleted, their whole log history is read back now, new lines as they come. */
-  async reload(resetIds: number[] = []) {
+  reload(resetIds: number[] = []) { return this.queue(() => this.doReload(resetIds)); }
+
+  private async doReload(resetIds: number[]) {
     await this.flush();
-    for (const t of this.tails.values()) { t.stopped = true; if (t.retry) clearTimeout(t.retry); t.stream?.kill(); t.transport?.close(); }
-    this.tails.clear();
+    // The tails of the APIs collected again start over: their start position is where the read-back of the history ends.
+    // Every other tail keeps running — no restart, nothing new on the server.
+    const reset = new Set(resetIds);
+    for (const [k, t] of [...this.tails]) if (t.services.some((c) => reset.has(c.svc.id))) this.stopTail(k, t, false);
     for (const id of resetIds) this.purge(id);
     const since = Date.now();
     // these APIs are read back right below: the start-up check must not start a second read for them
-    await this.startAll(new Set(resetIds));
+    await this.sync(reset);
     for (const id of resetIds) void this.backfill(id, since).catch((e) => console.error("tailer backfill", e));
+  }
+
+  /** Stop one tail (on the server too: see Transport.stream). `final`: its file is no longer tailed — live views of it end. */
+  private stopTail(key: string, t: TailEntry, final = true) {
+    t.stopped = true;
+    if (t.retry) clearTimeout(t.retry);
+    t.retry = undefined;
+    t.stream?.kill();
+    t.stream = null;
+    if (this.tails.get(key) === t) this.tails.delete(key);
+    if (final) { for (const w of this.watchers.get(key) ?? []) w.end(); this.watchers.delete(key); }
+  }
+
+  /** Follow the lines of a tailed access log (a live log view): null when the file has no tail. Returns the unsubscribe. */
+  watch(serverId: number, path: string, w: Watcher): (() => void) | null {
+    const key = `${serverId}|${path}`;
+    if (!this.tails.has(key)) return null;
+    const set = this.watchers.get(key) ?? this.watchers.set(key, new Set()).get(key)!;
+    set.add(w);
+    return () => { set.delete(w); if (!set.size && this.watchers.get(key) === set) this.watchers.delete(key); };
   }
 
   /** Resolves when the read-backs queued for an API so far are done. */
@@ -287,8 +340,6 @@ class TailerManager {
     if (!s || !BACKFILL_LINES) return;
     const gen = this.generation.get(serviceId) ?? 0;
     const stale = () => (this.generation.get(serviceId) ?? 0) !== gen;   // the API's data was deleted meanwhile
-    const transport = await manager.transportFor(s.server_id).catch(() => null);
-    if (!transport) { console.error(`[tailer] API ${serviceId} "${s.name}": server not reachable — log history not read`); return; }
     const prog = { lines: 0, files: 0, startedAt: Date.now() };
     this.progress.set(serviceId, prog);
     const cutoff = Date.now() - config.retentionDays * 86400000;   // older lines would be deleted by retention anyway
@@ -314,7 +365,7 @@ class TailerManager {
         const logId = logSourceId(s.server_id, f.path);
         const size = await this.startSizeOf(`${s.server_id}|${f.path}`);
         prog.files++;
-        await readHistory(transport, f.path, { size, maxAgeMin: config.retentionDays * 1440 + 60, grep }, (l) => {
+        await readHistory(s.server_id, f.path, { size, maxAgeMin: config.retentionDays * 1440 + 60, grep }, (l) => {
           const a = parseAccessLine(l);
           if (!a || a.when < cutoff || !match(a.path, a.vhost)) return;
           // the tail's start position unknown (not connected): the lines logged before the moment it started
@@ -329,7 +380,6 @@ class TailerManager {
       await this.flush();
       console.log(`[tailer] API ${serviceId} "${s.name}": log history read — ${prog.lines} requests from ${prog.files} access log(s) in ${Math.round((Date.now() - prog.startedAt) / 1000)} s`);
     } finally {
-      transport.close();
       if (this.progress.get(serviceId) === prog) this.progress.delete(serviceId);
     }
   }
@@ -338,7 +388,7 @@ class TailerManager {
   private async startSizeOf(key: string): Promise<number | null> {
     for (let i = 0; i < 100; i++) {
       const t = this.tails.get(key);
-      if (!t || t.stopped || t.retry) return null;
+      if (!t || t.stopped || (t.retry && !t.starting)) return null;
       if (t.startSize != null) return t.startSize;
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -347,9 +397,8 @@ class TailerManager {
 
   /** First time a log is watched: read its recent failed requests back (the web-server view would start empty otherwise). */
   private async backfillFailures(serverId: number, path: string, logId: number, before: number) {
-    if (!BACKFILL_LINES) return;
-    const transport = await manager.transportFor(serverId).catch(() => null);
-    if (!transport) return;
+    if (!BACKFILL_LINES || this.failureReads.has(logId)) return;   // one read at a time per log
+    this.failureReads.add(logId);
     try {
       const kept = new Map<number, number>();
       const out: Fail[] = [];
@@ -362,7 +411,7 @@ class TailerManager {
       const groupStored = new Set(q<{ b: number }>("SELECT DISTINCT bucket AS b FROM access_group_stats WHERE log_id=$1", [logId]).map((r) => Number(r.b)));
       const groups = new Map<string, LogB>();
       const clients = new Map<string, Cl>();
-      await readBack(transport, path, (l) => {
+      await readBack(serverId, path, (l) => {
         const a = parseAccessLine(l);
         if (!a || a.when >= before) return;
         const minute = Math.floor(a.when / 60000) * 60;
@@ -401,39 +450,52 @@ class TailerManager {
         }
       });
       await this.flush();
-    } finally { transport.close(); }
+    } finally { this.failureReads.delete(logId); }
   }
 
+  /** Start the tail of one (server, access log) unless it runs or is starting: ONE tail per file, whatever calls this. */
   private async startTail(key: string, services: Compiled[]) {
     const [serverId, path] = [Number(key.split("|")[0]), key.slice(key.indexOf("|") + 1)];
-    const entry: TailEntry = this.tails.get(key) ?? { stream: null, transport: null, services, logId: logSourceId(serverId, path), stopped: false };
+    let entry = this.tails.get(key);
+    if (!entry) { entry = { stream: null, services, logId: logSourceId(serverId, path), stopped: false, fails: 0 }; this.tails.set(key, entry); }
     entry.services = services;
-    entry.retry = undefined;
-    entry.startSize = null;
-    this.tails.set(key, entry);
+    if (entry.stream || entry.starting) return;
+    const e = entry;
+    if (e.retry) { clearTimeout(e.retry); e.retry = undefined; }
+    e.starting = true;
+    e.startSize = null;
+    // this entry is stopped or replaced meanwhile (reload, API / server deleted): whatever it started must end at once
+    const gone = () => e.stopped || this.tails.get(key) !== e;
+    const again = () => {
+      if (gone() || e.retry) return;
+      e.fails++;
+      e.retry = setTimeout(() => { e.retry = undefined; if (!gone()) void this.startTail(key, e.services); }, retryDelay(e.fails));
+    };
     try {
-      entry.transport ??= await manager.transportFor(serverId);
-      if (!entry.transport) return;
-      const spec = liveTailSpec(entry.transport, path);
-      entry.stream = await entry.transport.stream(spec.cmd, { sudo: spec.sudo });
-      entry.stream.on("line", (l: string) => {
+      const stream = await manager.logStream(serverId, (t) => liveTailSpec(t, path));
+      if (!stream) return again();
+      if (gone()) { stream.kill(); return; }
+      e.stream = stream;
+      const startedAt = Date.now();
+      stream.on("line", (l: string) => {
         // first line: the file's size where the tail starts (everything before it is history, read back once)
-        if (entry.startSize == null && l.startsWith("@@START ")) { entry.startSize = Number(l.slice(8)) || 0; return; }
-        this.onLine(entry.services, entry.logId, l);
+        if (e.startSize == null && l.startsWith("@@START ")) { e.startSize = Number(l.slice(8)) || 0; return; }
+        this.onLine(e.services, e.logId, l);
+        const ws = this.watchers.get(key);
+        if (ws) for (const w of ws) w.line(l);
       });
-      if (!one("SELECT 1 AS x FROM access_failures WHERE log_id=$1 LIMIT 1", [entry.logId]) || !one("SELECT 1 AS x FROM client_stats WHERE service_id=0 AND log_id=$1 LIMIT 1", [entry.logId])
-        || !one("SELECT 1 AS x FROM access_group_stats WHERE log_id=$1 LIMIT 1", [entry.logId]))
-        void this.backfillFailures(serverId, path, entry.logId, Date.now()).catch(() => undefined);
-      entry.stream.on("close", () => {
-        entry.stream = null;
-        entry.transport?.close();
-        entry.transport = null;
-        if (!entry.stopped) entry.retry = setTimeout(() => void this.startTail(key, entry.services), 15000);
+      stream.on("close", () => {
+        if (e.stream === stream) e.stream = null;
+        if (Date.now() - startedAt > 120_000) e.fails = 0;   // it ran fine for a while: the next restart is a quick one
+        again();
       });
+      if (!one("SELECT 1 AS x FROM access_failures WHERE log_id=$1 LIMIT 1", [e.logId]) || !one("SELECT 1 AS x FROM client_stats WHERE service_id=0 AND log_id=$1 LIMIT 1", [e.logId])
+        || !one("SELECT 1 AS x FROM access_group_stats WHERE log_id=$1 LIMIT 1", [e.logId]))
+        void this.backfillFailures(serverId, path, e.logId, Date.now()).catch(() => undefined);
     } catch {
-      entry.transport?.close();
-      entry.transport = null;
-      if (!entry.stopped) entry.retry = setTimeout(() => void this.startTail(key, entry.services), 30000);
+      again();
+    } finally {
+      e.starting = false;
     }
   }
 
@@ -679,6 +741,17 @@ function liveTailSpec(t: Transport, path: string): { cmd: string; sudo: boolean 
   return { cmd: `if [ -r ${p} ]; then ${inner}; else exec sudo -n sh -c ${shQuote(inner)}; fi`, sudo: false };
 }
 
+/** The last `n` lines of a log file, read once (no follow): the history shown when a live view opens on a tailed file. */
+export function recentLines(serverId: number, path: string, n: number): Promise<RemoteStream | null> {
+  return manager.logStream(serverId, (t) => readSpec(t, path, `tail -n ${Math.max(0, Math.floor(n))} -- ${shQuote(path)}`));
+}
+
+/** A one-off shell command reading a (possibly root-only) log file, with this server's sudo setting. */
+function readSpec(t: Transport, path: string, inner: string): { cmd: string; sudo: boolean } {
+  if (t.auth.sudoMode === "password") return { cmd: `sh -c ${shQuote(inner)}`, sudo: true };
+  return { cmd: `if [ -r ${shQuote(path)} ]; then ${inner}; else sudo -n sh -c ${shQuote(inner)}; fi`, sudo: false };
+}
+
 /** A fixed text that every request of an API holds (its endpoint prefix: "^/search" → "/search"), used to filter the log on the
  *  server so only the API's lines cross the network; null when the filter has alternatives or no fixed start. */
 function fixedText(pathRegex: string): string | null {
@@ -690,7 +763,7 @@ function fixedText(pathRegex: string): string | null {
 /** An access log's whole history, oldest first: its rotations written within the last `maxAgeMin` minutes (x.log.14.gz …
  *  x.log.2.gz, x.log.1, or dated x.log-20261203[.gz]), then the live file — only its first `size` bytes when given (the part
  *  before the live tail started). `grep`: fixed text every wanted line holds (case-insensitive, like the API's filter). */
-export async function readHistory(transport: Transport, path: string, opts: { size: number | null; maxAgeMin: number; grep: string | null },
+export async function readHistory(serverId: number, path: string, opts: { size: number | null; maxAgeMin: number; grep: string | null },
   onLine: (l: string) => void, cancelled: () => boolean) {
   const slash = path.lastIndexOf("/");
   const dir = slash > 0 ? path.slice(0, slash) : "/", base = path.slice(slash + 1);
@@ -698,9 +771,8 @@ export async function readHistory(transport: Transport, path: string, opts: { si
     + ` -printf '%T@ %p\\n' 2>/dev/null | sort -n | cut -d' ' -f2- | while IFS= read -r f; do case "$f" in *.gz) gzip -dc -- "$f" 2>/dev/null;; *) cat -- "$f";; esac; done`;
   const live = opts.size != null ? `head -c ${Math.max(0, Math.floor(opts.size))} -- ${shQuote(path)}` : `cat -- ${shQuote(path)}`;
   const inner = `{ ${rotations}; ${live}; }${opts.grep ? ` | grep -a -i -F -e ${shQuote(opts.grep)}` : ""}`;
-  const sudo = transport.auth.sudoMode === "password";
-  const cmd = sudo ? `sh -c ${shQuote(inner)}` : `if [ -r ${shQuote(path)} ]; then ${inner}; else sudo -n sh -c ${shQuote(inner)}; fi`;
-  const stream = await transport.stream(cmd, { sudo });
+  const stream = await manager.logStream(serverId, (t) => readSpec(t, path, inner));
+  if (!stream) throw new Error("server not found");
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => stream.kill(), 30 * 60000);   // a stuck connection must not hold the API's read-back queue forever
     stream.on("line", (l: string) => { if (cancelled()) { stream.kill(); return; } onLine(l); });
@@ -709,11 +781,10 @@ export async function readHistory(transport: Transport, path: string, opts: { si
 }
 
 /** Stream the last BACKFILL_LINES lines of a log and of its first rotation (.1) once, oldest first; resolves when done. */
-async function readBack(transport: Transport, path: string, onLine: (l: string) => void) {
+async function readBack(serverId: number, path: string, onLine: (l: string) => void) {
   const inner = `{ cat ${shQuote(`${path}.1`)} 2>/dev/null; cat ${shQuote(path)}; } | tail -n ${BACKFILL_LINES}`;
-  const sudo = transport.auth.sudoMode === "password";
-  const cmd = sudo ? `sh -c ${shQuote(inner)}` : `if [ -r ${shQuote(path)} ]; then ${inner}; else sudo -n sh -c ${shQuote(inner)}; fi`;
-  const stream = await transport.stream(cmd, { sudo });
+  const stream = await manager.logStream(serverId, (t) => readSpec(t, path, inner));
+  if (!stream) return;
   await new Promise<void>((resolve) => {
     stream.on("line", onLine);
     stream.on("close", () => resolve());

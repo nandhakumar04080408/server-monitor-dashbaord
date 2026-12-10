@@ -17,7 +17,7 @@ export async function logRoutes(app: FastifyInstance) {
     if (req.query.serviceId) {
       const s = one<any>("SELECT * FROM omn_services WHERE id=$1", [Number(req.query.serviceId)]);
       if (!s) return reply.code(404).send({ error: "API not found" });
-      return logFilesOf(s).map((f) => ({ path: f.path, type: f.type }));
+      return logFilesOf(s).filter((f) => f.type !== "body").map((f) => ({ path: f.path, type: f.type }));   // raw audit log: not searchable (unmasked)
     }
     const p = one<any>("SELECT * FROM processes WHERE id=$1", [Number(req.query.processId)]);
     if (!p) return reply.code(404).send({ error: "Process not found" });
@@ -44,7 +44,7 @@ export async function logRoutes(app: FastifyInstance) {
       if (!s) return reply.code(404).send({ error: "API not found" });
       const agent = manager.get(s.server_id);
       if (!agent) return reply.code(409).send({ error: "Server is not connected" });
-      const all = logFilesOf(s);
+      const all = logFilesOf(s).filter((f) => f.type !== "body");
       // only files configured for this API can be searched (no arbitrary paths)
       const chosen = (wanted.length ? all.filter((f) => wanted.includes(f.path)) : all.filter((f) => f.type === "access"));
       if (!chosen.length) return reply.code(400).send({ error: "Choose at least one of this API's log files" });

@@ -96,6 +96,29 @@ export function AppLogAt({ serviceId, ts, tzo }: { serviceId: number; ts: number
   );
 }
 
+/** The request's body (POST / PUT payload), read from Apache's ModSecurity audit log when the API has one set. */
+function RequestBody({ r }: { r: any }) {
+  const p = r.payload as { content_type: string | null; truncated: boolean; body: string } | null | undefined;
+  if (p) {
+    let text = p.body;
+    if (/^[[{]/.test(text)) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* cut: show as kept */ } }
+    return (
+      <div className="mb-2">
+        <div className="text-[11px] text-muted mb-0.5">Request body{p.content_type ? ` · ${p.content_type}` : ""}{p.truncated ? " · cut at 8 KB" : ""} · passwords, tokens and keys masked</div>
+        <pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all max-h-60 overflow-auto">{text}</pre>
+      </div>
+    );
+  }
+  if (r.payload === undefined || /^(GET|HEAD|OPTIONS)$/i.test(r.method ?? "")) return null;   // no body expected, or a list that never has them
+  return (
+    <div className="text-[11px] text-muted mb-2">
+      {r.body_capture
+        ? "Request body: none captured for this request (ModSecurity keeps only the requests it is set to, e.g. failed ones)."
+        : <>Request body: not collected for this API. Apache writes no body to its access log — add Apache's ModSecurity audit log to the API's log files as type <b className="text-ink">bodies</b> (setup: docs/request-bodies.md).</>}
+    </div>
+  );
+}
+
 /** One request in two halves: what the client asked (access-log line) and what it got back (status, size, time + the app's own log). */
 export function RequestResponse({ r, serviceId }: { r: any; serviceId?: number }) {
   return (
@@ -108,6 +131,7 @@ export function RequestResponse({ r, serviceId }: { r: any; serviceId?: number }
           <span className="text-muted">Client</span><span className="font-mono">{r.ip ?? r.client_ip}{r.vhost ? ` → ${r.vhost}` : ""}</span>
           <span className="text-muted">Time</span><span>{dateTime(r.ts)}</span>
         </div>
+        <RequestBody r={r} />
         {r.text && <><div className="text-[11px] text-muted mb-0.5">Access-log line</div><pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all">{r.text}</pre></>}
       </div>
       <div className="rounded-lg border border-line p-2.5">

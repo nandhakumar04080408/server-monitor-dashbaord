@@ -12,8 +12,8 @@ type Mode = "phrase" | "word" | "regex";
 export interface SearchBlock { file: string; label: string; type: string; line: number; time: number | null; skipped?: number; lines: { n: number; text: string; match: boolean }[] }
 interface SearchRes { total: number; truncated: boolean; page: number; pageSize: number; blocks: SearchBlock[]; errors: string[] }
 
-const TYPE_LABEL: Record<string, string> = { access: "access", error: "error", app: "app" };
-const TYPE_COLOR: Record<string, string> = { access: "bg-accent/15 text-accent", error: "bg-crit/15 text-crit", app: "bg-panel2 text-muted" };
+const TYPE_LABEL: Record<string, string> = { access: "access", error: "error", app: "app", body: "bodies" };
+const TYPE_COLOR: Record<string, string> = { access: "bg-accent/15 text-accent", error: "bg-crit/15 text-crit", app: "bg-panel2 text-muted", body: "bg-good/15 text-good" };
 export const LogTypeBadge = ({ type }: { type: string }) => <span className={clsx("text-[10px] rounded px-1.5 py-px font-medium uppercase", TYPE_COLOR[type] ?? TYPE_COLOR.app)}>{TYPE_LABEL[type] ?? type}</span>;
 
 /** Dropdown of log files with checkboxes. Closes after every pick and on an outside click / Esc. */

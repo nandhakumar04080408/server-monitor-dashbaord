@@ -90,8 +90,16 @@ export async function subscriptions(): Promise<{ id: string; name: string }[]> {
   return list;
 }
 
-/** What the page breaks costs down / filters by — kept to the two that read clearly for every subscription. */
-export const DIMENSIONS: Record<string, string> = { ServiceName: "Service", ResourceGroupName: "Resource group" };
+/** What the page breaks costs down / filters by. Resource: each VM, disk, IP … (its full resource id). */
+export const DIMENSIONS: Record<string, string> = { ServiceName: "Service", ResourceGroupName: "Resource group", ResourceId: "Resource" };
+
+/** "/subscriptions/…/resourcegroups/rg-web/providers/…" → "rg-web" ("(none)" when it has none) */
+export const rgOf = (id: string) => /\/resourcegroups\/([^/]+)/i.exec(id)?.[1]?.toLowerCase() ?? "(none)";
+
+/** GET an Azure Resource Manager path (e.g. a VM's properties); needs the Reader role on it. */
+export function armGet(path: string, apiVersion: string): Promise<any> {
+  return call(`${azureConfig.managementHost}${path}${path.includes("?") ? "&" : "?"}api-version=${apiVersion}`);
+}
 
 /** "20261103" / "2026-11-01T00:00:00" → "2026-11-03" / "2026-11-01" */
 export const dayOf = (v: unknown) => { const s = String(v ?? ""); return /^\d{8}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : s.slice(0, 10) || null; };

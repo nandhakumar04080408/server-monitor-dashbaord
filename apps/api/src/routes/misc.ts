@@ -5,6 +5,7 @@ import { q, one, run, nowS, dbStats } from "../db/index.js";
 import { purgeInBackground } from "../db/purge.js";
 import { encrypt } from "../crypto.js";
 import { tailers, logFilesOf, maskSecrets, apiMatcher, parseAccessLine } from "../omn/tailer.js";
+import { payloadSql, parsePayload, bodyCaptureIds } from "../omn/payloads.js";
 import { loadRules, ACTIVE, SHOWN } from "../alerts/engine.js";
 import { config } from "../config.js";
 import { sendPush, getServiceAccount } from "../notify/fcm.js";
@@ -19,7 +20,7 @@ export { normalizeEndpoint } from "../omn/endpoint.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
 
-const logFile = z.object({ path: z.string().trim().min(1).max(500), type: z.enum(["access", "error", "app"]) });
+const logFile = z.object({ path: z.string().trim().min(1).max(500), type: z.enum(["access", "error", "app", "body"]) });
 const CATCH_ALL = new Set(["/", "^/", "^/.*", "^/.+", ".*", ".+", "^", "^.*", "^/?", "^/?.*", "/.*"]);
 const svcBody = z.object({
   name: z.string().trim().min(1).max(80),
@@ -111,10 +112,13 @@ function requestPage(svcId: number, emptyBytes: number, w: { from: number; to: n
   const p = Math.min(pages, Math.max(1, page));
   args.push(pageSize, (p - 1) * pageSize);
   const eb = emptyBytes | 0;
+  const capture = bodyCaptureIds([svcId]).has(svcId);
   const rows = q(`SELECT r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint, r.client_ip, r.vhost, r.duration_ms, r.bytes,
+      ${capture ? payloadSql() : "NULL"} AS payload,
       CASE WHEN r.status >= 500 THEN '5xx' WHEN r.status >= 400 THEN '4xx' WHEN r.status = 200 AND ${eb} > 0 AND r.bytes < ${eb} THEN 'empty_200' ELSE 'ok' END AS reason
     ${from} ${cond} ${extra}
-    ORDER BY r.ts DESC, r.seq DESC LIMIT $${args.length - 1} OFFSET $${args.length}`, args);
+    ORDER BY r.ts DESC, r.seq DESC LIMIT $${args.length - 1} OFFSET $${args.length}`, args)
+    .map((r: any) => ({ ...r, payload: parsePayload(r.payload), body_capture: capture }));
   return { rows, total, page: p, pageSize };
 }
 

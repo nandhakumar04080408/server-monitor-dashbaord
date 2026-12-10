@@ -385,9 +385,9 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
               <div className="mt-2 space-y-1">
                 {f.log_files.map((x) => (
                   <div key={x.path} className="flex items-center gap-2 text-xs rounded-md border border-line px-2 py-1">
-                    <select className="bg-transparent text-[11px] font-medium uppercase" value={x.type} title="Access logs are counted as requests; error / app logs are for search only"
+                    <select className="bg-transparent text-[11px] font-medium uppercase" value={x.type} title="access: counted as requests · error / app: for search only · bodies: Apache's ModSecurity audit log, read for request bodies (POST / PUT payloads)"
                       onChange={(e) => set({ log_files: f.log_files.map((y) => (y.path === x.path ? { ...y, type: e.target.value as LogFile["type"] } : y)) })}>
-                      <option value="access">access</option><option value="error">error</option><option value="app">app</option>
+                      <option value="access">access</option><option value="error">error</option><option value="app">app</option><option value="body">bodies</option>
                     </select>
                     <span className="font-mono truncate flex-1" title={x.path}>{x.path}</span>
                     <button type="button" className="text-muted hover:text-crit" onClick={() => toggleFile(x.path, x.type)} title="Remove"><X size={13} /></button>
@@ -397,7 +397,7 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
               </div>
               <div className="flex gap-1 mt-2">
                 <input className="input font-mono text-xs py-1.5" value={manualPath} onChange={(e) => setManualPath(e.target.value)} placeholder="or type a path: /var/log/apache2/access.log" />
-                <button type="button" className="btn text-xs" disabled={!manualPath.startsWith("/")} onClick={() => { if (!f.log_files.some((x) => x.path === manualPath)) toggleFile(manualPath, /error/i.test(manualPath) ? "error" : "access"); setManualPath(""); }}><Plus size={12} />Add</button>
+                <button type="button" className="btn text-xs" disabled={!manualPath.startsWith("/")} onClick={() => { if (!f.log_files.some((x) => x.path === manualPath)) toggleFile(manualPath, /modsec|audit/i.test(manualPath) ? "body" : /error/i.test(manualPath) ? "error" : "access"); setManualPath(""); }}><Plus size={12} />Add</button>
               </div>
             </>}
           </div>

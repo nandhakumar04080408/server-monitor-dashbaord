@@ -6,7 +6,7 @@
 //  - Refresh on the page fetches the current month now (at most once a minute)
 import { one, run, tx } from "../db/index.js";
 import { envNum } from "../config.js";
-import { azureConfig, azureMissing, costApi, dayOf, AzureError } from "./azure.js";
+import { azureConfig, azureMissing, costApi, dayOf, rgOf, AzureError } from "./azure.js";
 import { checkBudget } from "./budget.js";
 
 const DAY = 86400000;
@@ -33,8 +33,8 @@ function monthsWanted(now = Date.now()): string[] {
   return out;
 }
 function due(sub: string, m: string, now: number, forceCurrent: boolean): boolean {
-  const row = one<{ fetched_at: number }>("SELECT fetched_at FROM azure_cost_months WHERE sub=$1 AND month=$2", [sub, m]);
-  if (!row) return true;
+  const row = one<{ fetched_at: number; res_at: number | null }>("SELECT fetched_at, res_at FROM azure_cost_months WHERE sub=$1 AND month=$2", [sub, m]);
+  if (!row || row.res_at == null) return true;   // never read, or read before costs were copied per resource
   const [, end] = bounds(m);
   const current = m === monthKey(now);
   if (current && forceCurrent) return now - row.fetched_at > 60000;
@@ -57,12 +57,27 @@ async function fetchMonth(sub: string, m: string, now: number) {
     if (iCur >= 0 && x[iCur]) currency ||= String(x[iCur]);
     return { day: dayOf(x[iDate]) ?? iso(start), service: String(x[iSvc] ?? "").trim() || "(none)", rg: String(x[iRg] ?? "").trim().toLowerCase() || "(none)", cost: Number(x[iCost]) || 0 };
   });
+  // the same month per resource (each VM, disk, IP …): Azure allows two groupings per query, so a second query
+  const rr = await costApi(sub, "query", {
+    type: "ActualCost", timeframe: "Custom", timePeriod: { from: `${iso(start)}T00:00:00Z`, to: `${iso(to)}T23:59:59Z` },
+    dataset: { granularity: "Daily", aggregation: { totalCost: { name: "Cost", function: "Sum" } },
+      grouping: [{ type: "Dimension", name: "ResourceId" }, { type: "Dimension", name: "ServiceName" }] },
+  });
+  const cj = (n: string[]) => rr.columns.findIndex((c) => n.includes(c));
+  const jCost = cj(["Cost", "PreTaxCost", "CostUSD"]), jDate = cj(["UsageDate"]), jRes = cj(["ResourceId"]), jSvc = cj(["ServiceName"]);
+  const resRows = rr.rows.map((x) => {
+    const resource = String(x[jRes] ?? "").trim().toLowerCase() || "(none)";
+    return { day: dayOf(x[jDate]) ?? iso(start), service: String(x[jSvc] ?? "").trim() || "(none)", resource, rg: rgOf(resource), cost: Number(x[jCost]) || 0 };
+  });
   tx(() => {
+    run("DELETE FROM azure_cost_res_daily WHERE sub=$1 AND day >= $2 AND day <= $3", [sub, iso(start), iso(end)]);
+    for (const x of resRows) run(`INSERT INTO azure_cost_res_daily(sub, day, service, rg, resource, cost) VALUES ($1,$2,$3,$4,$5,$6)
+      ON CONFLICT(sub, day, service, resource) DO UPDATE SET cost = cost + excluded.cost`, [sub, x.day, x.service, x.rg, x.resource, x.cost]);
     run("DELETE FROM azure_cost_daily WHERE sub=$1 AND day >= $2 AND day <= $3", [sub, iso(start), iso(end)]);
     for (const x of rows) run(`INSERT INTO azure_cost_daily(sub, day, service, rg, cost) VALUES ($1,$2,$3,$4,$5)
       ON CONFLICT(sub, day, service, rg) DO UPDATE SET cost = cost + excluded.cost`, [sub, x.day, x.service, x.rg, x.cost]);
-    run(`INSERT INTO azure_cost_months(sub, month, fetched_at, currency) VALUES ($1,$2,$3,$4)
-      ON CONFLICT(sub, month) DO UPDATE SET fetched_at=excluded.fetched_at, currency=CASE WHEN excluded.currency<>'' THEN excluded.currency ELSE currency END`,
+    run(`INSERT INTO azure_cost_months(sub, month, fetched_at, currency, res_at) VALUES ($1,$2,$3,$4,$3)
+      ON CONFLICT(sub, month) DO UPDATE SET fetched_at=excluded.fetched_at, res_at=excluded.res_at, currency=CASE WHEN excluded.currency<>'' THEN excluded.currency ELSE currency END`,
       [sub, m, Date.now(), currency]);
   });
 }
@@ -97,6 +112,7 @@ export async function syncAzure(forceCurrent = false) {
   // forget subscriptions that are no longer configured and months past the history kept
   if (subs.length) {
     run(`DELETE FROM azure_cost_daily WHERE sub NOT IN (${subs.map((_, i) => `$${i + 1}`).join(",")}) OR day < $${subs.length + 1}`, [...subs, `${wanted[wanted.length - 1]}-01`]);
+    run(`DELETE FROM azure_cost_res_daily WHERE sub NOT IN (${subs.map((_, i) => `$${i + 1}`).join(",")}) OR day < $${subs.length + 1}`, [...subs, `${wanted[wanted.length - 1]}-01`]);
     run(`DELETE FROM azure_cost_months WHERE sub NOT IN (${subs.map((_, i) => `$${i + 1}`).join(",")}) OR month < $${subs.length + 1}`, [...subs, wanted[wanted.length - 1]]);
   }
   const jobs: { sub: string; m: string }[] = [];

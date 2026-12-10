@@ -155,6 +155,7 @@ export function retention(days: number, rawHours = config.rawRetentionHours) {
     api_status_counts: run("DELETE FROM api_status_counts WHERE service_id IN (SELECT id FROM omn_services) AND bucket < $1", [cutoff]).changes,
     api_endpoint_stats: run("DELETE FROM api_endpoint_stats WHERE service_id IN (SELECT id FROM omn_services) AND bucket < $1", [cutoff]).changes,
     access_log_stats: run("DELETE FROM access_log_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
+    api_payloads: run("DELETE FROM api_payloads WHERE service_id IN (SELECT id FROM omn_services) AND ts < $1", [cutoff]).changes,
     access_failures: run("DELETE FROM access_failures WHERE log_id IN (SELECT id FROM log_sources) AND ts < $1", [cutoff]).changes,
     access_group_stats: run("DELETE FROM access_group_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
     client_stats: run("DELETE FROM client_stats WHERE hour < $1", [cutoff]).changes,

@@ -35,7 +35,7 @@ export default function ComparePage() {
   const [file, setFile] = useState<string | null>(null);
   const apiOnly = true;
   const [range, setRange] = useState<Range>("1h");
-  const files = svc?.log_files ?? [];
+  const files = (svc?.log_files ?? []).filter((f) => f.type !== "body");   // the raw audit log is never searched (unmasked)
   // default: the newest access log added to the API (e.g. the file Apache writes the site to now)
   const cur = files.find((f) => f.path === file) ?? [...files].reverse().find((f) => f.type === "access") ?? files[0];
   const isAccess = cur?.type === "access";

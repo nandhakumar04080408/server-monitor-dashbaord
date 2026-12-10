@@ -49,5 +49,6 @@ export interface OmnService {
   process_server_id?: number | null; process_server_name?: string | null;
   log_files: LogFile[]; vhost: string; shares_log?: number; created_at?: number; refresh_sec?: number;
 }
-export interface LogFile { path: string; type: "access" | "error" | "app" }
+/** body: Apache ModSecurity audit log, read for request bodies (POST / PUT payloads) */
+export interface LogFile { path: string; type: "access" | "error" | "app" | "body" }
 export interface Product { id: number; name: string; description: string; color: string; sort_order: number; api_count?: number }

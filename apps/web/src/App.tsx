@@ -2,12 +2,13 @@ import { useEffect, useState, lazy, Suspense, Fragment } from "react";
 import { Routes, Route, NavLink, Navigate, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient, useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
-import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Cloud, Sun, Moon, Menu, Wifi, WifiOff } from "lucide-react";
+import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Cloud, Sun, Moon, Menu, Wifi, WifiOff, Sparkles } from "lucide-react";
 import { tokenStore, currentUser, api } from "./lib/api";
 import { confirmDialog } from "./lib/confirm";
 import { connectLive, disconnectLive, useConnectionStatus, onAlertToast } from "./lib/live";
 import type { Alert, Product } from "./lib/types";
-import { AlertsPane, useActiveAlerts, AlertDetail, alertTarget } from "./components/alerts";
+import { useActiveAlerts, AlertDetail, alertTarget } from "./components/alerts";
+import { AiChatPane } from "./components/AiChatPane";
 import { Severity, STATUS_META, ConfirmHost } from "./components/ui";
 import Login from "./pages/Login";
 import Overview, { useOmnSummary, omnStatus, SERVICE_ICONS } from "./pages/Overview";
@@ -24,12 +25,14 @@ const RulesPage = lazy(() => import("./pages/Rules"));
 const NotificationsPage = lazy(() => import("./pages/Notifications"));
 const SettingsPage = lazy(() => import("./pages/Settings"));
 const CloudCostPage = lazy(() => import("./pages/CloudCost"));
+const AIInsightsPage = lazy(() => import("./pages/AIInsights"));
 
 const NAV = [
   { to: "/", label: "Overview", Icon: LayoutDashboard, end: true },
   { to: "/servers", label: "Servers & groups", Icon: Server },
   { to: "/api-viz", label: "API Visualization", Icon: Activity },
   { to: "/cloud-cost", label: "Cloud cost", Icon: Cloud },
+  { to: "/ai-insights", label: "AI insights", Icon: Sparkles },
   { to: "/alerts", label: "Alert history", Icon: BellRing },
   { to: "/rules", label: "Alert rules", Icon: SlidersHorizontal },
   { to: "/notifications", label: "Notifications", Icon: Smartphone },
@@ -50,7 +53,9 @@ export default function App() {
 }
 
 function Shell() {
-  const [pane, setPane] = useState(() => window.innerWidth > 1280);
+  // the AI chat on the right: open by default on wide screens, then as the user left it
+  const [pane, setPaneState] = useState(() => { const v = localStorage.getItem("sm_chat_open"); return v == null ? window.innerWidth > 1280 : v === "1"; });
+  const setPane = (v: boolean) => { setPaneState(v); localStorage.setItem("sm_chat_open", v ? "1" : "0"); };
   const [nav, setNav] = useState(false);
   const [dark, setDark] = useState(document.documentElement.classList.contains("dark"));
   const connectionStatus = useConnectionStatus();
@@ -137,8 +142,11 @@ function Shell() {
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button className="btn px-2" onClick={toggleTheme} title="Light / dark">{dark ? <Sun size={15} /> : <Moon size={15} />}</button>
-            <button className={clsx("btn", openCount && "border-crit/50 text-crit")} onClick={() => setPane(!pane)}>
+            <NavLink to="/alerts" className={clsx("btn", openCount && "border-crit/50 text-crit")} title="Alert history">
               <BellRing size={15} className={openCount ? "animate-pulse" : ""} />{openCount ? `${openCount} active alert${openCount > 1 ? "s" : ""}` : "Alerts"}
+            </NavLink>
+            <button className={clsx("btn", pane && "border-accent/60 text-accent")} onClick={() => setPane(!pane)} title="Ask AI about this page">
+              <Sparkles size={15} />Ask AI
             </button>
           </div>
         </header>
@@ -161,11 +169,12 @@ function Shell() {
                 <Route path="/notifications" element={<NotificationsPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="/cloud-cost" element={<CloudCostPage />} />
+                <Route path="/ai-insights" element={<AIInsightsPage />} />
               </Routes>
               </Suspense>
             </div>
           </main>
-          {pane && <div className="fixed xl:static right-0 inset-y-0 xl:inset-auto z-30 pt-14 xl:pt-0 h-full"><AlertsPane onClose={() => setPane(false)} /></div>}
+          {pane && <div className="fixed xl:static right-0 inset-y-0 xl:inset-auto z-30 pt-14 xl:pt-0 h-full"><AiChatPane onClose={() => setPane(false)} /></div>}
         </div>
       </div>
 

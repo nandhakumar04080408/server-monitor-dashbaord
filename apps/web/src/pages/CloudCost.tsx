@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Cloud, RefreshCw, Plus, X, Settings2, Save, Trash2, Star, Download, ArrowUpRight, ArrowDownRight, AlertTriangle, CheckCircle2, Filter, Loader2 } from "lucide-react";
+import { Cloud, RefreshCw, Plus, X, Settings2, Save, Trash2, Star, Download, ArrowUpRight, ArrowDownRight, AlertTriangle, CheckCircle2, Filter, Loader2, ChevronLeft } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
 import { ago } from "../lib/format";
 import { Spinner, Empty, Modal, Field, Toggle, Segmented, NumberInput } from "../components/ui";
 import { Pager, usePaged } from "../components/Pager";
 import { CostChart, type CostSeries } from "../components/CostChart";
+import { ResourceDetail } from "../components/ResourceDetail";
+import { typeLabel, resourceTypeOf, resourceName, rgOfId, isResourceId } from "../lib/azure";
 
 // ---------------- view settings ----------------
 type RangeId = "mtd" | "last_month" | "7d" | "30d" | "6m" | "12m" | "custom";
@@ -15,17 +17,19 @@ type Widgets = { kpis: boolean; trend: boolean; cumulative: boolean; breakdown: 
 export interface ViewConfig {
   subscription: string; range: RangeId; from?: string; to?: string; granularity: "Daily" | "Monthly"; groupBy: string; filters: CostFilter[];
   costType: "ActualCost" | "AmortizedCost"; chart: "bar" | "area" | "line"; top: number; budget: number | null; widgets: Widgets;
+  /** by resource: each VM counted together with its disks, network card and public IP */
+  combine: boolean;
 }
 const DEFAULT: ViewConfig = {
-  subscription: "all", range: "30d", granularity: "Daily", groupBy: "ServiceName", filters: [], costType: "ActualCost", chart: "bar", top: 7, budget: null,
+  subscription: "all", range: "30d", granularity: "Daily", groupBy: "ServiceName", filters: [], costType: "ActualCost", chart: "bar", top: 7, budget: null, combine: false,
   widgets: { kpis: true, trend: true, cumulative: true, breakdown: true, table: true },
 };
 const normalize = (c: any): ViewConfig => {
   const v: ViewConfig = { ...DEFAULT, ...(c ?? {}), widgets: { ...DEFAULT.widgets, ...(c?.widgets ?? {}) }, filters: Array.isArray(c?.filters) ? c.filters : [] };
   // options no longer offered: actual cost only, 7 items + Other, no 90-day preset
-  // only service / resource group (views saved with other breakdowns fall back to service)
-  const dims = ["ServiceName", "ResourceGroupName"];
-  return { ...v, costType: "ActualCost", top: DEFAULT.top, range: RANGES.some((r) => r.id === v.range) ? v.range : "30d",
+  // service / resource group / resource (views saved with other breakdowns fall back to service)
+  const dims = ["ServiceName", "ResourceGroupName", "ResourceId"];
+  return { ...v, combine: !!v.combine, costType: "ActualCost", top: DEFAULT.top, range: RANGES.some((r) => r.id === v.range) ? v.range : "30d",
     groupBy: dims.includes(v.groupBy) ? v.groupBy : "ServiceName", filters: v.filters.filter((f) => dims.includes(f.dim)) };
 };
 /** Daily is offered for periods up to this many days; longer ones are shown per month (the server enforces the same) */
@@ -76,16 +80,28 @@ function moneyFmt(currency: string) {
   return { money: (v: number) => full.format(v), short: (v: number) => short.format(v) };
 }
 const change = (now: number, before: number | null | undefined) => (before == null || before === 0 ? null : ((now - before) / before) * 100);
-/** an Azure resource id → its name, plus resource group · type underneath */
-function itemLabel(key: string, groupBy: string): { name: string; sub?: string } {
-  if (groupBy === "ResourceId" && key.startsWith("/")) {
-    const p = key.split("/");
-    const rg = p[p.findIndex((x) => x.toLowerCase() === "resourcegroups") + 1];
-    const prov = p.findIndex((x) => x.toLowerCase() === "providers");
-    return { name: p[p.length - 1] || key, sub: [rg, prov > 0 && p.length - 2 > prov ? p[p.length - 2] : ""].filter(Boolean).join(" · ") };
+/** an Azure resource id → its own name ("staging-server"), with what it is and its resource group underneath */
+function itemLabel(key: string, groupBy: string, twins?: Set<string>): { name: string; sub?: string } {
+  if (groupBy === "ResourceId") {
+    if (!isResourceId(key)) return { name: resourceName(key) };
+    const n = resourceName(key);
+    // two resources of the same name (e.g. a VM in two resource groups): name each with its group
+    return { name: twins?.has(n.toLowerCase()) ? `${n} (${rgOfId(key)})` : n, sub: [typeLabel(resourceTypeOf(key)), rgOfId(key)].filter(Boolean).join(" · ") };
   }
   return { name: key };
 }
+/** resource names that occur more than once among these keys */
+function twinNames(keys: string[], groupBy: string): Set<string> {
+  if (groupBy !== "ResourceId") return new Set();
+  const seen = new Set<string>(), twins = new Set<string>();
+  for (const k of keys) { if (!isResourceId(k)) continue; const n = resourceName(k).toLowerCase(); if (seen.has(n)) twins.add(n); seen.add(n); }
+  return twins;
+}
+/** what a click on an item does: a service / resource group → its resources; a resource → its own page */
+const pickTitle = (groupBy: string, key: string) => (groupBy === "none" ? key : groupBy === "ResourceId"
+  ? (isResourceId(key) ? `${resourceName(key)}: daily cost, parts and what it is charged for` : resourceName(key)) : `Show the resources of ${key}`);
+/** a VM counted with its parts: "+ disk staging-server_OsDisk…, staging-server-ip" */
+const partsNote = (parts?: string[]) => (parts?.length ? `with ${parts.length} part${parts.length === 1 ? "" : "s"}: ${parts.join(", ")}` : "");
 const dimLabel = (dims: Record<string, string>, d: string) => (d.startsWith("tag:") ? `Tag ${d.slice(4)}` : dims[d] ?? d);
 
 /** Colour follows the item, not its rank: an item keeps its slot across filters and reloads; "Other" is grey. */
@@ -109,7 +125,7 @@ interface Status { configured: boolean; missing: string[]; subscriptions: { id: 
 interface Summary { currency: string; fetchedAt: number; monthStart: string; monthEnd: string; today: string; mtd: number; lastMonth: number; lastMonthSoFar: number;
   forecast: { total: number; method: "azure" | "run-rate" } | null; thisMonth: { date: string; cost: number }[]; previousMonth: { date: string; cost: number }[] }
 interface QueryResult { currency: string; fetchedAt: number | null; historyFrom: string | null; from: string; to: string; prevFrom: string; prevTo: string; total: number; prevTotal: number | null;
-  series: string[]; rows: { key: string; cost: number; prev: number | null }[]; rowCount: number; points: { date: string; key: string; cost: number }[] }
+  series: string[]; rows: { key: string; cost: number; prev: number | null; type?: string; parts?: string[] }[]; rowCount: number; points: { date: string; key: string; cost: number }[] }
 interface SavedView { id: number; name: string; shared: boolean; mine: boolean; owner: string | null; is_default: boolean; config: any }
 
 export default function CloudCostPage() {
@@ -162,6 +178,7 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
   // the budget covers the whole Azure bill: compared only when the page shows everything (no subscription / filter narrowing)
   const budget = st.budget?.amount && cfg.subscription === "all" && !cfg.filters.length ? st.budget.amount : null;
   const version = sync?.version ?? 0;   // new numbers stored → read again (local, instant)
+  const combine = cfg.groupBy === "ResourceId" && cfg.combine;
 
   const summary = useQuery<Summary>({
     queryKey: ["azure-summary", cfg.subscription, filtersKey, version],
@@ -170,9 +187,9 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
     enabled: cfg.widgets.kpis || cfg.widgets.cumulative, staleTime: 5 * 60000, retry: false,
   });
   const data = useQuery<QueryResult>({
-    queryKey: ["azure-query", cfg.subscription, from, to, gran, cfg.groupBy, filtersKey, cfg.top, version],
+    queryKey: ["azure-query", cfg.subscription, from, to, gran, cfg.groupBy, filtersKey, cfg.top, combine, version],
     queryFn: () => api("/api/cloud/azure/query", { confirm: false, body: { subscription: cfg.subscription, from, to, granularity: gran, groupBy: cfg.groupBy,
-      filters: cfg.filters, top: cfg.top, compare: true } }),
+      filters: cfg.filters, top: cfg.top, compare: true, combine } }),
     enabled: cfg.widgets.trend || cfg.widgets.breakdown || cfg.widgets.table, staleTime: 5 * 60000, retry: false, placeholderData: (p) => p,
   });
   const refreshing = !!sync?.running;
@@ -184,14 +201,45 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
   const currency = data.data?.currency || summary.data?.currency || "";
   const { money, short } = useMemo(() => moneyFmt(currency), [currency]);
   const color = useStableColors(data.data?.series ?? []);
-  /** a click on an item filters by it; a click on an item that is already filtered takes that filter off again */
-  const addFilter = useCallback((dim: string, value: string) => {
-    if (value === "Other" || dim === "none") return;
-    const rest = cfg.filters.filter((f) => f.dim !== dim);
-    const cur = cfg.filters.find((f) => f.dim === dim)?.values ?? [];
-    const values = cur.includes(value) ? cur.filter((v) => v !== value) : [...cur, value];
-    setCfg({ ...cfg, filters: values.length ? [...rest, { dim, values }] : rest });
+  /** Drill down: a click on a service or resource group shows its resources (each by its Azure name: "staging-server",
+   *  its disk, its IP …); a click on a resource opens it (daily cost, parts, charges). Back returns one level. */
+  const [trail, setTrail] = useState<Pick<ViewConfig, "groupBy" | "filters" | "combine">[]>([]);
+  const [detail, setDetail] = useState<string | null>(null);
+  const drill = useCallback((key: string) => {
+    if (key === "Other" || cfg.groupBy === "none") return;
+    if (cfg.groupBy === "ResourceId") { if (isResourceId(key)) setDetail(key); return; }
+    setTrail((t) => [...t, { groupBy: cfg.groupBy, filters: cfg.filters, combine: cfg.combine }]);
+    // "Virtual Machines" → each VM with its own disks / network card / IP (they are billed under other services)
+    setCfg({ ...cfg, groupBy: "ResourceId", combine: cfg.groupBy === "ServiceName" && /virtual machines/i.test(key),
+      filters: [...cfg.filters.filter((f) => f.dim !== cfg.groupBy), { dim: cfg.groupBy, values: [key] }] });
   }, [cfg, setCfg]);
+  // One level up: the drill trail, or — opened from a saved view / after a reload — the service or resource group filter
+  // of a resource list (Virtual Machines → all services). Other filters and the period stay.
+  const upFilter = cfg.groupBy === "ResourceId" ? [...cfg.filters].reverse().find((f) => f.dim === "ServiceName" || f.dim === "ResourceGroupName") : undefined;
+  const up = trail.length ? { dim: trail[trail.length - 1].groupBy, from: cfg.filters.find((f) => f.dim === trail[trail.length - 1].groupBy) } : upFilter ? { dim: upFilter.dim, from: upFilter } : null;
+  const back = () => {
+    window.clearTimeout(clickTimer.current);
+    const p = trail[trail.length - 1];
+    if (p) { setTrail(trail.slice(0, -1)); setCfg({ ...cfg, ...p }); }
+    else if (upFilter) setCfg({ ...cfg, groupBy: upFilter.dim, combine: false, filters: cfg.filters.filter((f) => f !== upFilter) });
+  };
+  /** "‹ All services › Virtual Machines" — in the chart's own header, so stepping back needs no trip up the page */
+  const crumb = up ? (
+    <div className="ml-auto flex items-center gap-1 text-xs shrink-0 min-w-0">
+      <button className="btn text-xs px-2 py-1" onClick={back} title="One level up — keeps the period and the other filters">
+        <ChevronLeft size={13} />All {dimLabel(st.dimensions, up.dim).toLowerCase()}s</button>
+      {up.from && <><span className="text-muted">›</span><span className="truncate max-w-[180px] font-medium" title={up.from.values.join(", ")}>{up.from.values.map((v) => itemLabel(v, up.dim).name).join(", ")}</span></>}
+    </div>
+  ) : null;
+  // Double-click on the chart clears the filter of the drill-down (back to all); a single click still drills / opens,
+  // a moment later so a double-click is not taken as two clicks.
+  const clickTimer = useRef<number>();
+  const pick = (key: string) => { window.clearTimeout(clickTimer.current); clickTimer.current = window.setTimeout(() => drill(key), 250); };
+  const clearDrill = () => {
+    window.clearTimeout(clickTimer.current);
+    if (trail.length) { const first = trail[0]; setTrail([]); setCfg({ ...cfg, ...first }); }
+    else if (cfg.filters.length) setCfg({ ...cfg, filters: [] });
+  };
 
   const [customize, setCustomize] = useState(false);
   const [budgetOpen, setBudgetOpen] = useState(false);
@@ -210,7 +258,7 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <select className="input py-1.5 w-56" value={viewId ?? ""} onChange={(e) => {
             const v = views.find((x) => x.id === Number(e.target.value));
-            setViewId(v?.id ?? null); setCfg(v ? normalize(v.config) : DEFAULT);
+            setViewId(v?.id ?? null); setCfg(v ? normalize(v.config) : DEFAULT); setTrail([]);
           }}>
             <option value="">Standard view</option>
             {views.some((v) => v.mine) && <optgroup label="My views">{views.filter((v) => v.mine).map((v) => <option key={v.id} value={v.id}>{v.is_default ? "★ " : ""}{v.name}{v.shared ? " (shared)" : ""}</option>)}</optgroup>}
@@ -253,6 +301,16 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
         {cfg.filters.length > 1 && <button className="text-xs text-accent hover:underline" onClick={() => set({ filters: [] })}>Clear filters</button>}
       </div>
 
+      {(up || cfg.groupBy === "ResourceId") && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
+          {up && !cfg.widgets.trend && <button className="btn text-xs" onClick={back}><ChevronLeft size={13} />Back to all {dimLabel(st.dimensions, up.dim).toLowerCase()}s</button>}
+          {cfg.groupBy === "ResourceId" && <span className="text-xs text-muted">Each resource by its Azure name. Click one for its daily cost, its parts and what it is charged for.</span>}
+          {cfg.groupBy === "ResourceId" && (
+            <span className="ml-auto inline-flex items-center gap-2 text-xs" title="A VM's OS / data disks, network card and public IP are billed separately (under Storage, Virtual Network …). On: each VM shows its full cost.">
+              <Toggle checked={cfg.combine} onChange={(v) => set({ combine: v })} />Count each VM with its disks, network card and IP</span>)}
+        </div>
+      )}
+
       {sync?.running && (
         <div className="rounded-lg bg-accent/10 text-sm px-3 py-2 flex items-center gap-2"><Loader2 size={14} className="animate-spin" />
           Reading costs from Azure in the background{sync.total > 1 ? ` — ${sync.done} of ${sync.total} months` : ""}. The page fills in as each month arrives.</div>
@@ -267,11 +325,14 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
           <div className="card p-4 min-w-0">
             <div className="flex items-baseline gap-2 mb-1">
               <div className="font-semibold whitespace-nowrap">Cost over time</div>
-              <div className="text-xs text-muted">{gran === "Daily" ? "per day" : "per month"} · by {dimLabel(st.dimensions, cfg.groupBy).toLowerCase()} · click a {cfg.chart === "bar" ? "bar" : "point"} to show only it, again for all</div>
+              <div className="text-xs text-muted">{gran === "Daily" ? "per day" : "per month"} · by {dimLabel(st.dimensions, cfg.groupBy).toLowerCase()}{cfg.groupBy === "none" ? "" : ` · click a ${cfg.chart === "bar" ? "bar" : "point"} ${cfg.groupBy === "ResourceId" ? "to open that resource" : "to see its resources"}`}{trail.length || cfg.filters.length ? " · double-click to clear the filter" : ""}</div>
               {data.isFetching && <Loader2 size={13} className="animate-spin text-muted" />}
+              {crumb}
             </div>
             {data.isLoading ? <Spinner /> : !data.data?.rows.length ? <Empty title={sync?.running ? "Still reading this period from Azure…" : "No cost in this period"} /> : (
-              <TrendChart d={data.data} cfg={{ ...cfg, granularity: gran }} color={color} short={short} money={money} onPick={(_, s) => addFilter(cfg.groupBy, s)} />
+              <div onDoubleClick={clearDrill} title={trail.length || cfg.filters.length ? "Double-click to clear the filter" : undefined}>
+                <TrendChart d={data.data} cfg={{ ...cfg, granularity: gran }} color={color} short={short} money={money} onPick={(_, s) => pick(s)} />
+              </div>
             )}
           </div>
         )}
@@ -285,15 +346,16 @@ function CostDashboard({ st, cfg, setCfg, views, viewId, setViewId, qc }: {
       </div>
 
       {cfg.widgets.breakdown && data.data && data.data.rows.length > 0 && (
-        <Breakdown d={data.data} groupBy={cfg.groupBy} dims={st.dimensions} money={money} color={color} onPick={(k) => addFilter(cfg.groupBy, k)} />
+        <div onDoubleClick={clearDrill}><Breakdown d={data.data} groupBy={cfg.groupBy} dims={st.dimensions} money={money} color={color} onPick={pick} /></div>
       )}
-      {cfg.widgets.table && data.data && data.data.rows.length > 0 && <CostTable d={data.data} groupBy={cfg.groupBy} dims={st.dimensions} money={money} onPick={(k) => addFilter(cfg.groupBy, k)} />}
+      {cfg.widgets.table && data.data && data.data.rows.length > 0 && <CostTable d={data.data} groupBy={cfg.groupBy} dims={st.dimensions} money={money} onPick={drill} />}
 
       <p className="text-[11px] text-muted">Azure updates cost data a few times a day, so the latest day is usually incomplete. The dashboard keeps its own copy, read again from Azure every {st.cacheMin ?? 60} minutes; Refresh reads this month now. Dates are UTC.</p>
 
       {budgetOpen && <BudgetModal value={st.budget ?? { amount: null, warnForecast: true }} onClose={() => setBudgetOpen(false)} onSaved={() => { setBudgetOpen(false); qc.invalidateQueries({ queryKey: ["azure-status"] }); }} />}
       {customize && <CustomizeModal cfg={cfg} onClose={() => setCustomize(false)} onApply={(c) => { setCfg(c); setCustomize(false); }} />}
       {filterOpen && <FilterModal st={st} cfg={cfg} from={from} to={to} onClose={() => setFilterOpen(false)} onApply={(f) => { set({ filters: [...cfg.filters.filter((x) => x.dim !== f.dim), ...(f.values.length ? [f] : [])] }); setFilterOpen(false); }} />}
+      {detail && <ResourceDetail id={detail} from={from} to={to} money={money} onClose={() => setDetail(null)} onOpen={setDetail} />}
       {saveOpen && <SaveViewModal mode={saveOpen} current={current} cfg={cfg} onClose={() => setSaveOpen(null)} onSaved={(id) => { setViewId(id); setSaveOpen(null); qc.invalidateQueries({ queryKey: ["cost-views"] }); }} />}
     </div>
   );
@@ -355,13 +417,14 @@ function TrendChart({ d, cfg, color, short, money, onPick }: { d: QueryResult; c
   const series: CostSeries[] = useMemo(() => {
     const by = new Map<string, number>();
     for (const p of d.points) by.set(`${cfg.granularity === "Monthly" ? p.date.slice(0, 7) + "-01" : p.date}|${p.key}`, p.cost);
+    const twins = twinNames(d.series, cfg.groupBy);
     return d.series.map((k) => ({
-      name: cfg.groupBy === "none" ? "Cost" : itemLabel(k, cfg.groupBy).name, color: color(k), type: cfg.chart, stack: cfg.chart !== "line",
+      name: cfg.groupBy === "none" ? "Cost" : itemLabel(k, cfg.groupBy, twins).name, color: color(k), type: cfg.chart, stack: cfg.chart !== "line",
       data: dates.map((dt) => by.get(`${dt}|${k}`) ?? (cfg.chart === "line" ? 0 : null)),
     }));
   }, [d, dates, cfg.chart, cfg.groupBy, cfg.granularity, color]);
   // the chart shows short names; a pick maps back to the full key (a resource id)
-  const keyOf = (name: string) => d.series.find((k) => itemLabel(k, cfg.groupBy).name === name) ?? name;
+  const keyOf = (name: string) => { const twins = twinNames(d.series, cfg.groupBy); return d.series.find((k) => itemLabel(k, cfg.groupBy, twins).name === name) ?? name; };
   const label = useCallback((x: string, long?: boolean) => (cfg.granularity === "Monthly" ? monthLabel(x) : dayLabel(x, long)), [cfg.granularity]);
   return <CostChart dates={dates} series={series} fmt={(v) => (v >= 1000 ? short(v) : money(v))} dateLabel={label} height={300}
     onPick={cfg.groupBy === "none" ? undefined : (dt, s) => onPick(dt, keyOf(s))} />;
@@ -391,6 +454,7 @@ function Cumulative({ s, budget, short, money }: { s: Summary; budget: number | 
 
 function Breakdown({ d, groupBy, dims, money, color, onPick }: { d: QueryResult; groupBy: string; dims: Record<string, string>; money: (v: number) => string; color: (k: string) => string; onPick: (k: string) => void }) {
   const top = d.rows.slice(0, 10);
+  const twins = twinNames(d.rows.map((r) => r.key), groupBy);
   const max = Math.max(...top.map((r) => r.cost), 1e-9);
   return (
     <div className="card p-4">
@@ -398,11 +462,12 @@ function Breakdown({ d, groupBy, dims, money, color, onPick }: { d: QueryResult;
         <div className="text-xs text-muted">{dayLabel(d.from)} – {dayLabel(d.to)} · change vs {dayLabel(d.prevFrom)} – {dayLabel(d.prevTo)}{d.rowCount > top.length ? ` · ${d.rowCount - top.length} more in the table` : ""}</div></div>
       <div className="space-y-1.5">
         {top.map((r) => {
-          const l = itemLabel(r.key, groupBy); const c = change(r.cost, r.prev);
+          const l = itemLabel(r.key, groupBy, twins); const c = change(r.cost, r.prev);
           return (
-            <button key={r.key} type="button" onClick={() => groupBy !== "none" && onPick(r.key)} title={groupBy === "none" ? r.key : `Show only ${r.key} (click again for all)`}
+            <button key={r.key} type="button" onClick={() => groupBy !== "none" && onPick(r.key)} title={pickTitle(groupBy, r.key)}
               className="w-full grid grid-cols-[minmax(120px,280px)_1fr_auto_auto] items-center gap-3 text-left rounded-md px-1.5 py-1 hover:bg-panel2/70">
-              <span className="min-w-0"><span className="block truncate text-sm">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}</span>
+              <span className="min-w-0"><span className="block truncate text-sm">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}
+                {r.parts?.length ? <span className="block truncate text-[11px] text-muted" title={partsNote(r.parts)}>{partsNote(r.parts)}</span> : null}</span>
               <span className="h-2.5 rounded-r bg-panel2 overflow-hidden"><span className="block h-full rounded-r" style={{ width: `${Math.max(0.5, (r.cost / max) * 100)}%`, background: d.series.includes(r.key) ? color(r.key) : "var(--series-other)" }} /></span>
               <span className="text-sm tabular-nums text-right w-28">{money(r.cost)}<span className="block text-[11px] text-muted">{d.total ? ((r.cost / d.total) * 100).toFixed(1) : 0}%</span></span>
               <span className="text-xs w-20 text-right">{c == null ? <span className="text-muted">{r.prev === 0 && r.cost > 0 ? "new" : "—"}</span> : <Delta pct={c} suffix="" />}</span>
@@ -424,13 +489,16 @@ function CostTable({ d, groupBy, dims, money, onPick }: { d: QueryResult; groupB
     return [...f].sort((a, b) => { const x = v(a), y = v(b); return (x < y ? -1 : x > y ? 1 : 0) * (sort.desc ? -1 : 1); });
   }, [d.rows, q, sort]);
   const pg = usePaged(rows, `${q}|${sort.k}|${sort.desc}`);
+  const twins = useMemo(() => twinNames(d.rows.map((r) => r.key), groupBy), [d.rows, groupBy]);
   const th = (k: SortKey, label: string, right = false) => (
     <th className={clsx("th cursor-pointer select-none", right && "text-right")} onClick={() => setSort((s) => ({ k, desc: s.k === k ? !s.desc : k !== "key" }))}>
       {label}{sort.k === k ? (sort.desc ? " ↓" : " ↑") : ""}</th>);
   const csv = () => {
     const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
-    const body = [[dimLabel(dims, groupBy), `Cost ${d.from} to ${d.to}`, `Cost ${d.prevFrom} to ${d.prevTo}`, "Change %"].map(esc).join(","),
-      ...rows.map((r) => [esc(r.key), r.cost.toFixed(2), r.prev == null ? "" : r.prev.toFixed(2), change(r.cost, r.prev)?.toFixed(1) ?? ""].join(","))].join("\n");
+    const res = groupBy === "ResourceId";
+    const body = [[...(res ? ["Name", "Type", "Resource group"] : []), dimLabel(dims, groupBy), `Cost ${d.from} to ${d.to}`, `Cost ${d.prevFrom} to ${d.prevTo}`, "Change %", ...(res ? ["Counted with"] : [])].map(esc).join(","),
+      ...rows.map((r) => [...(res ? [esc(resourceName(r.key)), esc(isResourceId(r.key) ? typeLabel(resourceTypeOf(r.key)) : ""), esc(rgOfId(r.key))] : []),
+        esc(r.key), r.cost.toFixed(2), r.prev == null ? "" : r.prev.toFixed(2), change(r.cost, r.prev)?.toFixed(1) ?? "", ...(res ? [esc((r.parts ?? []).join("; "))] : [])].join(","))].join("\n");
     const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([body], { type: "text/csv" })); a.download = `azure-cost-${groupBy}-${d.from}-${d.to}.csv`; a.click(); URL.revokeObjectURL(a.href);
   };
   return (
@@ -442,10 +510,11 @@ function CostTable({ d, groupBy, dims, money, onPick }: { d: QueryResult; groupB
           <button className="btn text-xs" onClick={csv}><Download size={13} />CSV</button></div>
       </div>
       <div className="overflow-x-auto"><table className="w-full"><thead><tr>{th("key", dimLabel(dims, groupBy))}{th("cost", "Cost", true)}{th("prev", "Period before", true)}{th("change", "Change", true)}<th className="th text-right">Share</th></tr></thead>
-        <tbody>{pg.rows.map((r) => { const l = itemLabel(r.key, groupBy); const c = change(r.cost, r.prev); return (
+        <tbody>{pg.rows.map((r) => { const l = itemLabel(r.key, groupBy, twins); const c = change(r.cost, r.prev); return (
           <tr key={r.key} className="hover:bg-panel2/60">
-            <td className="td max-w-[520px]"><button type="button" className="text-left hover:text-accent min-w-0 max-w-full" title={groupBy === "none" ? r.key : `Show only ${r.key} (click again for all)`} onClick={() => groupBy !== "none" && onPick(r.key)}>
-              <span className="block truncate">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}</button></td>
+            <td className="td max-w-[520px]"><button type="button" className="text-left hover:text-accent min-w-0 max-w-full" title={pickTitle(groupBy, r.key)} onClick={() => groupBy !== "none" && onPick(r.key)}>
+              <span className="block truncate">{l.name}</span>{l.sub && <span className="block truncate text-[11px] text-muted">{l.sub}</span>}
+              {r.parts?.length ? <span className="block truncate text-[11px] text-muted" title={partsNote(r.parts)}>{partsNote(r.parts)}</span> : null}</button></td>
             <td className="td text-right tabular-nums">{money(r.cost)}</td>
             <td className="td text-right tabular-nums text-muted">{r.prev == null ? "—" : money(r.prev)}</td>
             <td className="td text-right text-xs">{c == null ? <span className="text-muted">{r.prev === 0 && r.cost > 0 ? "new" : "—"}</span> : <Delta pct={c} suffix="" />}</td>
@@ -457,7 +526,7 @@ function CostTable({ d, groupBy, dims, money, onPick }: { d: QueryResult; groupB
 }
 
 // ---------------- pickers & dialogs ----------------
-/** Break down by service or by resource group — the two views that read clearly for every subscription. */
+/** Break down by service, resource group or resource (each VM, disk, IP … by its Azure name). */
 function GroupByPicker({ dims, value, onChange }: { dims: Record<string, string>; value: string; onChange: (g: string) => void }) {
   return <Segmented value={value} onChange={onChange} options={Object.entries(dims).map(([id, label]) => ({ id, label }))} />;
 }

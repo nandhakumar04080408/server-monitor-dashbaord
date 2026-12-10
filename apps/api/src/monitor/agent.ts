@@ -209,7 +209,11 @@ export class ServerAgent {
       const probePath = up.stdout.trim().split("\n").pop();
       if (up.code !== 0 || !probePath) throw new Error(`could not copy probe: ${up.stderr.trim() || "no permission to write in home directory"}`);
       const cmd = `exec bash ${shQuote(probePath)} ${args.map(shQuote).join(" ")}`;
-      this.stream = await this.transport.stream(cmd, { sudo: useSudo });
+      const stream = await this.transport.stream(cmd, { sudo: useSudo });
+      // stopped (server changed / deleted) while it started: it must not run on unseen
+      if (this.stopped) { stream.kill(); return; }
+      this.stream?.kill();   // never two probes on one server
+      this.stream = stream;
     } catch (e: any) {
       return this.onDisconnect(e?.message ?? String(e));
     }
