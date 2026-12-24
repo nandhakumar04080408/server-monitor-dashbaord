@@ -6,7 +6,7 @@ Apache writes no request body to its access log, whatever `LogFormat` you use. T
 What the dashboard does with it:
 
 - masks sensitive fields (`password`, `token`, `otp`, `pin`, `api_key`, `authorization`, card numbers…) as `***`;
-- cuts each body at 8 KB;
+- keeps each body whole, however large it is (as much as ModSecurity logs, see `SecRequestBodyNoFilesLimit` below);
 - keeps at most 200 bodies per API per minute, for the usual retention period (`RETENTION_DAYS`).
 
 The bodies appear on each request in the request lists and in the `.txt` downloads. The raw audit log is never shown
@@ -34,6 +34,10 @@ SecRuleEngine DetectionOnly
 # read request bodies; never reject a large one, pass it on after the first part
 SecRequestBodyAccess On
 SecRequestBodyLimitAction ProcessPartial
+# log JSON and form bodies whole up to 12.5 MB (the shipped value, 128 KB, cuts larger ones);
+# uploaded files are never logged (part I below lists only their names), so they are not affected
+SecRequestBodyLimit 13107200
+SecRequestBodyNoFilesLimit 13107200
 
 # response bodies are not needed
 SecResponseBodyAccess Off

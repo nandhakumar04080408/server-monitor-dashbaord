@@ -65,3 +65,11 @@ test("masks sensitive fields in JSON, form and other bodies; keeps the rest", ()
   assert.equal(isSensitiveKey("pin"), true);
   assert.equal(isSensitiveKey("api_key"), true);
 });
+
+test("a body is kept whole, however long and however many lines", () => {
+  const lines = Array.from({ length: 6000 }, (_, i) => `  "point${i}": [${i}.123456, ${i}.654321],`);
+  const [p] = parseAll(entry("big", "POST /api/v1/route HTTP/1.1", ["{", ...lines, '  "end": true', "}"], "400 Bad Request"));
+  assert.equal(p.truncated, false);
+  assert.ok(p.body.length > 200_000);
+  assert.ok(p.body.includes('"point5999":[5999.123456,5999.654321]') && p.body.endsWith('"end":true}'), "up to its last line (stored compact)");
+});

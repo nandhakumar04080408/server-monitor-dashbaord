@@ -12,7 +12,9 @@ import { apiMatcher, logFilesOf, maskSecrets, tailSpec, type Svc } from "./taile
  * (virtual host + URL filter), its sensitive fields masked, and kept for the retention period.
  */
 
-const MAX_BODY = 8192;               // characters kept of one body
+// A request body is kept whole, however large: how much of it the audit log holds is set on the server
+// (SecRequestBodyNoFilesLimit, docs/request-bodies.md). This ceiling only shields the dashboard's memory from a misconfigured one.
+const MAX_BODY = 64 * 1024 * 1024;   // characters
 const MAX_PER_MIN = 200;             // bodies kept per API per minute
 const READ_BACK_LINES = 5000;        // lines of the audit log read again when its tail (re)starts: recent bodies survive a restart
 const MONTHS: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
@@ -25,25 +27,26 @@ export interface Payload { uid: string; ts: number; method: string; path: string
 
 /** Reads audit-log lines one at a time; calls `done` with each complete entry that carries a request body. */
 export function auditParser(done: (p: Payload) => void) {
-  let cur: { head: string; parts: Map<string, string[]>; part: string } | null = null;
+  let cur: { head: string; parts: Map<string, string[]>; part: string; size: number; cut: boolean } | null = null;
   return (line: string) => {
     const m = BOUNDARY.exec(line.trimEnd());
     if (m) {
       const part = m[2];
-      if (part === "A") cur = { head: "", parts: new Map(), part };
+      if (part === "A") cur = { head: "", parts: new Map(), part, size: 0, cut: false };
       else if (cur) {
         cur.part = part;
-        if (part === "Z") { const p = toPayload(cur.parts); cur = null; if (p) done(p); }
+        if (part === "Z") { const p = toPayload(cur.parts, cur.cut); cur = null; if (p) done(p); }
       }
       return;
     }
     if (!cur) return;
     const list = cur.parts.get(cur.part) ?? cur.parts.set(cur.part, []).get(cur.part)!;
-    if (list.length < 2000) list.push(line);
+    // by size, not by lines: a pretty-printed JSON body has thousands of them
+    if ((cur.size += line.length + 1) <= MAX_BODY + 65536) list.push(line); else cur.cut = true;
   };
 }
 
-function toPayload(parts: Map<string, string[]>): Payload | null {
+function toPayload(parts: Map<string, string[]>, cut = false): Payload | null {
   const a = (parts.get("A") ?? []).find((l) => l.trim());
   const b = parts.get("B") ?? [];
   const raw = (parts.get("C") ?? parts.get("I") ?? []).join("\n").trim();
@@ -63,7 +66,7 @@ function toPayload(parts: Map<string, string[]>): Payload | null {
   return {
     uid: createHash("sha1").update(a).digest("hex").slice(0, 20), ts, method: req[1].slice(0, 16), path: maskSecrets(req[2]).slice(0, 600),
     vhost: (header("host") ?? "").replace(/:\d+$/, "").toLowerCase(), ip: t[10] ?? null, status, contentType,
-    body: red.slice(0, MAX_BODY), truncated: red.length > MAX_BODY,
+    body: red.slice(0, MAX_BODY), truncated: cut || red.length > MAX_BODY,
   };
 }
 

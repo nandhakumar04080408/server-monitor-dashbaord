@@ -100,10 +100,11 @@ function RequestBody({ r }: { r: any }) {
   const p = r.payload as { content_type: string | null; truncated: boolean; body: string } | null | undefined;
   if (p) {
     let text = p.body;
-    if (/^[[{]/.test(text)) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* cut: show as kept */ } }
+    // a large body is shown as it came: laying out megabytes of JSON would hold up the page
+    if (/^[[{]/.test(text) && text.length < 1_000_000) { try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { /* cut: show as kept */ } }
     return (
       <div className="mb-2">
-        <div className="text-[11px] text-muted mb-0.5">Request body{p.content_type ? ` · ${p.content_type}` : ""}{p.truncated ? " · cut at 8 KB" : ""}</div>
+        <div className="text-[11px] text-muted mb-0.5">Request body{p.content_type ? ` · ${p.content_type}` : ""}{p.body.length >= 10_240 ? ` · ${Math.round(p.body.length / 1024).toLocaleString()} KB` : ""}{p.truncated ? " · cut: larger than the server logs" : ""}</div>
         <pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all max-h-60 overflow-auto">{text}</pre>
       </div>
     );
