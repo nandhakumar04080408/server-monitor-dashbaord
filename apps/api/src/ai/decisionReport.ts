@@ -43,7 +43,7 @@ export function decisionReport(o: ReportOpts): DecisionReport {
 
   // ---- decisions: the open findings that need one ----
   const all = q<any>(`SELECT f.id, s.name AS server, f.role, f.key, f.severity, f.title, f.evidence, f.action, f.saving, f.detail FROM ai_findings f
-    LEFT JOIN servers s ON s.id=f.server_id WHERE f.status='open' ${o.scope === "cost" ? "AND f.role='cost'" : ""}`).map((r) => ({ ...r, detail: parseDetail(r.detail) })) as Row[];
+    LEFT JOIN servers s ON s.id=f.server_id WHERE f.status='open' AND (f.server_id = 0 OR (s.id IS NOT NULL AND NOT s.deleting)) ${o.scope === "cost" ? "AND f.role='cost'" : ""}`).map((r) => ({ ...r, detail: parseDetail(r.detail) })) as Row[];
   const weight = (f: Row) => (f.severity === "critical" ? 1e12 : 0) + (f.saving ?? 0) * 10 + (f.severity === "warning" ? 1e6 : 0) + (f.detail?.options?.length ? 1e3 : 0);
   const needs = (f: Row) => f.severity !== "info" || (f.saving ?? 0) >= 500 || !!f.detail?.options?.length;
   const decisions = all.filter(needs).sort((x, y) => weight(y) - weight(x)).slice(0, 8);
@@ -155,7 +155,7 @@ function serversPart(a: number, z: number, decisions: Row[]) {
     const cpuP95 = p95(m.map((x) => x.cpu)), ramP95 = p95(m.map((x) => x.ram)), cmax = Math.max(...m.map((x) => x.cmax ?? x.cpu));
     const tight = hours.filter((x) => x.c >= 80 || x.r >= 90);
     const n = decisions.findIndex((d) => d.server === s.name && /^(peak-tight|rightsize|vm-cheaper|vm-reserve|night-stop|headroom)$/.test(d.key));
-    const verdict = tight.length ? `**tight at ${tight.map((x) => hh(x.h)).slice(0, 4).join(", ")}** (CPU or memory at its limit)`
+    const verdict = tight.length ? `**tight at ${[...tight].sort((a, b) => a.h - b.h).slice(0, 4).map((x) => hh(x.h)).join(", ")}** (CPU or memory at its limit)`
       : cpuP95 < 25 && ramP95 < 50 && cmax < 90 ? "larger than its load needs"
       : "about right";
     rows.push(`| ${cell(s.name)} | ${busy.map((x) => `${hh(x.h)} (CPU ${r0(x.c)}%, RAM ${r0(x.r)}%)`).join(", ")} | ${hh(quiet.h)} (CPU ${r0(quiet.c)}%) | CPU ${r0(cpuP95)}%, RAM ${r0(ramP95)}% | ${verdict}${n >= 0 ? ` — decision ${n + 1}` : ""} |`);

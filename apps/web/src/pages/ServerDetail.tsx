@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState, memo } from "react";
-import { useParams, useNavigate, Link, useSearchParams } from "react-router-dom";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, memo } from "react";
+import { useParams, useNavigate, Link, useLocation, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import clsx from "clsx";
-import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Download, Eye, EyeOff, Activity, LineChart as LineChartIcon } from "lucide-react";
+import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Download, Eye, EyeOff, Activity, LineChart as LineChartIcon, MessageCircleQuestion } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
+import { askAi } from "../lib/ask";
 import { DownloadDialog } from "../components/DownloadDialog";
 import { useServerLive } from "../lib/live";
 import type { Server, Proc, Rule, Alert } from "../lib/types";
@@ -13,6 +14,8 @@ import { TimeChart, seriesColor } from "../components/Chart";
 import { ServerForm, RuleForm } from "../components/forms";
 import { LogViewer, AlertRow, AlertDetail } from "../components/alerts";
 import { Pager } from "../components/Pager";
+import { AiTop } from "../components/AiTop";
+import { FailGroups, useFailGroups } from "../components/FailGroups";
 import { ClientsTable, AccessIntervalModal } from "../components/clients";
 import { ServerPointModal, ProcPointModal, LogEntryModal, statusColor, CodeTable } from "../components/drill";
 import type { Paged } from "../lib/types";
@@ -58,12 +61,23 @@ export default function ServerDetail() {
   const [edit, setEdit] = useState(false);
   const [ruleFor, setRuleFor] = useState<string | null>(null);
   const [showFailed, setShowFailed] = useState(false);
+  const failing = useFailGroups(id).filter((g) => !g.over && (g.state === "open" || g.state === "kept")).length;
+  const failedBox = useRef<HTMLDivElement>(null), loc = useLocation();
+  // opened with ?failed=1 ("Needs you now"): the failed calls, in view
+  useEffect(() => { if (sp.get("failed") && s) { setShowFailed(true); setTimeout(() => failedBox.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 100); } }, [loc.key, !!s]); // eslint-disable-line
   const [dl, setDl] = useState(false);
   const { data: failedSum } = useQuery<any>({
     queryKey: ["server-failed-summary", id, range],
     queryFn: () => api(`/api/servers/${id}/failed-summary?range=${range}`),
-    refetchInterval: 30000,
+    refetchInterval: 60_000,
     enabled: id > 0,
+  });
+  // why each process's APIs failed: asked only while the list is open
+  const failPids = (failedSum?.by_process ?? []).slice(0, 10).map((r: any) => r.process_id).join(",");
+  const { data: failWhy } = useQuery<Record<string, { text: string; at?: number | null }[]>>({
+    queryKey: ["server-failed-why", id, range, failPids],
+    queryFn: () => api(`/api/servers/${id}/failed-why?range=${range}&processes=${failPids}`),
+    enabled: id > 0 && showFailed && !!failPids, refetchInterval: 120_000,
   });
   const [confirmDel, setConfirmDel] = useState(false);
   const del = useMutation({ mutationFn: () => api(`/api/servers/${id}`, { method: "DELETE", confirm: false }),
@@ -149,6 +163,8 @@ export default function ServerDetail() {
         )}
       </div>
 
+      <AiTop serverId={id} limit={4} />
+
       {/* Resource tiles */}
       <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-3">
         {([["cpu", "CPU", live?.cpu, live ? `${live.cores} cores · load ${live.load1}` : ""], ["ram", "Memory (RAM)", live?.ram, live ? `${live.ramUsedGb} of ${live.ramTotalGb} GB used` : ""], ["disk", "Disk", live?.disk, live ? `${live.diskUsedGb} of ${live.diskTotalGb} GB used` : ""]] as const).map(([k, label, v, sub]) => {
@@ -168,7 +184,7 @@ export default function ServerDetail() {
         <button
           type="button"
           onClick={() => setShowFailed((v) => !v)}
-          className={clsx("card p-4 text-left transition-colors hover:border-accent/60 cursor-pointer", showFailed && "border-accent", (failedSum?.failed ?? 0) > 0 && "border-crit/40")}
+          className={clsx("card p-4 text-left transition-colors hover:border-accent/60 cursor-pointer", showFailed && "border-accent", ((failedSum?.failed ?? 0) > 0 || failing > 0) && "border-crit/40")}
         >
           <div className="flex items-center">
             <span className="text-sm text-muted">Failed APIs ({range})</span>
@@ -181,16 +197,16 @@ export default function ServerDetail() {
             <span>5xx: <b className={clsx("tabular-nums", (failedSum?.err_5xx ?? 0) > 0 ? "text-crit" : "text-ink")}>{num(failedSum?.err_5xx ?? 0)}</b></span>
           </div>
           <div className="mt-3 text-xs text-muted flex items-center justify-between">
-            <span>{failedSum?.by_process?.length ? `${failedSum.by_process.length} service${failedSum.by_process.length > 1 ? "s" : ""} with errors` : "No failed requests"}</span>
-            <span className="text-accent">{showFailed ? "Hide" : "View services →"}</span>
+            <span>{failedSum?.by_process?.length ? `${failedSum.by_process.length} service${failedSum.by_process.length > 1 ? "s" : ""} with errors` : failing ? "" : "No failed requests"}{failing > 0 && <>{failedSum?.by_process?.length ? " · " : ""}<b className="text-ink">{failing} place{failing > 1 ? "s" : ""} failing</b></>}</span>
+            <span className="text-accent">{showFailed ? "Hide" : "See why →"}</span>
           </div>
         </button>
       </div>
 
       {showFailed && (
-        <div className="card p-4 space-y-2 border-accent/40">
+        <div ref={failedBox} className="card p-4 space-y-3 border-accent/40 scroll-mt-20">
           <div className="flex items-center justify-between">
-            <div className="text-sm font-semibold">Services with failed API requests ({range})</div>
+            <div className="text-sm font-semibold">Failed API requests</div>
             <div className="flex items-center gap-2">
               <button className="btn text-xs px-2 py-1" onClick={() => setDl(true)} title="Save this server's failed API requests and the alerts of the period as a text file">
                 <Download size={12} /> Download .txt</button>
@@ -202,6 +218,8 @@ export default function ServerDetail() {
               <button className="btn text-xs px-2 py-1" onClick={() => setShowFailed(false)}><X size={12} /> Close</button>
             </div>
           </div>
+          <FailGroups serverId={id} />
+          <div className="text-xs text-muted">By service, last {range}</div>
           {!failedSum?.by_process?.length ? (
             <div className="text-xs text-muted py-3 text-center">No services have failed API requests in the last {range}.</div>
           ) : (
@@ -218,9 +236,8 @@ export default function ServerDetail() {
                   </tr>
                 </thead>
                 <tbody>
-                  {failedSum.by_process.map((r: any) => (
+                  {failedSum.by_process.map((r: any) => (<Fragment key={r.process_id}>
                     <tr
-                      key={r.process_id}
                       onClick={() => nav(`/servers/${r.process_server_id ?? id}/processes/${r.process_id}?filter=failed&range=${range}`)}
                       className="hover:bg-panel2/70 cursor-pointer"
                     >
@@ -231,7 +248,17 @@ export default function ServerDetail() {
                       <td className="td text-right tabular-nums text-crit">{num(r.err_5xx)}</td>
                       <td className="td text-right tabular-nums font-semibold text-crit">{num(r.failed)}</td>
                     </tr>
-                  ))}
+                    <tr>
+                      <td colSpan={6} className="px-3 pb-2.5 pt-0 border-b border-line">
+                        {!failWhy ? <span className="text-muted">Working out why…</span> : <>
+                          {!failWhy[r.process_id]?.length ? <span className="text-muted">Nothing in common between these failures.</span>
+                            : <ul className="space-y-0.5">{failWhy[r.process_id].map((w, i) => <li key={i} className="flex gap-2"><span className="text-muted tabular-nums shrink-0">{w.at ? dateTime(w.at) : "•"}</span><span className="[overflow-wrap:anywhere]">{w.text}</span></li>)}</ul>}
+                          <button className="mt-1 text-accent hover:underline inline-flex items-center gap-1" onClick={() => askAi(`Why did the API calls of ${r.process_name} fail in the last ${range} (${num(r.err_4xx)} × 4xx, ${num(r.err_5xx)} × 5xx)? What do the failures have in common, and what should I check or fix?`, `/servers/${r.process_server_id ?? id}`)}>
+                            <MessageCircleQuestion size={12} />Ask AI why</button>
+                        </>}
+                      </td>
+                    </tr>
+                  </Fragment>))}
                 </tbody>
               </table>
             </div>
@@ -353,7 +380,7 @@ function ProcessTable({ server, kind, focus }: { server: Server; kind: "pm2" | "
   const { data, isLoading } = useQuery<ProcPage>({
     queryKey: ["processes", server.id, kind, view, q, page],
     queryFn: () => api(`/api/servers/${server.id}/processes?kind=${kind}&view=${view}&q=${encodeURIComponent(q)}&page=${page}&pageSize=10`),
-    refetchInterval: Math.max(3000, server.interval_sec * 1000), placeholderData: keepPreviousData,
+    refetchInterval: Math.max(15_000, server.interval_sec * 1000), placeholderData: keepPreviousData,
   });
   const [logs, setLogs] = useState<{ p: Proc; tab: "live" | "search" } | null>(null);
   const [expanded, setExpanded] = useState<number | null>(focus?.id ?? null);
@@ -466,7 +493,8 @@ const ProcRow = memo(function ProcRow({ p, kind, open, onExpand, onToggle, onLog
         <td className="td text-right tabular-nums">{kind === "systemd" && !p.monitored ? "—" : `${p.cpu}%`}</td>
         <td className="td text-right tabular-nums">{p.mem_mb ? `${p.mem_mb} MB` : "—"}</td>
         {kind === "pm2" && <td className="td text-right text-muted">{uptime ? duration(uptime) : "—"}</td>}
-        <td className="td text-center"><Toggle checked={p.monitored} disabled={!isAdmin() || p.hidden} onChange={(v) => onToggle(p.id, v)} title={p.hidden ? "Show it again to monitor it" : "Raise alerts for this process"} /></td>
+        <td className="td text-center"><Toggle checked={p.monitored} disabled={!isAdmin() || p.hidden} onChange={(v) => onToggle(p.id, v)} title={p.paused ? "Monitored again once it runs" : p.hidden ? "Show it again to monitor it" : "Raise alerts for this process"} />
+          {p.paused && <div className="text-[10px] text-muted whitespace-nowrap">until it runs</div>}</td>
         <td className="td text-right whitespace-nowrap">
           {p.hidden ? (isAdmin() && <button className="btn text-xs px-2 py-1" onClick={() => onHide(p.id, false)} title="Bring it back to the dashboard"><Eye size={12} />Show again</button>) : <>
             {p.status === "missing" ? (isAdmin() && <button className="btn text-xs px-2 py-1" onClick={() => onForget(p.id)}><X size={12} />Forget</button>) : <>
@@ -598,6 +626,7 @@ function ApacheTraffic({ serverId }: { serverId: number }) {
   const [by, setBy] = useState<"path" | "status">("path");
   const [view, setView] = useState<"requests" | "latency">("requests");
   const [gpage, setGpage] = useState(1);
+  const [grpOpen, setGrpOpen] = useState<string | null>(null);
   if (!probe?.logs?.length) return null;
   const pts = data?.points ?? [];
   const total = (data?.logs ?? []).reduce((a: number, l: any) => a + l.total, 0);
@@ -650,9 +679,15 @@ function ApacheTraffic({ serverId }: { serverId: number }) {
               <thead><tr>{["Path group", ...COUNT_COLS].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
               <tbody>{data.groupTable.slice((gpage - 1) * 10, gpage * 10).map((g: any) => {
                 const api = apis.find((a) => (data.apiPrefixes ?? {})[a.id] && g.grp.startsWith((data.apiPrefixes ?? {})[a.id]));
+                const isOpen = grpOpen === g.grp, can = g.grp !== "(other)";
                 return (
-                  <tr key={g.grp}><td className="td font-mono">{g.grp}{api && <Link to={`/api-viz/${api.id}`} className="ml-2 text-[10px] rounded bg-accent/15 text-accent px-1.5 font-sans">API {api.name}</Link>}</td>
-                    <CountCells r={g} /></tr>
+                  <Fragment key={g.grp}>
+                    <tr className={clsx(can && "cursor-pointer hover:bg-panel2/60", isOpen && "bg-panel2/60")} onClick={() => can && setGrpOpen(isOpen ? null : g.grp)} title={can ? "Who called it, and its failed calls" : undefined}>
+                      <td className="td font-mono">{can && (isOpen ? <ChevronDown size={12} className="inline mr-1 text-muted" /> : <ChevronRight size={12} className="inline mr-1 text-muted" />)}{g.grp}
+                        {api && <Link to={`/api-viz/${api.id}`} onClick={(e) => e.stopPropagation()} className="ml-2 text-[10px] rounded bg-accent/15 text-accent px-1.5 font-sans">API {api.name}</Link>}</td>
+                      <CountCells r={g} /></tr>
+                    {isOpen && <tr><td colSpan={COUNT_COLS.length + 1} className="p-0"><PathGroupDetail serverId={serverId} grp={g.grp} range={range} logs={data.logs} /></td></tr>}
+                  </Fragment>
                 );
               })}</tbody>
             </table><Pager page={gpage} total={data.groupTable.length} onPage={setGpage} noun="path groups" /></div>
@@ -676,7 +711,36 @@ function ApacheTraffic({ serverId }: { serverId: number }) {
 }
 
 /** Every failed request of the web server (all sites and URLs, also those no API owns), paged; a row opens its log line. */
-function AccessFailures({ serverId, range, logs }: { serverId: number; range: string; logs: { id: number; path: string }[] }) {
+/** One path group: every address that called it in the period (all calls counted), and its failed calls. */
+function PathGroupDetail({ serverId, grp, range, logs }: { serverId: number; grp: string; range: string; logs: { id: number; path: string }[] }) {
+  const [ip, setIp] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const { data } = useQuery<any>({ queryKey: ["path-group", serverId, grp, range], queryFn: () => api(`/api/servers/${serverId}/path-group?grp=${encodeURIComponent(grp)}&range=${range}`), refetchInterval: 60000, placeholderData: keepPreviousData });
+  const rows: any[] = data?.callers ?? [];
+  return (
+    <div className="border-l-2 border-accent/50 bg-panel2/30 px-3 py-3 space-y-3">
+      <div className="text-xs"><span className="font-medium">Who called {grp}</span>
+        {data && <span className="text-muted"> · {num(data.ips ?? 0)} address{data.ips === 1 ? "" : "es"} · {num(data.total ?? 0)} calls · {num(data.failed ?? 0)} failed · last {range}</span>}</div>
+      {!data ? <Spinner /> : !rows.length ? <div className="text-xs text-muted">No calls recorded by address in this period yet.</div> : <>
+        <table className="w-full text-xs">
+          <thead><tr>{["Address", "Calls", "Failed", "Last call", ""].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <tbody>{rows.slice((page - 1) * 10, page * 10).map((r) => (
+            <tr key={r.ip} className={clsx(ip === r.ip && "bg-accent/10")}>
+              <td className="td font-mono">{r.ip === "(other)" ? <span className="text-muted font-sans">other addresses</span> : r.ip}</td>
+              <td className="td tabular-nums">{num(r.total)}</td>
+              <td className="td tabular-nums" style={{ color: r.failed ? "#dc3c3d" : undefined }}>{num(r.failed)}</td>
+              <td className="td whitespace-nowrap text-muted">{dateTime(r.last)}</td>
+              <td className="td text-right">{r.failed > 0 && r.ip !== "(other)" && <button className="text-accent hover:underline" onClick={() => setIp(ip === r.ip ? null : r.ip)}>{ip === r.ip ? "All failed calls" : "Its failed calls"}</button>}</td>
+            </tr>))}</tbody>
+        </table>
+        <Pager page={page} total={rows.length} onPage={setPage} noun="addresses" />
+      </>}
+      <AccessFailures key={`${grp}|${ip ?? ""}`} serverId={serverId} range={range} logs={logs} prefix={grp} ip={ip ?? undefined} title={ip ? `Failed calls to ${grp} from ${ip}` : `Failed calls to ${grp}`} />
+    </div>
+  );
+}
+
+function AccessFailures({ serverId, range, logs, prefix, ip, title }: { serverId: number; range: string; logs: { id: number; path: string }[]; prefix?: string; ip?: string; title?: string }) {
   const [status, setStatus] = useState("all");
   const [logId, setLogId] = useState("");
   const [qtext, setQ] = useState("");
@@ -687,11 +751,13 @@ function AccessFailures({ serverId, range, logs }: { serverId: number; range: st
   if (status !== "all") p.set("status", status);
   if (logId) p.set("logId", logId);
   if (qtext) p.set("q", qtext);
+  if (prefix) p.set("prefix", prefix);
+  if (ip) p.set("ip", ip);
   const { data } = useQuery<any>({ queryKey: ["access-failures", serverId, p.toString()], queryFn: () => api(`/api/servers/${serverId}/access-failures?${p}`), placeholderData: keepPreviousData, refetchInterval: 60000 });
   return (
     <div className="border-t border-line pt-3">
       <div className="flex flex-wrap items-center gap-2 mb-2">
-        <span className="text-sm font-medium">Failed requests</span>
+        <span className="text-sm font-medium">{title ?? "Failed requests"}</span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Segmented value={/^\d{3}$/.test(status) ? "all" : status} onChange={setStatus} options={[{ id: "all", label: "All" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }]} />
           {logs.length > 1 && <select className="input py-1 w-auto text-xs" value={logId} onChange={(e) => setLogId(e.target.value)}><option value="">Every log</option>{logs.map((l) => <option key={l.id} value={l.id}>{l.path.split("/").pop()}</option>)}</select>}
@@ -783,33 +849,28 @@ function LaunchInfo({ p, kind }: { p: Proc; kind: string }) {
 function ProxyMappings({ p }: { p: Proc }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
-  const { data: logFiles = [] } = useQuery<{ path: string; type: string }[]>({ queryKey: ["log-files", p.server_id], queryFn: () => api(`/api/servers/${p.server_id}/log-files`), enabled: open, staleTime: 60000, retry: false });
-  // access logs: the ones this server's APIs already read + any access log written in the last hour
-  const { data: services = [] } = useQuery<any[]>({ queryKey: ["omn-services"], queryFn: () => api("/api/omn-services"), enabled: open });
-  const configured = services.filter((s) => s.server_id === p.server_id).flatMap((s) => (s.log_files ?? []).filter((f: any) => f.type === "access").map((f: any) => f.path as string));
-  const access = [...new Set([...configured, ...logFiles.filter((f) => f.type === "access").map((f) => f.path)])];
-  const [logs, setLogs] = useState<string[]>([]);
-  useEffect(() => { if (open && !logs.length && access.length) setLogs(access.slice(0, 1)); }, [open, access.join("|")]); // eslint-disable-line
+  // each route brings its own logs: its site's CustomLog (else Apache's default access log), its ErrorLog and the app's PM2 logs
   const { data, isFetching, error, refetch } = useQuery<any>({
-    queryKey: ["proxy-mappings", p.id, logs.join("\n")], queryFn: () => api(`/api/servers/${p.server_id}/proxy-mappings?processId=${p.id}&logPaths=${encodeURIComponent(logs.join("\n"))}`),
+    queryKey: ["proxy-mappings", p.id], queryFn: () => api(`/api/servers/${p.server_id}/proxy-mappings?processId=${p.id}`),
     enabled: open, retry: false,
   });
+  const accessOf = (r: any): string | undefined => (r.logs ?? []).find((l: any) => l.type === "access")?.path;
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [addToViz, setAddToViz] = useState(false);   // off by default
   const [msg, setMsg] = useState<string | null>(null);
   const keyOf = (r: any) => `${r.vhost}|${r.path_regex}|${r.port}`;
   const proxies: any[] = data?.proxies ?? [];
   useEffect(() => { setChecked(new Set(proxies.filter((r) => !r.configured).map(keyOf))); }, [data]); // eslint-disable-line
-  const catchAll = (r: any) => ["^/", "^/.*", "^/(.*)$", "^/(.*)"].includes(r.path_regex) && !r.api_vhost;
+  const catchAll = (r: any) => (["^/", "^/.*", "^/(.*)$", "^/(.*)"].includes(r.path_regex) && !r.api_vhost) || !accessOf(r);
   const add = async () => {
     setMsg(null);
     const todo = proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r));
-    if (!todo.length || !logs.length) return;
+    if (!todo.length) return;
     try {
       for (const r of todo) {
         await api("/api/omn-services", { method: "POST", confirm: false, body: {
           name: `${r.vhost || "server"} ${r.path}`.slice(0, 80), kind: "custom", icon: "activity", server_id: p.server_id, process_id: p.id,
-          log_files: logs.map((path) => ({ path, type: "access" })), path_regex: r.path_regex, vhost: r.api_vhost ?? "", empty_200_bytes: 0, latency_unit: "us", enabled: true, sort_order: 0,
+          log_files: r.logs, path_regex: r.path_regex, vhost: r.api_vhost ?? "", empty_200_bytes: 0, latency_unit: "us", enabled: true, sort_order: 0,
         } });
       }
       setMsg(`${todo.length} API${todo.length > 1 ? "s" : ""} added to API Visualization.`);
@@ -822,16 +883,10 @@ function ProxyMappings({ p }: { p: Proc }) {
     <div className="rounded-lg border border-line p-2.5 text-xs">
       <button className="font-medium inline-flex items-center gap-1" onClick={() => setOpen(!open)}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}Reverse proxies to this {p.kind === "tmux" ? "pane" : "app"}</button>
       {open && <div className="mt-2 space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-muted">Access log of these sites:</span>
-          {access.length ? access.map((f) => (
-            <label key={f} className="inline-flex items-center gap-1"><input type="checkbox" checked={logs.includes(f)} onChange={(e) => setLogs(e.target.checked ? [...logs, f] : logs.filter((x) => x !== f))} /><span className="font-mono">{f}</span></label>
-          )) : <span className="text-muted">no access log written in the last hour</span>}
-        </div>
         {isFetching ? <Spinner /> : error ? <div className="text-crit">{String((error as any).message)}</div> : data && <>
           <div><span className="text-muted">Listening ports:</span> {data.ports.length ? data.ports.map((x: number) => <code key={x} className="font-mono bg-panel2 rounded px-1 mr-1">{x}</code>) : "none found"}</div>
           {!proxies.length ? <div className="text-muted">No Apache ProxyPass / ProxyPassMatch route points at {data.ports.length ? "these ports" : "this process"}.</div> : <>
-            <table className="w-full"><thead><tr>{["", "Site (ServerName)", "Path", "Forwards to", "Configured in", "API Visualization"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+            <table className="w-full"><thead><tr>{["", "Site (ServerName)", "Path", "Forwards to", "Access log", "Configured in", "API Visualization"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
               <tbody>{proxies.map((r) => {
                 const k = keyOf(r), dis = !!r.configured || catchAll(r);
                 return (
@@ -840,15 +895,16 @@ function ProxyMappings({ p }: { p: Proc }) {
                     <td className="td font-mono">{r.vhost || <span className="text-muted">(main server)</span>}</td>
                     <td className="td font-mono">{r.path} <span className="text-muted">→ {r.path_regex}</span></td>
                     <td className="td font-mono">{r.target}</td>
+                    <td className="td font-mono text-muted break-all">{accessOf(r) ?? "—"}</td>
                     <td className="td font-mono text-muted">{String(r.file).split("/").pop()}:{r.line}</td>
                     <td className="td">{r.configured ? <Link className="text-accent hover:underline" to={`/api-viz/${r.configured.id}`}>{r.configured.name}</Link>
-                      : catchAll(r) ? <span className="text-muted">whole site — set a vhost in the log format to separate it</span> : <span className="text-muted">not added</span>}</td>
+                      : !accessOf(r) ? <span className="text-muted">no access log</span> : catchAll(r) ? <span className="text-muted">whole site — set a vhost in the log format to separate it</span> : <span className="text-muted">not added</span>}</td>
                   </tr>
                 );
               })}</tbody></table>
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5"><Toggle checked={addToViz} onChange={setAddToViz} />Add the checked routes to API Visualization</label>
-              {addToViz && <button className="btn-primary text-xs py-1" disabled={!logs.length || !proxies.some((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r))} onClick={add}>Add {proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r)).length} API(s)</button>}
+              {addToViz && <button className="btn-primary text-xs py-1" disabled={!proxies.some((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r))} onClick={add}>Add {proxies.filter((r) => checked.has(keyOf(r)) && !r.configured && !catchAll(r)).length} API(s)</button>}
               {msg && <span className={msg.includes("added") ? "text-good" : "text-crit"}>{msg}</span>}
             </div>
           </>}

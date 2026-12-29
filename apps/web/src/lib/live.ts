@@ -9,6 +9,13 @@ let liveSnapshot: Record<number, Live> = {};
 const listeners = new Set<Listener>();
 let hasConnected = false;
 let ws: WebSocket | null = null;
+// invalidations from WebSocket events are gathered for 1.5 s: an alert storm refetches each list once
+const pendingKeys = new Map<string, unknown[]>();
+let invTimer: ReturnType<typeof setTimeout> | null = null;
+function invalidate(qc: QueryClient, key: unknown[]) {
+  pendingKeys.set(JSON.stringify(key), key);
+  if (!invTimer) invTimer = setTimeout(() => { invTimer = null; for (const k of pendingKeys.values()) qc.invalidateQueries({ queryKey: k }); pendingKeys.clear(); }, 1500);
+}
 let connectionStatus: "connecting" | "connected" | "reconnecting" = "connecting";
 const msgHandlers = new Set<(type: string, data: any) => void>();
 const toastListeners = new Set<(a: Alert) => void>();
@@ -35,13 +42,15 @@ export function connectLive(qc: QueryClient) {
       if (type === "server:live") { liveMap.set(data.serverId, data); emit(); }
       else if (type === "alert:new" || type === "alert:update") {
         // one source of truth: every alert count / list (top bar, overview, server cards, process rows, history) refetches
-        qc.invalidateQueries({ queryKey: ["alerts"] });
-        qc.invalidateQueries({ queryKey: ["overview"] });
-        qc.invalidateQueries({ queryKey: ["rules"] });
-        if (data?.server_id) qc.invalidateQueries({ queryKey: ["processes", data.server_id] });
+        invalidate(qc, ["alerts"]);
+        invalidate(qc, ["overview"]);
+        invalidate(qc, ["ai-top"]);
+        if (data?.category === "security") invalidate(qc, ["security"]);
+        invalidate(qc, ["rules"]);
+        if (data?.server_id) invalidate(qc, ["processes", data.server_id]);
         if (type === "alert:new") toastListeners.forEach((t) => t(data));
       } else if (type === "process:change") {
-        qc.invalidateQueries({ queryKey: ["processes", data.serverId] });
+        invalidate(qc, ["processes", data.serverId]);
       }
       msgHandlers.forEach((h) => h(type, data));
     };

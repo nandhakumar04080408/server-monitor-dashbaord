@@ -12,6 +12,7 @@ import { ServerForm, GroupForm } from "../components/forms";
 import { Pager, usePaged } from "../components/Pager";
 import { ago, ms, num, dateTime } from "../lib/format";
 import { useActiveAlerts, AlertList } from "../components/alerts";
+import { AiTop } from "../components/AiTop";
 
 export const SERVICE_ICONS: Record<string, any> = { search: Search, route: Route, map: Map, tile: Map, download: Download, offline: Download, activity: Activity };
 
@@ -20,7 +21,7 @@ const COLLAPSED_KEY = "sm.collapsedGroups";
 
 export default function Overview() {
   const live = useLive();
-  const { data, isLoading } = useQuery<any>({ queryKey: ["overview"], queryFn: () => api("/api/overview"), refetchInterval: 30000 });
+  const { data, isLoading } = useQuery<any>({ queryKey: ["overview"], queryFn: () => api("/api/overview"), refetchInterval: 60_000 });
   const { data: alerts = [] } = useActiveAlerts();
   const [addServer, setAddServer] = useState<{ groupId: number } | null>(null);
   const [editGroup, setEditGroup] = useState<Group | null | "new">(null);
@@ -59,6 +60,8 @@ export default function Overview() {
           <button className="btn-primary" onClick={() => setEditGroup("new")}><FolderPlus size={15} />New group</button>
         </div>}
       </div>
+
+      {servers.length > 0 && <AiTop />}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiCard label="Healthy servers" value={healthy.length} total={servers.length} color="#0aac23" onClick={() => setKpi("healthy")} />
@@ -259,7 +262,7 @@ const ServerCard = memo(function ServerCard({ s, alerts = 0 }: { s: any; alerts?
 export function omnStatus(s: { enabled: boolean; tail: boolean; total: number; failed: number; fail_streak?: number }): Status {
   return !s.enabled ? "unknown" : !s.tail ? "offline" : (s.fail_streak ?? 0) >= 5 ? "critical" : s.failed > 0 ? "warning" : "healthy";
 }
-export const useOmnSummary = () => useQuery<any[]>({ queryKey: ["omn-summary"], queryFn: () => api("/api/omn-services/summary"), refetchInterval: 15000 });
+export const useOmnSummary = () => useQuery<any[]>({ queryKey: ["omn-summary"], queryFn: () => api("/api/omn-services/summary"), refetchInterval: 30_000 });
 
 /** OMN services at a side: Search / Offline / Route / Tile (all configurable). */
 export function OmnPanel() {

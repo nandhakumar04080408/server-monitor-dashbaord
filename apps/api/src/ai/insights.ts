@@ -3,18 +3,20 @@
 //   1. facts    — worked out by the dashboard from what it already stores (last 7 days) and the daily scan: numbers only
 //   2. findings — rules over the facts (no model): each with its evidence, an action and, for cost, an estimated saving.
 //                 One row per (server, rule key): Done / Ignore stick while it stays true.
-//   3. notes    — the local model, one short call per role (security, performance, capacity, cost) given only that role's
-//                 facts, then one overall call over all findings. A role is sent only when it has something to act on and
-//                 its facts changed since the last note; every line must cite a fact, others are dropped. Tokens are
-//                 counted per month against a limit.
+//   3. "Do first" — the local model, one short call over the open findings of all servers: which to do first. Asked only
+//                 when they changed; every line must cite a finding, others are dropped. Tokens are counted per month
+//                 against a limit. What to do on a server always comes from its findings (rules), never from the model.
 import { createHash } from "node:crypto";
 import { q, one, run, tx, nowS, retentionHooks } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import { vmParents, knownVms } from "../routes/cloud.js";
 import { generate, aiSettings, providerReady } from "./providers.js";
 import { scanServer, latestScan, serverConfig, type ScanData } from "./scan.js";
-import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, oversizedByHistory, type Detail, type ServerCtx } from "./decide.js";
+import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, oversizedByHistory, where, HOSTING_LABEL, type Detail, type ServerCtx, type Hosting } from "./decide.js";
+import { processFindings, storageFindings, topOf, withDiskLists, type Item } from "./storage.js";
+import { webAttackFinding, sshPortFinding, dbFacts } from "../sec/findings.js";
 import { sizingHistory, resizedAt, rollupHours } from "./history.js";
+import { applyChoices, choicesText, chosen } from "./choices.js";
 import { prefetchAzure, pruneAzureCache, readParts, partOwner, resInfo, type VmInfo } from "../cloud/prices.js";
 
 export type Role = "security" | "performance" | "capacity" | "cost";
@@ -22,7 +24,7 @@ export const ROLES: Role[] = ["security", "performance", "capacity", "cost"];
 export type Severity = "critical" | "warning" | "info";
 export interface Fact { id: string; text: string }
 export interface Finding { role: Role; key: string; severity: Severity; title: string; evidence: string; action: string; saving?: number | null; facts: string[]; detail?: Detail | null }
-interface Built { serverId: number; name: string; facts: Record<Role, Fact[]>; findings: Finding[] }
+interface Built { serverId: number; name: string; facts: Record<Role, Fact[]>; findings: Finding[]; hosting?: Hosting }
 
 const DAY = 86400;
 const WINDOW_DAYS = 7;
@@ -52,9 +54,17 @@ const resName = (id: string) => id.split("/").pop() ?? id;
 const resType = (id: string) => /\/disks\//.test(id) ? "disk" : /\/publicipaddresses\//.test(id) ? "public IP" : /\/networkinterfaces\//.test(id) ? "network card"
   : /\/snapshots\//.test(id) ? "snapshot" : "resource";
 
+/** Where a server runs: as set in its insights settings, else an Azure VM when one is linked / matched, else unknown. */
+export function hostingOf(serverId: number, az: AzureCtx): Hosting {
+  const h = serverConfig(serverId)?.hosting ?? "auto";
+  return h === "auto" ? (vmOf(serverId, az) ? "azure" : "unknown") : h;
+}
+
 /** The Azure VM of a server: the one set on the page, else the VM named like the server or its host name. */
 export function vmOf(serverId: number, az: AzureCtx): string | null {
-  const set = serverConfig(serverId)?.azure_vm;
+  const cfg = serverConfig(serverId);
+  if (cfg?.hosting === "onprem" || cfg?.hosting === "cloud") return null;   // set as not Azure: never matched by name
+  const set = cfg?.azure_vm;
   if (set) return set.toLowerCase();
   const s = one<{ name: string; info: any }>("SELECT name, info FROM servers WHERE id=$1", [serverId]);
   const names = [s?.name, s?.info?.hostname].filter(Boolean).map((x) => String(x).toLowerCase());
@@ -62,7 +72,8 @@ export function vmOf(serverId: number, az: AzureCtx): string | null {
 }
 
 // ---------------- facts + rules for one server ----------------
-export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | null): Built {
+export function buildServer(serverId: number, az: AzureCtx, lastScan: ScanData | null): Built {
+  const scan = withDiskLists(serverId, lastScan);
   const srv = one<{ name: string; info: any }>("SELECT name, info FROM servers WHERE id=$1", [serverId])!;
   const live = manager.get(serverId)?.live;
   const since = nowS() - WINDOW_DAYS * DAY;
@@ -209,10 +220,11 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
   // ---- capacity: oversized? disks ----
   fact("capacity", `Size ${size}; CPU 95% of the time under ${r0(cpuP95)}%, highest 1-hour average ${r0(hodAvg[0]?.v ?? 0)}%; memory 95% of the time under ${r0(ramP95)}%`);
   const vm = vmOf(serverId, az), own = vm ? az.month.get(vm) ?? 0 : 0;
+  const hosting = hostingOf(serverId, az);
   // "larger than its load needs" only on months of history (since the VM's last resize), never on one week
   const hist = sizingHistory(serverId, vm ? resizedAt(vm) ?? 0 : 0);
   const oversized = cores >= 2 && oversizedByHistory(hist);
-  const ctx: ServerCtx = { serverId, name: srv.name, cores, ramGb, days, m, cpuP95, ramP95, cpuAvg, cpuMax, logIds, vm, computeBill: own, currency: az.currency || "USD",
+  const ctx: ServerCtx = { serverId, name: srv.name, cores, ramGb, days, hosting, m, cpuP95, ramP95, cpuAvg, cpuMax, logIds, vm, computeBill: own, currency: az.currency || "USD",
     quiet: quietShare != null ? { share: quietShare, start: quietStart } : null, nonProd: /dev|test|stag|uat|qa|demo/i.test(srv.name), since };
   const hours = m.length ? hourly(ctx) : [];
   capacityDecisions(ctx, hours, find, fact);
@@ -255,13 +267,10 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
   logRotation(scan, fact, find);
   const staleLogs = new Set((scan?.rotate ?? []).filter(isStaleLog).map((r) => r.path));   // already in the "old logs to delete" finding
   if (scan?.busy?.length) fact("capacity", `Skipped in the last scan because the server was busy: ${scan.busy.join(", ")}`);
-  const big = (scan?.big ?? []).filter((b) => b.kb >= 1048576);
-  if (big.length) {
-    const id = fact("capacity", `Files over 1 GB: ${big.slice(0, 6).map((b) => `${b.path} ${gb(b.kb)} GB (changed ${new Date(b.mtime * 1000).toISOString().slice(0, 10)})`).join(", ")}`);
-    const stale = big.filter((b) => b.mtime < nowS() - 30 * DAY && !staleLogs.has(b.path));
-    if (stale.length) find({ role: "capacity", key: "big-files", severity: "info", title: `${stale.length} large file(s) not changed for 30+ days`,
-      evidence: stale.slice(0, 3).map((b) => `${b.path} ${gb(b.kb)} GB`).join(", "), action: "Check whether they are still needed (old dumps, backups, logs); delete or move them.", facts: [id] });
-  }
+  const big = scan?.big ?? [];
+  if (big.length) fact("capacity", `Largest files: ${big.slice(0, 6).map((b) => `${b.path} ${gb(b.kb)} GB (changed ${new Date(b.mtime * 1000).toISOString().slice(0, 10)})`).join(", ")}`);
+  storageFindings(serverId, scan, staleLogs, (t) => fact("capacity", t), find);
+  processFindings(serverId, (t) => fact("capacity", t), find);
   if (scan && Number(scan.info.swap_kb) > 0) {
     const used = 1 - Number(scan.info.swap_free_kb) / Number(scan.info.swap_kb);
     if (used >= 0.5) {
@@ -283,10 +292,13 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
       action: "Resize to the next smaller size in the same family (price scales with vCPUs) in a quiet hour.", facts: [id, facts.capacity.find((f) => f.text.startsWith("Size"))!.id] });
     for (const f of findings) if (f.role === "cost" && !f.facts.length) f.facts = [id];
   } else {
-    fact("cost", az.vms.length ? "This server is not linked to an Azure VM (set it in the server's insights settings)" : "No Azure cost data");
+    fact("cost", hosting === "onprem" ? "On-premises server: no cloud bill" : hosting === "cloud" ? "Hosted at another cloud provider: its bill is not on this dashboard"
+      : az.vms.length ? "Not linked to an Azure VM: no cloud bill for it here" : "No cloud cost data");
   }
 
   // ---- security (daily scan) ----
+  const W = where(hosting);
+  fact("security", `Hosting: ${HOSTING_LABEL[hosting]}`);
   if (!scan) fact("security", "No daily scan yet: security checks need it");
   else if (scan.skipped) fact("security", `The last scan was skipped: ${scan.skipped}`);
   else {
@@ -297,12 +309,12 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
       const svc = DB_PORTS[p.port];
       if (!svc || findings.some((f) => f.key === `port:${p.port}`)) continue;
       find({ role: "security", key: `port:${p.port}`, severity: "critical", title: `${svc} port ${p.port} listens on all networks`,
-        evidence: `${p.proc || svc} on ${p.addr}:${p.port}`, action: `Bind it to 127.0.0.1 (or a private address) in its config, and block ${p.port} in the firewall / Azure network security group.`, facts: [id] });
+        evidence: `${p.proc || svc} on ${p.addr}:${p.port}`, action: `Bind it to 127.0.0.1 (or a private address) in its config, and block ${p.port} in the host firewall / ${W.fw}.`, facts: [id] });
     }
     const fwOn = /^active/i.test(scan.fw.ufw ?? "") || /running/i.test(scan.fw.firewalld ?? "") || Number(scan.fw.nft_rules) > 0 || Number(scan.fw.iptables_rules) > 0;
     const fwId = fact("security", `Host firewall: ${Object.entries(scan.fw).map(([k, v]) => `${k} ${v || "?"}`).join(", ") || "none found"}`);
     if (!fwOn && pub.length && root) find({ role: "security", key: "firewall", severity: "warning", title: "No host firewall active",
-      evidence: `${pub.length} port(s) listen on all networks`, action: "Enable ufw (or firewalld) allowing only the ports that must be public, or confirm the Azure network security group blocks the rest.", facts: [fwId, id] });
+      evidence: `${pub.length} port(s) listen on all networks`, action: `Enable ufw (or firewalld) allowing only the ports that must be public, or confirm ${W.fw} blocks the rest.`, facts: [fwId, id] });
     if (Object.keys(scan.sshd).length) {
       const sid = fact("security", `SSH: root login ${scan.sshd.permitrootlogin ?? "?"}, password login ${scan.sshd.passwordauthentication ?? "?"}, port ${scan.sshd.port ?? "?"}`);
       if (scan.sshd.permitrootlogin === "yes") find({ role: "security", key: "ssh-root", severity: "warning", title: "SSH allows root login", evidence: "PermitRootLogin yes",
@@ -310,11 +322,12 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
       if (scan.sshd.passwordauthentication === "yes") find({ role: "security", key: "ssh-password", severity: (scan.auth?.total ?? 0) >= 500 ? "critical" : "warning",
         title: "SSH accepts passwords", evidence: `PasswordAuthentication yes${scan.auth?.total ? `; ${scan.auth.total} failed logins in 24 h` : ""}`,
         action: "Use SSH keys only: PasswordAuthentication no, then reload sshd (keep a working key session open while testing).", facts: [sid] });
+    // passwords kept on purpose (ai/choices.ts): the advice below does not ask for keys only
     } else if (!root) fact("security", "SSH settings not readable without sudo");
     if (scan.auth) {
       const aid = fact("security", `Failed SSH logins in 24 h: ${scan.auth.total}${scan.auth.ips.length ? `; most from ${scan.auth.ips.slice(0, 3).map(([ip, n]) => `${ip} (${n})`).join(", ")}` : ""}`);
       if (scan.auth.total >= 200) find({ role: "security", key: "ssh-bruteforce", severity: "warning", title: `${scan.auth.total} failed SSH logins in 24 h`,
-        evidence: scan.auth.ips.slice(0, 3).map(([ip, n]) => `${ip}: ${n}`).join(", "), action: "Install fail2ban, allow SSH only from known addresses (Azure network security group), use keys only.", facts: [aid] });
+        evidence: scan.auth.ips.slice(0, 3).map(([ip, n]) => `${ip}: ${n}`).join(", "), action: `Switch on automatic blocking for this server (Security page), allow SSH only from known addresses (${W.fw})${chosen("ssh-password") ? "" : ", use keys only"}.`, facts: [aid] });
     }
     if (scan.upd) {
       const uid = fact("security", `Pending package updates: ${scan.upd.total}, of them security: ${scan.upd.security}${scan.info.reboot_required ? "; a reboot is required" : ""}`);
@@ -334,17 +347,25 @@ export function buildServer(serverId: number, az: AzureCtx, scan: ScanData | nul
       find({ role: "security", key: "uid0", severity: "critical", title: `Extra root account(s): ${scan.uid0.join(", ")}`, evidence: "uid 0 in /etc/passwd",
         action: "Check who created them; remove or give them a normal uid.", facts: [uid] });
     }
-    securityChanges(serverId, scan, find);
+    securityChanges(serverId, scan, find, hosting);
     if (scan.groups.length) fact("security", `Admin groups: ${scan.groups.map((g) => `${g.group}: ${g.members}`).join("; ")}`);
     if (!root) find({ role: "security", key: "scan-sudo", severity: "info", title: "Some checks need sudo", evidence: "the scan ran without root: process names of ports, SSH settings and logins may be missing",
       action: "Allow the monitoring user sudo (as for the probe) to complete the security checks.", facts: [id] });
   }
 
+  // attacks seen in the web-server logs (last 7 days)
+  webAttackFinding(serverId, (t) => fact("security", t), find);
+  sshPortFinding(serverId, scan, hosting, (t) => fact("security", t), find);
+  dbFacts(serverId, (t) => fact("security", t));
+
   // steps in a safe order for the findings whose rule gives only an action
   const q0 = hours.length ? [...hours].sort((x, y) => (x.users ?? x.cpu) - (y.users ?? y.cpu))[0] : null;
   const quietTxt = q0 ? `${hh(q0.h)} UTC` : "a quiet hour";
-  for (const f of findings) if (!f.detail) f.detail = standardDetail(f.key, quietTxt);
-  return { serverId, name: srv.name, facts, findings };
+  for (const f of findings) {
+    const std = !f.detail || !(f.detail.steps || f.detail.options) ? standardDetail(f.key, quietTxt, hosting) : null;
+    if (std) f.detail = { ...std, ...f.detail };
+  }
+  return { serverId, name: srv.name, facts, findings, hosting };
 }
 
 /** A log file nothing has written for this long is finished: it needs deleting (or archiving), not rotation. */
@@ -357,6 +378,7 @@ function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => 
   const all = scan?.rotate ?? [];
   if (!all.length) return;
   const size = (kb: number) => (kb >= 1048576 ? `${gb(kb)} GB` : `${Math.round(kb / 1024)} MB`);
+  const items = (rs: typeof all): Item[] => rs.map((r) => ({ name: r.path, kb: r.kb, at: r.mtime }));
   const day = (t: number) => new Date(t * 1000).toISOString().slice(0, 10);
   const id = fact("capacity", `Log files over 100 MB: ${all.slice(0, 8).map((r) => `${r.path} ${size(r.kb)} (rotated by: ${r.by}; last written ${day(r.mtime)})`).join(", ")}`);
   const old = all.filter(isStaleLog);
@@ -365,9 +387,9 @@ function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => 
     const newest = Math.max(...old.map((r) => r.mtime));
     find({ role: "capacity", key: "logs-stale", severity: total >= 5 * 1048576 ? "warning" : "info",
       title: `${old.length} old log file(s) to delete (${size(total)}): not written for ${Math.floor((nowS() - newest) / DAY)}+ days`,
-      evidence: old.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}, last written ${day(r.mtime)}`).join(", "),
-      action: `Delete them (rotation will not help: nothing writes them any more). Copy off first any that may be needed. Before deleting, check that no program holds the file open: sudo lsof <file>.`,
-      facts: [id] });
+      evidence: topOf(items(old)),
+      action: "Delete them: nothing writes them any more. Check first that no program holds them open (sudo lsof <file>).",
+      facts: [id], detail: { items: items(old) } });
   }
   const rot = all.filter((r) => !isStaleLog(r));
   const none = rot.filter((r) => r.by === "none" && !r.path.includes("/.pm2/logs/"));
@@ -384,17 +406,17 @@ function logRotation(scan: ScanData | null, fact: (role: Role, text: string) => 
     const paths = [...groups].slice(0, 6).map(([k, fs]) => quote(fs.length === 1 ? fs[0].path : k));
     find({ role: "capacity", key: "rotate-none", severity: total >= 5 * 1048576 ? "warning" : "info",
       title: `${none.length} log file(s) need rotation (${size(total)}): still written, never rotated`,
-      evidence: none.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}`).join(", "),
+      evidence: topOf(items(none)), detail: { items: items(none) },
       action: `Add /etc/logrotate.d/app-logs with:\n${paths.join(" ")} {\n  daily\n  rotate 7\n  maxsize 200M\n  compress\n  delaycompress\n  missingok\n  notifempty\n  copytruncate\n}\nCheck it first: logrotate -d /etc/logrotate.d/app-logs`, facts: [id] });
   }
   const pm2 = rot.filter((r) => r.by === "none" && r.path.includes("/.pm2/logs/"));
   if (pm2.length) find({ role: "capacity", key: "rotate-pm2", severity: "info",
     title: `${pm2.length} PM2 log file(s) need rotation (${size(pm2.reduce((a, r) => a + r.kb, 0))}): still written, never rotated`,
-    evidence: pm2.slice(0, 6).map((r) => `${r.path} ${size(r.kb)}`).join(", "),
+    evidence: topOf(items(pm2)), detail: { items: items(pm2) },
     action: "As the PM2 user: pm2 install pm2-logrotate, then pm2 set pm2-logrotate:max_size 100M and pm2 set pm2-logrotate:retain 7", facts: [id] });
   const huge = rot.filter((r) => r.by !== "none" && r.kb >= 1048576);
   if (huge.length) find({ role: "capacity", key: "rotate-big", severity: "info", title: `${huge.length} rotated log file(s) still over 1 GB`,
-    evidence: huge.slice(0, 5).map((r) => `${r.path} ${size(r.kb)} (${r.by})`).join(", "),
+    evidence: topOf(items(huge)), detail: { items: items(huge).map((x, i) => ({ ...x, note: `rotated by ${huge[i].by}` })) },
     action: "Rotate by size too: add maxsize 500M (and daily) to its logrotate entry, or pm2 set pm2-logrotate:max_size 100M.", facts: [id] });
 }
 
@@ -405,6 +427,13 @@ function leftoverSuspects(az: AzureCtx): string[] {
   return [...out];
 }
 
+/** Ask Azure again what uses the suspected leftovers, and rebuild the cost findings from its answers (someone says one is deleted). */
+export async function recheckCloud() {
+  const sus = leftoverSuspects(azureCtx());
+  if (sus.length) await readParts(sus);
+  saveFindings(0, buildCloud(azureCtx()), ["cost"]);
+}
+
 /** Azure resources still billed after their VM stopped or was deleted (not about one server): one finding per VM, with
  *  the day its compute was last billed, what its leftovers cost since, and a VM of the same name elsewhere (replaced?).
  *  A part Azure shows attached to a running VM is never one (az.parent already follows Azure's answer); a part whose
@@ -412,11 +441,16 @@ function leftoverSuspects(az: AzureCtx): string[] {
 export function buildCloud(az: AzureCtx): Finding[] {
   const out: Finding[] = [];
   const byVm = new Map<string, { part: string; recent: number; state: string }[]>();
+  // the newest day of the copied bill: a part with no cost on it nor the day before is no longer billed (deleted, most
+  // likely) — the cost of the days before it was deleted is history, not a reason to delete it
+  const lastDay = one<{ d: string | null }>("SELECT max(day) AS d FROM azure_cost_res_daily")?.d ?? null;
+  const prevDay = lastDay ? new Date(Date.parse(`${lastDay}T00:00:00Z`) - DAY * 1000).toISOString().slice(0, 10) : null;
+  const billedNow = (id: string) => !lastDay || !!one("SELECT 1 AS x FROM azure_cost_res_daily WHERE resource=$1 AND day IN ($2, $3) AND cost > 0 LIMIT 1", [id, lastDay, prevDay]);
   for (const [part, vm] of az.parent) {
     const partRecent = az.recent.get(part) ?? 0;
     if (partRecent <= 0 || (az.recent.get(vm) ?? 0) > 0) continue;
     const own = partOwner(part);
-    if (own.state === "deleted") continue;
+    if (own.state === "deleted" || !billedNow(part)) continue;   // Azure says it is gone, or its bill stopped
     (byVm.get(vm) ?? byVm.set(vm, []).get(vm)!).push({ part, recent: partRecent, state: own.state });
   }
   const known = knownVms();
@@ -453,36 +487,36 @@ export function buildCloud(az: AzureCtx): Finding[] {
 }
 
 // ---------------- storage ----------------
-/** Keep this run's findings: same key = same row (its status kept); a "done" one still true is opened again; gone = resolved. */
+/** Keep this run's findings: same key = same row (its status kept); a "done" one still true is opened again; gone = resolved.
+ *  An ignored one stays ignored for good, also when a run does not find it for a while: it never comes back by itself. */
 export function saveFindings(serverId: number, list: Finding[], roles: Role[] = ROLES) {
   tx(() => {
     const keys = new Set(list.map((f) => f.key));
     for (const f of list) run(`INSERT INTO ai_findings(server_id, role, key, severity, title, evidence, action, saving, detail) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
       ON CONFLICT(server_id, key) DO UPDATE SET role=excluded.role, severity=excluded.severity, title=excluded.title, evidence=excluded.evidence, action=excluded.action,
         saving=excluded.saving, detail=excluded.detail, last_seen=unixepoch(), resolved_at=NULL, status=CASE WHEN status IN ('done','resolved') THEN 'open' ELSE status END`,
-      [serverId, f.role, f.key, f.severity, f.title.slice(0, 300), f.evidence.slice(0, 1000), f.action.slice(0, 1500), f.saving ?? null, f.detail ? JSON.stringify(f.detail).slice(0, 12000) : null]);
-    const open = q<{ id: number; key: string; role: string }>("SELECT id, key, role FROM ai_findings WHERE server_id=$1 AND status IN ('open','done','ignored')", [serverId]);
+      [serverId, f.role, f.key, f.severity, f.title.slice(0, 300), f.evidence.slice(0, 1000), f.action.slice(0, 1500), f.saving ?? null, f.detail ? JSON.stringify(f.detail) : null]);
+    const open = q<{ id: number; key: string; role: string }>("SELECT id, key, role FROM ai_findings WHERE server_id=$1 AND status IN ('open','done')", [serverId]);
     for (const o of open) if (!keys.has(o.key) && roles.includes(o.role as Role)) run("UPDATE ai_findings SET status='resolved', resolved_at=unixepoch() WHERE id=$1", [o.id]);
+    // what the admins chose elsewhere holds here too (ai/choices.ts)
+    applyChoices(serverId);
   });
 }
 
 // ---------------- the local model ----------------
-const SYSTEM = `You are an experienced Linux system administrator and cloud cost engineer reviewing one area of a server.
+const SYSTEM = `You are an experienced Linux system administrator and cloud cost engineer.
 Use only the facts given; never invent numbers, names or causes. Reply with at most 5 lines, most important first, each exactly:
 - [F<n>] <what to do> — <expected effect>
 No introduction, no summary. If nothing needs action reply exactly: - No action needed.
 Safety: never give a step that could cut off remote access, lose data or stop a service without the safe order in the same line
 (e.g. allow SSH before enabling a firewall; test sshd_config with sshd -t and keep a session open; back up before deleting).`;
-const ROLE_TASK: Record<Role | "overall", string> = {
-  security: "Area: security. Judge the exposure and give concrete fixes (the setting or command to change).",
-  performance: "Area: performance. Say what overloads the server or makes its APIs fail, which process is responsible, and how to reduce it.",
-  capacity: "Area: capacity. Is the server too big or too small for its users and load? What disk space can be freed?",
-  cost: "Area: cost. How to pay less for this server and its Azure resources without hurting users; state the saving.",
-  overall: "Area: the whole estate. From the findings below pick the 5 actions to do first and say why; cite them as [F<n>]. Start every line with the server's name (or Azure) and never refer to another line or a fact number in the text.",
-};
+const TASK = `Area: the whole estate. From the findings below pick the 5 to do first; cite them as [F<n>]. Start every line with the server's
+name (or Azure). Use the fix given with the finding, shortened; never propose another one, and never refer to another line or a fact number in the text.`;
 const CTX = 4096, MAX_OUT = 320;
 
-interface InsightsSettings { monthlyTokens: number; lastRun: number | null }
+interface InsightsSettings { monthlyTokens: number; lastRun: number | null; /** "Do first": [F<n>] → finding id */ doFirst?: Record<string, number> }
+/** Findings of servers that still exist (0 = Azure, not of one server). */
+const LIVE = "(f.server_id = 0 OR EXISTS (SELECT 1 FROM servers s2 WHERE s2.id = f.server_id AND NOT s2.deleting))";
 export function insightsSettings(): InsightsSettings {
   const r = one<{ json: unknown }>("SELECT json FROM settings WHERE key='ai_insights'");
   let s: any = {};
@@ -517,26 +551,22 @@ export function cleanNote(text: string, ids: Set<string>): string {
   return out.slice(0, 5).join("\n");
 }
 
-/** Ask the local model for one note, unless its facts did not change or the monthly limit is reached. */
-async function note(serverId: number, role: Role | "overall", header: string, facts: Fact[], findings: string[]): Promise<"asked" | "same" | "limit" | "none"> {
-  const text = `${header}\n${facts.map((f) => `[${f.id}] ${f.text}`).join("\n")}${findings.length ? `\nProblems found by rules:\n${findings.map((x) => `- ${x}`).join("\n")}` : ""}`;
+/** Ask the local model what to do first, unless the findings did not change or the monthly limit is reached. */
+async function note(header: string, facts: Fact[]): Promise<"asked" | "same" | "limit" | "none"> {
+  const text = `${header}\n${facts.map((f) => `[${f.id}] ${f.text}`).join("\n")}`;
   const hash = createHash("sha1").update(text).digest("hex");
-  const prev = one<{ facts_hash: string }>("SELECT facts_hash FROM ai_notes WHERE server_id=$1 AND role=$2", [serverId, role]);
+  const prev = one<{ facts_hash: string }>("SELECT facts_hash FROM ai_notes WHERE server_id=0 AND role='overall'");
   if (prev?.facts_hash === hash) return "same";
-  if (!findings.length && role !== "overall") {   // nothing to act on: no call
-    run(`INSERT INTO ai_notes(server_id, role, text, facts, facts_hash, model, tokens_in, tokens_out) VALUES ($1,$2,'- No action needed.',$3,$4,NULL,0,0)
-      ON CONFLICT(server_id, role) DO UPDATE SET text=excluded.text, facts=excluded.facts, facts_hash=excluded.facts_hash, model=NULL, tokens_in=0, tokens_out=0, created_at=unixepoch()`, [serverId, role, text, hash]);
-    return "none";
-  }
   if (!providerReady("local")) return "none";
   if (tokensUsed() >= insightsSettings().monthlyTokens) return "limit";
-  const a = await generate("local", SYSTEM, `${ROLE_TASK[role]}\n\n${text}`, undefined, { ctx: CTX, maxTokens: MAX_OUT, direct: true });
+  const a = await generate("local", SYSTEM, `${TASK}\n\n${text}`, undefined, { ctx: CTX, maxTokens: MAX_OUT, direct: true });
   const ti = a.tokensIn ?? Math.ceil((SYSTEM.length + text.length) / 3.5), to = a.tokensOut ?? Math.ceil(a.text.length / 3.5);
   recordUsage(ti, to);
-  const clean = cleanNote(a.text, new Set(facts.map((f) => f.id))) || "- The model gave no usable advice for these facts.";
-  run(`INSERT INTO ai_notes(server_id, role, text, facts, facts_hash, model, tokens_in, tokens_out) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+  // nothing usable: an empty note, which the page does not show
+  const clean = cleanNote(a.text, new Set(facts.map((f) => f.id)));
+  run(`INSERT INTO ai_notes(server_id, role, text, facts, facts_hash, model, tokens_in, tokens_out) VALUES (0,'overall',$1,$2,$3,$4,$5,$6)
     ON CONFLICT(server_id, role) DO UPDATE SET text=excluded.text, facts=excluded.facts, facts_hash=excluded.facts_hash, model=excluded.model,
-      tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, created_at=unixepoch()`, [serverId, role, clean, text, hash, a.model, ti, to]);
+      tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, created_at=unixepoch()`, [clean, text, hash, a.model, ti, to]);
   return "asked";
 }
 
@@ -544,7 +574,7 @@ async function note(serverId: number, role: Role | "overall", header: string, fa
 export const state = { running: false, startedAt: 0, server: "" as string, done: 0, total: 0, lastError: null as string | null, limitHit: false };
 const SEV_ORDER: Record<string, number> = { critical: 0, warning: 1, info: 2 };
 
-/** Scan (when the last one is older than 20 h, or `force`), work out the findings and ask the model, for one server. */
+/** Scan (when the last one is older than 20 h, or `force`) and work out the findings of one server. */
 async function runServer(id: number, az: AzureCtx, force: boolean) {
   const last = latestScan(id);
   let scan = last?.data ?? null;
@@ -554,55 +584,22 @@ async function runServer(id: number, az: AzureCtx, force: boolean) {
   }
   const b = buildServer(id, az, scan);
   saveFindings(id, b.findings);
-  try { if ((await noteServer(id, b)) === "limit") state.limitHit = true; }
-  catch (e: any) { state.lastError = `${b.name}: ${e?.message ?? e}`; }
 }
 
-/** The advice for one server: ONE model call for all its areas that have something to act on (each area's facts are
- *  cited with its own letter: S security, P performance, C capacity, K cost); an area with nothing to act on gets
- *  "No action needed" without a call; nothing is asked again while the facts stay the same. */
-const LETTER: Record<Role, string> = { security: "S", performance: "P", capacity: "C", cost: "K" };
-async function noteServer(serverId: number, b: Built): Promise<"asked" | "same" | "limit" | "none"> {
-  const header = `SERVER ${b.name} — last ${WINDOW_DAYS} days`;
-  const active: { role: Role; facts: Fact[]; findings: string[]; text: string }[] = [];
-  for (const role of ROLES) {
-    const map = new Map(b.facts[role].map((f, i) => [f.id, `${LETTER[role]}${i + 1}`]));
-    const facts = b.facts[role].map((f) => ({ id: map.get(f.id)!, text: f.text }));
-    const findings = b.findings.filter((f) => f.role === role && f.severity !== "info").map((f) => `${f.title} (${f.facts.map((x) => map.get(x) ?? x).join(",")})`);
-    if (!findings.length) { await note(serverId, role, header, b.facts[role], []); continue; }   // no call
-    active.push({ role, facts, findings, text: `${facts.map((f) => `[${f.id}] ${f.text}`).join("\n")}\nProblems found by rules:\n${findings.map((x) => `- ${x}`).join("\n")}` });
-  }
-  if (!active.length) return "none";
-  const text = `${header}\n\n${active.map((a) => `AREA ${a.role.toUpperCase()}: ${ROLE_TASK[a.role].replace(/^Area: \w+\. /, "")}\n${a.text}`).join("\n\n")}`;
-  const hash = createHash("sha1").update(text).digest("hex");
-  const prev = q<{ role: string; facts_hash: string }>("SELECT role, facts_hash FROM ai_notes WHERE server_id=$1", [serverId]);
-  if (active.every((a) => prev.find((p) => p.role === a.role)?.facts_hash === hash)) return "same";
-  if (!providerReady("local")) return "none";
-  if (tokensUsed() >= insightsSettings().monthlyTokens) return "limit";
-  const task = `For each AREA below give at most 3 lines, each citing that area's facts. Areas: ${active.map((a) => a.role).join(", ")}.`;
-  const a = await generate("local", SYSTEM, `${task}\n\n${text}`, undefined, { ctx: CTX, maxTokens: Math.min(480, 140 * active.length), direct: true });
-  const ti = a.tokensIn ?? Math.ceil((SYSTEM.length + text.length) / 3.5), to = a.tokensOut ?? Math.ceil(a.text.length / 3.5);
-  recordUsage(ti, to);
-  const ids = new Set(active.flatMap((x) => x.facts.map((f) => f.id)));
-  const lines = cleanNote(a.text, ids).split("\n").filter(Boolean);
-  for (const x of active) {
-    const own = lines.filter((l) => new RegExp(`^- \\[${LETTER[x.role]}\\d`).test(l)).slice(0, 3).join("\n") || "- The model gave no usable advice for these facts.";
-    run(`INSERT INTO ai_notes(server_id, role, text, facts, facts_hash, model, tokens_in, tokens_out) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-      ON CONFLICT(server_id, role) DO UPDATE SET text=excluded.text, facts=excluded.facts, facts_hash=excluded.facts_hash, model=excluded.model,
-        tokens_in=excluded.tokens_in, tokens_out=excluded.tokens_out, created_at=unixepoch()`, [serverId, x.role, own, `${header}\n${x.text}`, hash, a.model, ti, to]);
-  }
-  return "asked";
-}
-
-/** The overall note: the open findings of every server, most severe first (at most 25). */
+/** What to do first: the open findings of every server, most severe first (at most 15), each with its fix. */
 async function runOverall() {
-  const rows = q<{ server: string | null; title: string; evidence: string; severity: string; saving: number | null }>(
-    `SELECT s.name AS server, f.title, f.evidence, f.severity, f.saving FROM ai_findings f LEFT JOIN servers s ON s.id = f.server_id
-     WHERE f.status='open' AND f.severity <> 'info' ORDER BY CASE f.severity WHEN 'critical' THEN 0 ELSE 1 END, COALESCE(f.saving,0) DESC LIMIT 25`);
-  const facts = rows.map((r, i) => ({ id: `F${i + 1}`, text: `${r.severity.toUpperCase()} ${r.server ?? "Azure"}: ${r.title} — ${r.evidence}`.slice(0, 260) }));
+  // a server that was removed leaves no findings behind
+  run("DELETE FROM ai_findings WHERE server_id <> 0 AND server_id NOT IN (SELECT id FROM servers)");
+  const rows = q<{ id: number; server: string | null; title: string; evidence: string; action: string; severity: string; saving: number | null }>(
+    `SELECT f.id, s.name AS server, f.title, f.evidence, f.action, f.severity, f.saving FROM ai_findings f LEFT JOIN servers s ON s.id = f.server_id
+     WHERE f.status='open' AND f.severity <> 'info' AND ${LIVE} ORDER BY CASE f.severity WHEN 'critical' THEN 0 ELSE 1 END, COALESCE(f.saving,0) DESC LIMIT 15`);
+  const facts = rows.map((r, i) => ({ id: `F${i + 1}`, text: `${r.severity.toUpperCase()} ${r.server ?? "Azure"}: ${r.title} — ${r.evidence.slice(0, 160)}. Fix: ${r.action.split("\n")[0].slice(0, 200)}` }));
   if (!facts.length) { run("DELETE FROM ai_notes WHERE server_id=0 AND role='overall'"); return; }
   try {
-    const r = await note(0, "overall", "ALL SERVERS — open findings", facts, []);
+    const kept = choicesText();
+    const r = await note(`ALL SERVERS — open findings${kept.length ? `\nCHOSEN BY THE ADMINS, never suggest these, also not as part of another fix:\n${kept.map((k) => `- ${k}`).join("\n")}` : ""}`, facts);
+    // which finding each [F<n>] is: a line goes from the page once its finding is no longer open
+    if (r === "asked" || r === "same") saveInsightsSettings({ doFirst: Object.fromEntries(rows.map((x, i) => [`F${i + 1}`, x.id])) });
     if (r === "limit") state.limitHit = true;
     if (r === "asked") {
       const where = new Map(rows.map((x, i) => [`F${i + 1}`, x.server ?? "Azure"]));
@@ -657,6 +654,8 @@ export function startInsights(log: (m: string) => void) {
     try { rollupHours(); } catch (e: any) { log(`AI insights history: ${e?.message ?? e}`); }
     const s = aiSettings(), last = insightsSettings().lastRun, now = new Date();
     if (state.running) return;
+    // "Do first" written before it kept which finding each line is about: written again once, so ignored ones leave it
+    if (!insightsSettings().doFirst) { void runOverall().catch((e) => log(`AI insights: ${e?.message ?? e}`)); saveInsightsSettings({ doFirst: {} }); }
     if (now.getUTCHours() >= s.reportHour && !(last && new Date(last).toISOString().slice(0, 10) === now.toISOString().slice(0, 10))) {
       void runInsights().catch((e) => log(`AI insights: ${e?.message ?? e}`));
       return;
@@ -678,10 +677,10 @@ export function startInsights(log: (m: string) => void) {
 export function insightsView() {
   const servers = q<{ id: number; name: string; group_name: string | null; info: any }>(
     "SELECT s.id, s.name, g.name AS group_name, s.info FROM servers s LEFT JOIN server_groups g ON g.id = s.group_id WHERE NOT s.deleting ORDER BY g.sort_order, s.sort_order, s.name");
-  const findings = q<any>(`SELECT id, server_id, role, key, severity, title, evidence, action, saving, detail, status, first_seen, last_seen FROM ai_findings
-    WHERE status <> 'resolved' ORDER BY server_id, CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, COALESCE(saving,0) DESC, id`)
+  const findings = q<any>(`SELECT id, server_id, role, key, severity, title, evidence, action, saving, detail, status, learned, first_seen, last_seen FROM ai_findings f
+    WHERE status <> 'resolved' AND ${LIVE} ORDER BY server_id, CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, COALESCE(saving,0) DESC, id`)
     .map((f) => ({ ...f, detail: parseDetail(f.detail) }));
-  const notes = q<any>("SELECT server_id, role, text, model, created_at FROM ai_notes");
+  const first = one<{ text: string; created_at: number }>("SELECT text, created_at FROM ai_notes WHERE server_id=0 AND role='overall'");
   const scans = q<{ server_id: number; ts: number; ok: number; error: string | null }>("SELECT server_id, ts, ok, error FROM ai_scans WHERE id IN (SELECT max(id) FROM ai_scans GROUP BY server_id)");
   const cfg = q<{ server_id: number; scan: number; azure_vm: string | null }>("SELECT server_id, scan, azure_vm FROM ai_server_config");
   const by = <T extends { server_id: number }>(xs: T[], id: number) => xs.filter((x) => x.server_id === id);
@@ -692,7 +691,7 @@ export function insightsView() {
   return {
     state: { ...state }, lastRun: s.lastRun, currency,
     usage: { month: month(), used: tokensUsed(), limit: s.monthlyTokens },
-    overall: { note: notes.find((n) => n.server_id === 0 && n.role === "overall") ?? null,
+    overall: { note: doFirst(first, new Set(findings.filter((f) => f.status === "open").map((f) => f.id)), s.doFirst),
       critical: findings.filter((f) => f.status === "open" && f.severity === "critical").length, warning: findings.filter((f) => f.status === "open" && f.severity === "warning").length,
       saving: sum(open(findings)) },
     cloud: by(findings, 0),
@@ -701,10 +700,21 @@ export function insightsView() {
       return { id: sv.id, name: sv.name, group: sv.group_name, findings: fs,
         counts: { critical: open(fs).filter((f) => f.severity === "critical").length, warning: open(fs).filter((f) => f.severity === "warning").length },
         saving: sum(open(fs)),
-        notes: Object.fromEntries(by(notes, sv.id).map((n) => [n.role, { text: n.text, model: n.model, created_at: n.created_at }])),
         scan: sc ? { ts: sc.ts, ok: !!sc.ok, error: sc.error } : null, config: { scan: c ? !!c.scan : true, azureVm: c?.azure_vm ?? null } };
     }).sort((a, b) => (b.counts.critical - a.counts.critical) || (b.counts.warning - a.counts.warning)),
   };
+}
+
+/** "Do first" without the lines whose findings were ignored, done or solved since it was written. */
+export function doFirst(n: { text: string; created_at: number } | null | undefined, open: Set<number>, ids: Record<string, number> = {}) {
+  if (!n || !/^- \[/.test(n.text)) return null;
+  const text = n.text.split("\n").filter((l) => {
+    const m = /^- \[([^\]]+)\]/.exec(l);
+    if (!m) return false;
+    const refs = m[1].split(/,\s*/).map((r) => ids[r.trim()]);
+    return refs.some((x) => x == null || open.has(x));   // written before the ids were kept: shown as it is
+  }).join("\n");
+  return text ? { ...n, text } : null;
 }
 
 export function parseDetail(v: unknown): Detail | null {

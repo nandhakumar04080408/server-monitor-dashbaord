@@ -1,6 +1,7 @@
 // AI insights: reports and questions about Azure cost, servers, APIs and alerts, by the local model or Claude.
 // Everyone signed in reads reports and asks the local model; Claude (paid, and the data leaves the network) and the
 // settings are for admins.
+import { setFindingStatus } from "../ai/choices.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { q, one, run } from "../db/index.js";
@@ -8,8 +9,10 @@ import { aiSettings, saveAiSettings, providerStatus, providerReady, generate, lo
 import { enqueue, periodOf } from "../ai/reports.js";
 import { buildSnapshot } from "../ai/snapshot.js";
 import { decisionReport } from "../ai/decisionReport.js";
+import { storageView } from "../ai/storage.js";
 import { ask, scopeInfo } from "../ai/chat.js";
-import { insightsView, runInsights, state as insightsState, saveInsightsSettings, azureCtx, vmOf, ROLES } from "../ai/insights.js";
+import { forget, memories } from "../ai/memory.js";
+import { insightsView, runInsights, state as insightsState, saveInsightsSettings, azureCtx, vmOf } from "../ai/insights.js";
 
 const DAY = 86400000;
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-01-31");
@@ -120,7 +123,7 @@ export async function aiRoutes(app: FastifyInstance) {
     // the local model only for now (Claude is turned off on this dashboard)
     if (b.provider === "claude") return reply.code(400).send({ error: "Claude is turned off: the local model is used" });
     const p = "local" as const;
-    if (!providerReady(p)) return reply.code(409).send({ error: "The local model is not set up: AI_LOCAL_URL is missing in .env." });
+    if (!providerReady(p)) return reply.code(409).send({ error: "The AI model is not connected." });
     if (["daily", "weekly", "monthly"].includes(b.kind) && !isAdmin(req)) return reply.code(403).send({ error: "Only an admin can rewrite a scheduled report" });
     const active = one<{ n: number }>("SELECT count(*) AS n FROM ai_reports WHERE status IN ('queued','running')")!.n;
     if (active >= 10) return reply.code(429).send({ error: "10 analyses are already waiting — try again when they are done" });
@@ -151,32 +154,30 @@ export async function aiRoutes(app: FastifyInstance) {
 
   app.put<{ Params: { id: string } }>("/api/ai/findings/:id", async (req, reply) => {
     const b = z.object({ status: z.enum(["open", "done", "ignored"]) }).parse(req.body);
-    const n = run("UPDATE ai_findings SET status=$2 WHERE id=$1 AND status <> 'resolved'", [Number(req.params.id), b.status]).changes;
-    return n ? { ok: true } : reply.code(404).send({ error: "Finding not found" });
+    const r = setFindingStatus(Number(req.params.id), b.status, String((req as any).user?.username ?? "admin"));
+    return r.ok ? r : reply.code(404).send({ error: "Finding not found" });
   });
 
-  /** What the model was given for a note ("Data sent"). */
-  app.get<{ Params: { serverId: string; role: string } }>("/api/ai/insights/data/:serverId/:role", async (req, reply) => {
-    if (![...ROLES, "overall"].includes(req.params.role)) return reply.code(404).send({ error: "Unknown area" });
-    const r = one<{ facts: string }>("SELECT facts FROM ai_notes WHERE server_id=$1 AND role=$2", [Number(req.params.serverId), req.params.role]);
-    return r ? { text: r.facts } : reply.code(404).send({ error: "Nothing sent yet" });
-  });
+  /** The largest files and folders of a server and what grew over the week (Capacity); null before the first scan. */
+  app.get<{ Params: { serverId: string } }>("/api/ai/insights/storage/:serverId", async (req) => ({ storage: storageView(Number(req.params.serverId)) }));
 
   /** A server's insight settings: daily scan on / off, its Azure VM (for its cost). */
   app.get<{ Params: { serverId: string } }>("/api/ai/insights/config/:serverId", { preHandler: app.adminOnly }, async (req) => {
     const id = Number(req.params.serverId);
-    const c = one<{ scan: number; azure_vm: string | null }>("SELECT scan, azure_vm FROM ai_server_config WHERE server_id=$1", [id]);
+    const c = one<{ scan: number; azure_vm: string | null; hosting: string }>("SELECT scan, azure_vm, hosting FROM ai_server_config WHERE server_id=$1", [id]);
     const az = azureCtx();
-    return { scan: c ? !!c.scan : true, azureVm: c?.azure_vm ?? null, matched: c?.azure_vm ? null : vmOf(id, az),
+    return { scan: c ? !!c.scan : true, azureVm: c?.azure_vm ?? null, hosting: c?.hosting ?? "auto", matched: c?.azure_vm ? null : vmOf(id, az),
       vms: az.vms.map((v) => ({ id: v, name: v.split("/").pop(), rg: v.split("/")[4] ?? "" })).sort((a, b) => a.name!.localeCompare(b.name!)) };
   });
 
   app.put<{ Params: { serverId: string } }>("/api/ai/insights/config/:serverId", { preHandler: app.adminOnly }, async (req, reply) => {
     const id = Number(req.params.serverId);
     if (!one("SELECT 1 AS x FROM servers WHERE id=$1", [id])) return reply.code(404).send({ error: "Server not found" });
-    const b = z.object({ scan: z.boolean(), azureVm: z.string().trim().max(400).regex(/^(\/subscriptions\/[^\s]+)?$/i, "Pick a VM from the list").nullable() }).parse(req.body);
-    run(`INSERT INTO ai_server_config(server_id, scan, azure_vm) VALUES ($1,$2,$3)
-      ON CONFLICT(server_id) DO UPDATE SET scan=excluded.scan, azure_vm=excluded.azure_vm, updated_at=unixepoch()`, [id, b.scan ? 1 : 0, b.azureVm ? b.azureVm.toLowerCase() : null]);
+    const b = z.object({ scan: z.boolean(), azureVm: z.string().trim().max(400).regex(/^(\/subscriptions\/[^\s]+)?$/i, "Pick a VM from the list").nullable(),
+      hosting: z.enum(["auto", "azure", "onprem", "cloud"]).default("auto") }).parse(req.body);
+    const vm = b.hosting === "onprem" || b.hosting === "cloud" ? null : b.azureVm ? b.azureVm.toLowerCase() : null;
+    run(`INSERT INTO ai_server_config(server_id, scan, azure_vm, hosting) VALUES ($1,$2,$3,$4)
+      ON CONFLICT(server_id) DO UPDATE SET scan=excluded.scan, azure_vm=excluded.azure_vm, hosting=excluded.hosting, updated_at=unixepoch()`, [id, b.scan ? 1 : 0, vm, b.hosting]);
     return { ok: true };
   });
 
@@ -190,7 +191,7 @@ export async function aiRoutes(app: FastifyInstance) {
   app.get<{ Querystring: { kind?: string; id?: string } }>("/api/ai/chat/scope", async (req) => {
     const kind = scopeKind.catch("global").parse(req.query.kind);
     const id = Number(req.query.id) || undefined;
-    return { ...scopeInfo({ kind, id }), live: isAdmin(req) && ["server", "process"].includes(kind) };
+    return { ...scopeInfo({ kind, id }), live: isAdmin(req) && kind !== "azure", memories: memories({ kind, id }).map((m) => ({ id: m.id, text: m.text, by: m.by_user, at: m.at_s * 1000 })) };
   });
 
   app.post("/api/ai/chat", async (req, reply) => {
@@ -201,6 +202,8 @@ export async function aiRoutes(app: FastifyInstance) {
     }).parse(req.body);
     const user = String((req as any).user?.username ?? (req as any).user?.id ?? req.ip);
     if (!allowAsk(user)) return reply.code(429).send({ error: "Too many questions — wait a few minutes" });
-    return ask(b.scope, b.question, b.history, isAdmin(req));
+    return ask(b.scope, b.question, b.history, isAdmin(req), user);
   });
+  app.delete<{ Params: { id: string } }>("/api/ai/memory/:id", { preHandler: app.adminOnly }, async (req, reply) =>
+    forget(Number(req.params.id)) ? { ok: true } : reply.code(404).send({ error: "Not found" }));
 }

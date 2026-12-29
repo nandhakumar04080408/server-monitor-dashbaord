@@ -1,6 +1,6 @@
 import { q, one, run } from "../db/index.js";
 import { shQuote } from "../ssh/transport.js";
-import { parseApacheProxyRoutes, hostOf, isLoopback } from "./proxy.js";
+import { parseApacheProxyRoutes, apacheLogDomains, hostOf, isLoopback, PROXY_GREP } from "./proxy.js";
 import { tailers, parseAccessLine } from "./tailer.js";
 
 type ExecFn = (cmd: string, timeoutMs?: number) => Promise<{ stdout: string; stderr: string; code: number | null }>;
@@ -41,7 +41,7 @@ export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = 
     "printf '@@LISTEN\\n'; if command -v ss >/dev/null 2>&1; then ss -ltnpH 2>&1; else echo '@@NO_SS'; fi",
     "printf '\\n@@PROCS\\n'; ps -eo pid=,ppid= 2>/dev/null",
     "printf '\\n@@NAMES\\n'; hostname 2>/dev/null; hostname -f 2>/dev/null; hostname -I 2>/dev/null | tr ' ' '\\n'",
-    "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|CustomLog[[:space:]]|ErrorLog[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true",
+    `printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|Server(Name|Alias)[[:space:]]|CustomLog[[:space:]]|ErrorLog[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]])|${PROXY_GREP})' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true`,
     "printf '\\n@@DEFAULT_LOGS\\n'; ls -1t /var/log/apache2/*access*.log /var/log/httpd/*access* 2>/dev/null | head -n 5 || true",
   ].join("; ");
 
@@ -53,6 +53,16 @@ export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = 
     if (marker) { section = marker[1]; sections.set(section, []); continue; }
     if (section) sections.get(section)!.push(line);
   }
+  // the sites that write to each access log this server's logs are read from (the Rate limits page names them by it)
+  // (again after new APIs started their tails below: a log read for the first time has its row only then)
+  const domains = apacheLogDomains(sections.get("APACHE") ?? []);
+  const saveDomains = () => {
+    for (const l of q<{ id: number; path: string; domains: string }>("SELECT id, path, domains FROM log_sources WHERE server_id=$1", [serverId])) {
+      const v = domains.has(l.path) ? JSON.stringify(domains.get(l.path)) : "";
+      if (v !== l.domains) run("UPDATE log_sources SET domains=$1 WHERE id=$2", [v, l.id]);
+    }
+  };
+  saveDomains();
   if (sections.has("NO_SS")) return 0;
 
   const ppid = new Map<number, number>();
@@ -162,6 +172,12 @@ export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = 
 
   const createdIds: number[] = [];
   let updated = false;
+  // an address whose routes go to two processes (e.g. two sites in one log without a vhost field) has no single owner
+  const owners = new Map<string, Set<number>>();
+  for (const c of candidates) {
+    const k = `${c.path_regex}|${logHasVhost.get(c.logPath) ? c.vhost.trim().toLowerCase() : ""}`;
+    (owners.get(k) ?? owners.set(k, new Set()).get(k)!).add(c.procId);
+  }
 
   for (const c of candidates) {
     const apiVhost = logHasVhost.get(c.logPath) ? c.vhost.trim().toLowerCase() : "";
@@ -175,9 +191,12 @@ export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = 
       [serverId, c.path_regex, apiVhost],
     );
     if (existing) {
-      // an API added by hand keeps the process chosen for it; one found here follows the proxy (the backend may have moved)
-      if (existing.process_id == null || (existing.kind === "auto_proxy" && existing.process_id !== c.procId)) {
+      // the port its route forwards to belongs to another process now: the app moved (a tmux pane → PM2, a new name …), and
+      // the API follows it, also one added by hand (its route is the same address). Never when two processes share it.
+      if (existing.process_id !== c.procId && owners.get(`${c.path_regex}|${apiVhost}`)?.size === 1) {
+        const was = existing.process_id == null ? null : one<{ name: string }>("SELECT display_name AS name FROM processes WHERE id=$1", [existing.process_id])?.name;
         run("UPDATE omn_services SET process_id=$1 WHERE id=$2", [c.procId, existing.id]);
+        if (was) console.log(`[auto-proxy] ${c.vhost || "server"} ${c.path}: served by ${c.procName} now (was ${was})`);
         updated = true;
       }
       if (existing.kind === "auto_proxy" && existing.log_files !== logFiles) {
@@ -198,6 +217,7 @@ export async function syncServerProxies(serverId: number, exec: ExecFn, rerun = 
 
   if (createdIds.length || updated) {
     await tailers.reload(createdIds);
+    saveDomains();
   }
   return createdIds.length;
 }

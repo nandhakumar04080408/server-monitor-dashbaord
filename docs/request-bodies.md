@@ -90,12 +90,64 @@ You should see an entry with sections like `--1a2b3c4d-A--`, `-B--`, `-I--` (hol
 
 ## 2. In the dashboard
 
-Open each API whose bodies you want (**API Visualization → edit**). Under **Log files**, add
-`/var/log/apache2/modsec_audit.log` and set its type to **bodies**. The type is chosen for you when the name holds
-`modsec` or `audit`. Then save.
+Nothing to set. The dashboard looks for the audit log at its usual place (`/var/log/apache2/modsec_audit.log`, or
+`/var/log/httpd/modsec_audit.log` on RHEL / Rocky) on every server it monitors, when it starts and every 10 minutes.
+Where it is found, it is read for the whole server: each body goes to the API whose virtual host and URL filter match
+the request, as access-log lines do, and replies to attacks (section 3) go to the Web attacks page.
 
-APIs on the same server share one reader of the file. Each body goes to the API whose virtual host and URL filter match
-the request, as access-log lines do.
+Only if your audit log is somewhere else: open an API on that server (**API Visualization → edit**), add the file under
+**Log files** with the type **bodies**, and save.
+
+## 3. Replies to attacks (optional)
+
+Apache's access log has only the status and the size of an answer. To see **what an attack request got back** when it
+was answered 2xx (for example, whether `/.env` really served your secrets), let ModSecurity keep those replies too.
+Only requests that look like attacks have their reply read; no other response is ever buffered, so normal traffic
+costs nothing extra.
+
+Put them in a file of their own, `/etc/modsecurity/zz-server-monitor.conf` (Apache reads every `.conf` there; to undo,
+delete the file and reload). They use the same patterns as the dashboard's Web attacks page, so every attack it lists that
+was answered 2xx has its reply kept:
+
+```apache
+# --- server-monitor: keep the reply when an attack request gets a 2xx ---
+# The same patterns as the dashboard's Web attacks page. The URL is decoded twice (attackers encode once or twice).
+# Only these requests have their reply read; no other response is ever buffered.
+SecResponseBodyMimeType text/plain text/html text/xml application/json application/xml application/octet-stream
+SecResponseBodyLimit 65536
+SecResponseBodyLimitAction ProcessPartial
+
+# path tricks: ../, /etc/passwd, win.ini …
+SecRule REQUEST_URI "@rx (?:\.\.[/\x5c]|[/\x5c]\.\.(?:[/\x5c?]|$)|/etc/(?:passwd|shadow|hosts)|/proc/self/|win\.ini|boot\.ini|c:[/\x5c]windows)" \
+    "id:1000010,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:urlDecodeUni,t:lowercase,ctl:responseBodyAccess=On,setvar:tx.sm_attack=1"
+SecRule REQUEST_URI "@rx %(?:c0%af|c1%9c|e0%80%af)" \
+    "id:1000012,phase:1,pass,nolog,t:none,t:lowercase,ctl:responseBodyAccess=On,setvar:tx.sm_attack=1"
+# code injection in the URL
+SecRule REQUEST_URI "@rx (?:<script|javascript:|on(?:error|load)\s*=|union(?:\s|/\*.*?\*/)+(?:all\s+)?select|information_schema|sleep\(\s*\d|benchmark\(|waitfor\s+delay|'\s*or\s*'?1'?\s*=\s*'?1|\bor\s+1\s*=\s*1\b|\$\{jndi:|\$\{(?:\$|::|lower:|env:)|base64_decode|\beval\(|\bsystem\(|passthru|shell_exec|cmd\.exe|/bin/(?:ba)?sh|powershell|\b(?:wget|curl)\s+https?:|;\s*(?:wget|curl|cat|id|uname|whoami)\b|\|\s*(?:sh|bash)\b|allow_url_include|auto_prepend_file|php://(?:input|filter)|data://text|expect://|system\.environment|response\.write|__proto__|constructor\[|xp_cmdshell|\{\{\s*\d+\s*\*\s*\d+\s*\}\})" \
+    "id:1000013,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:urlDecodeUni,t:lowercase,ctl:responseBodyAccess=On,setvar:tx.sm_attack=1"
+# secret files: .env, .git, keys, backups, dumps …
+SecRule REQUEST_FILENAME "@rx (?:/\.(?:env|git|github|svn|hg|bzr|aws|ssh|htaccess|htpasswd|ds_store|dockerenv|docker|kube|npmrc|pypirc|netrc|vscode|idea|bash_history|ftpconfig|circleci|terraform|azure|s3cfg|boto|travis\.yml|gitlab-ci\.yml)(?:[/.~_-]|$)|\.env(?:\.[\w-]+)*~?$|/(?:jenkinsfile|kubesec\.ya?ml|parameters\.ya?ml|master\.key|laravel\.log|debug\.log|error_log)$|/namespaces/[^/]+/(?:secrets|configmaps)|/kube-system/secrets|/(?:wp-config\.(?:php\.)?(?:bak|old|orig|save|swp|txt|tmp)|web\.config|appsettings(?:\.[\w-]+)?\.json|docker-compose\.ya?ml|credentials(?:\.json)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|sftp-config\.json)$|\.(?:sql|sqlite3?|db|mdb|bak|old|orig|swp|backup|dump|pem|p12|pfx|kdbx)$|/(?:backup|backups|www|site|website|db|database|dump|html|public_html|wwwroot|web|old|archive|htdocs|sql|data)\.(?:zip|tar|tgz|tar\.gz|rar|7z|gz|bz2)$)" \
+    "id:1000014,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:urlDecodeUni,t:lowercase,ctl:responseBodyAccess=On,setvar:tx.sm_attack=1"
+# admin / login pages scanners look for
+SecRule REQUEST_FILENAME "@rx (?:/wp-(?:admin|login)|/xmlrpc\.php|phpmyadmin|/pma/|/myadmin/|/adminer(?:\.php)?$|phpunit|/cgi-bin/|/server-(?:status|info)$|/actuator(?:/|$)|/boaform|/hnap1|phpinfo|/_profiler|/telescope(?:/|$)|/solr/admin|/manager/html|/jmx-console|/druid/index|/owa/auth|/ecp/|/autodiscover/autodiscover\.xml|/remote/login|/geoserver/web|/setup\.cgi|/eval-stdin|/goform/|/\+cscoe\+|/global-protect|/dana-na/)" \
+    "id:1000015,phase:1,pass,nolog,t:none,t:urlDecodeUni,t:urlDecodeUni,t:lowercase,ctl:responseBodyAccess=On,setvar:tx.sm_attack=1"
+
+# answered 2xx: keep the whole exchange, reply included
+SecRule TX:sm_attack "@eq 1" "id:1000011,phase:3,pass,nolog,chain"
+    SecRule RESPONSE_STATUS "@rx ^2" "ctl:auditEngine=On,ctl:auditLogParts=+E"
+```
+
+Check and reload as above. Then ask a page for something that looks like an attack and that it answers 200, and look
+for an entry with an `-E--` part holding the page:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' 'https://site.example.com/?file=../check'
+sudo tail -n 60 /var/log/apache2/modsec_audit.log
+```
+
+Replies then show on the **Attacks** page: click an attack answered 200. Each reply is masked before it is stored: every value of
+`KEY=value` / `key: value` lines, private keys, passwords in URLs and the usual sensitive fields become `***`, so you
+see *which* secrets were exposed, never the secrets. At most 8 KB and 30 replies per server per minute are kept.
 
 ## Notes
 

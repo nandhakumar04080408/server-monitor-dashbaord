@@ -9,6 +9,7 @@ import { Segmented, Spinner, Empty, ProcStatus } from "../components/ui";
 import { TimeChart, seriesColor } from "../components/Chart";
 import { RuleForm, ServiceForm } from "../components/forms";
 import { Pager } from "../components/Pager";
+import { AiTop } from "../components/AiTop";
 import { ClientsTable } from "../components/clients";
 import { LogSearch, LogTypeBadge } from "../components/LogSearch";
 import { IntervalModal, RequestsModal, RequestsTable, type Summary } from "../components/drill";
@@ -140,6 +141,7 @@ export default function ServiceDetail() {
         )}
       </div>
 
+      <AiTop serviceId={id} />
       {refreshErr && <div className="text-sm text-crit">{refreshErr}</div>}
       {stats.collecting && (
         <div className="text-xs rounded-lg bg-accent/10 text-accent px-3 py-2 inline-flex items-center gap-2"><Loader2 size={13} className="animate-spin" />

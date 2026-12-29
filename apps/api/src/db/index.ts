@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import bcrypt from "bcryptjs";
 import { config } from "../config.js";
-import { normalizeEndpoint, emptyHist, mergeHist, histPercentile } from "../omn/endpoint.js";
+import { normalizeEndpoint, emptyHist, mergeHist, histPercentile, endpointGroup } from "../omn/endpoint.js";
 
 mkdirSync(dirname(config.dbPath), { recursive: true });
 export const db = new Database(config.dbPath);
@@ -24,6 +24,8 @@ if ((db.pragma("page_count", { simple: true }) as number) <= 1) db.pragma("auto_
 export const nowS = () => Math.floor(Date.now() / 1000);
 // usable from SQL (migrations, queries): normalize_ep('/v1/users/12?x') → '/v1/users/:id'
 db.function("normalize_ep", { deterministic: true }, (p: unknown) => normalizeEndpoint(String(p ?? "/")));
+// the path group of a path, as the web server traffic counts it: ep_group('/neapi/v1/x?y') → '/neapi/v1/'
+db.function("ep_group", { deterministic: true }, (p: unknown) => endpointGroup(String(p ?? "/")));
 // response-time histograms (JSON arrays) of one minute added together: hist_add('[1,2]', '[0,1]') → '[1,3]' (NULL = none)
 db.function("hist_add", { deterministic: true }, (a: unknown, b: unknown) => {
   if (a == null && b == null) return null;
@@ -41,7 +43,7 @@ db.function("hist_p95", { deterministic: true }, (h: unknown, max: unknown) => {
 });
 
 // --- Row mapping: SQLite stores booleans as 0/1, JSON as TEXT, times as unix seconds ---
-const BOOL = new Set(["monitored", "enabled", "monitor_pm2", "monitor_tmux", "monitor_systemd", "notify_push", "has_secret", "has_sudo_password", "has_capture", "show_network", "systemd_show_all", "hidden", "is_system", "is_primary", "last_admin", "sampled"]);
+const BOOL = new Set(["monitored", "enabled", "monitor_pm2", "monitor_tmux", "monitor_systemd", "notify_push", "has_secret", "has_sudo_password", "has_capture", "show_network", "systemd_show_all", "hidden", "paused", "is_system", "is_primary", "last_admin", "sampled"]);
 const JSON_COLS = new Set(["state", "info", "snapshot", "json", "apis", "log_files", "launch"]);
 const TIME = new Set(["created_at", "updated_at", "resolved_at", "last_seen", "first_seen", "last_success", "ts", "t", "bucket", "last_bucket"]);
 
@@ -115,7 +117,8 @@ function seed() {
   if (!one("SELECT id FROM users LIMIT 1")) {
     run("INSERT INTO users(username, password_hash, role, is_primary) VALUES ($1,$2,'admin',1)", [config.adminUser, bcrypt.hashSync(config.adminPassword, 10)]);
   }
-  if (!one("SELECT id FROM alert_rules LIMIT 1")) {
+  // (the attack and threat rules come with migrations 031 and 033, also on a new install)
+  if (!one("SELECT id FROM alert_rules WHERE metric NOT IN ('attack_ok', 'attack_min', 'threat') LIMIT 1")) {
     const rules: [string, string, string, number, number, string][] = [
       ["CPU is very busy", "cpu", ">=", 90, 120, "warning"],
       ["Memory almost full", "ram", ">=", 90, 120, "warning"],
@@ -155,9 +158,15 @@ export function retention(days: number, rawHours = config.rawRetentionHours) {
     api_status_counts: run("DELETE FROM api_status_counts WHERE service_id IN (SELECT id FROM omn_services) AND bucket < $1", [cutoff]).changes,
     api_endpoint_stats: run("DELETE FROM api_endpoint_stats WHERE service_id IN (SELECT id FROM omn_services) AND bucket < $1", [cutoff]).changes,
     access_log_stats: run("DELETE FROM access_log_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
+    rate_stats: run("DELETE FROM rate_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
+    rate_ips: run("DELETE FROM rate_ips WHERE log_id IN (SELECT id FROM log_sources) AND hour < $1", [cutoff]).changes,
+    rate_probes: run("DELETE FROM rate_probes WHERE log_id IN (SELECT id FROM log_sources) AND hour < $1", [cutoff]).changes,
+    attack_hits: run("DELETE FROM attack_hits WHERE hour < $1", [cutoff]).changes,
+    attack_responses: run("DELETE FROM attack_responses WHERE ts < $1", [cutoff]).changes,
     api_payloads: run("DELETE FROM api_payloads WHERE service_id IN (SELECT id FROM omn_services) AND ts < $1", [cutoff]).changes,
     access_failures: run("DELETE FROM access_failures WHERE log_id IN (SELECT id FROM log_sources) AND ts < $1", [cutoff]).changes,
     access_group_stats: run("DELETE FROM access_group_stats WHERE log_id IN (SELECT id FROM log_sources) AND bucket < $1", [cutoff]).changes,
+    access_group_ips: run("DELETE FROM access_group_ips WHERE hour < $1", [cutoff]).changes,
     client_stats: run("DELETE FROM client_stats WHERE hour < $1", [cutoff]).changes,
     // launch history: older entries go, the latest one of each process always stays
     process_launches: run(`DELETE FROM process_launches WHERE ts < $1

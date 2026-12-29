@@ -1,3 +1,4 @@
+import { pauseForAlerts } from "../monitor/pause.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
@@ -5,7 +6,7 @@ import { q, one, run, nowS, dbStats } from "../db/index.js";
 import { purgeInBackground } from "../db/purge.js";
 import { encrypt } from "../crypto.js";
 import { tailers, logFilesOf, maskSecrets, apiMatcher, parseAccessLine } from "../omn/tailer.js";
-import { payloadSql, parsePayload, bodyCaptureIds } from "../omn/payloads.js";
+import { payloadSql, parsePayload, payloadOf, bodyCaptureIds } from "../omn/payloads.js";
 import { loadRules, ACTIVE, SHOWN } from "../alerts/engine.js";
 import { config } from "../config.js";
 import { sendPush, getServiceAccount } from "../notify/fcm.js";
@@ -16,6 +17,8 @@ import { windowOf, fillSeries, barBin, lineBin } from "./range.js";
 import { windowSummary, statusCodes, endpointTable, statusCond, endpointId } from "../omn/analytics.js";
 import { emptyHist, mergeHist, histPercentile, methodCode, methodSql } from "../omn/endpoint.js";
 import { shQuote } from "../ssh/transport.js";
+import { isIp, remember } from "../sec/store.js";
+import { isCloudflare, isInternal } from "../omn/rate.js";
 export { normalizeEndpoint } from "../omn/endpoint.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
@@ -35,8 +38,9 @@ const svcBody = z.object({
   // the API's own endpoints only: "/api/v1/" means "paths starting with /api/v1/"; a filter matching every request is refused
   path_regex: z.string().trim().min(1, "Enter the API's endpoint prefix, e.g. /api/v1/").max(500)
     .transform((s) => (/^\/[\w\-./:~%]*$/.test(s) ? `^${s}` : s))
-    .refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, "Invalid regular expression")
-    .refine((s) => !CATCH_ALL.has(s.replace(/\s+/g, "")), "This matches every request of the log, not one API — enter the API's endpoint prefix, e.g. /api/v1/"),
+    .refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, "Invalid regular expression"),
+  // chosen from the reverse proxy: the whole site is this one app ("ProxyPass / …")
+  whole_site: z.boolean().optional().default(false),
   exclude_regex: z.string().max(500).optional().default("").refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, "Invalid regular expression"),
   vhost: z.string().max(300).optional().default(""),
   empty_200_bytes: z.number().int().min(0).default(0),
@@ -45,7 +49,9 @@ const svcBody = z.object({
   sort_order: z.number().int().default(0),
   // how often the dashboard fetches this API's data (the log itself is read continuously)
   refresh_sec: z.number().int().min(5, "At least 5 seconds").max(3600, "At most 1 hour").default(15),
-}).transform((b) => {
+}).refine((b) => b.whole_site || !!b.vhost.trim() || !CATCH_ALL.has(b.path_regex.replace(/\s+/g, "")),
+  "This matches every request of the log, not one API — enter the API's endpoint prefix, e.g. /api/v1/")
+.transform((b) => {
   const files = (b.log_files?.length ? b.log_files : b.log_path ? [{ path: b.log_path, type: "access" as const }] : [])
     .filter((f, i, a) => a.findIndex((x) => x.path === f.path) === i);
   return { ...b, log_files: files, log_path: files.find((f) => f.type === "access")?.path ?? "" };
@@ -59,7 +65,8 @@ const productBody = z.object({
 });
 
 // ---------------- alert rules ----------------
-const EVENT_METRICS = ["server_offline", "process_stopped", "process_failed", "process_restarted"];
+const EVENT_METRICS = ["server_offline", "process_stopped", "process_failed", "process_restarted", "attack_ok", "threat"];
+const ATTACK_METRICS = ["attack_ok", "attack_min", "threat"];
 const PERCENT_METRICS = ["cpu", "ram", "disk", "error_rate", "process_cpu"];
 const PROCESS_METRICS = ["process_stopped", "process_failed", "process_restarted", "process_cpu", "process_mem"];
 const API_METRICS = ["failed_requests", "error_rate", "latency_p95", "latency_avg", "err_5xx", "requests_low"];
@@ -70,7 +77,7 @@ const ruleBody = z.object({
   scope_id: z.number().int().nullable().optional(),
   endpoint: z.string().max(200).optional().default(""),
   metric: z.enum(["cpu", "ram", "disk", "load1", "server_offline", "process_stopped", "process_failed", "process_restarted", "process_cpu", "process_mem",
-    "failed_requests", "error_rate", "latency_p95", "latency_avg", "err_5xx", "requests_low"]),
+    "failed_requests", "error_rate", "latency_p95", "latency_avg", "err_5xx", "requests_low", "attack_ok", "attack_min", "threat"]),
   operator: z.enum([">=", ">", "<=", "<", "=="]).default(">="),
   threshold: z.number().finite().default(0),
   duration_sec: z.number().int().min(0).max(86400).default(0),
@@ -87,6 +94,7 @@ const ruleBody = z.object({
     if (b.scope_type === "process" && !PROCESS_METRICS.includes(b.metric)) bad("A single process can only have process rules (stopped, crashed, restarted, CPU, memory)", "metric");
     if (b.scope_type === "service" && !API_METRICS.includes(b.metric)) bad("An API can only have request rules", "metric");
     if (API_METRICS.includes(b.metric) && b.scope_type === "group") bad("API rules apply to all APIs, the APIs of one server, or one API", "scope_type");
+    if (ATTACK_METRICS.includes(b.metric) && !["global", "group", "server"].includes(b.scope_type)) bad("Attack rules apply to everything, a server group or one server", "scope_type");
     if (b.endpoint && b.scope_type !== "service") bad("An endpoint can only be chosen for one API", "endpoint");
     if (b.endpoint && b.metric === "latency_p95") bad("Per-endpoint rules use the average response time — choose 'Average response time'", "metric");
     if (b.metric === "requests_low" && !b.operator.startsWith("<") && b.operator !== "==") bad("'Too few requests' needs < or <=", "operator");
@@ -100,22 +108,22 @@ function scopeExists(scope: string, id: number | null | undefined): boolean {
 
 /** Request rows of an API as a page (server-side pagination). */
 function requestPage(svcId: number, emptyBytes: number, w: { from: number; to: number }, f: { status?: string; endpoint?: string; method?: string; q?: string }, page: number, pageSize: number) {
-  const cond = statusCond(f.status, emptyBytes).replace(/\b(status|bytes)\b/g, "r.$1");
+  const cond = statusCond(f.status, emptyBytes).replace(/\b(status|bytes|retried)\b/g, "r.$1");
   const args: unknown[] = [svcId, w.from, w.to];
   let extra = "";
   if (f.endpoint) { args.push(endpointId(svcId, f.endpoint) ?? -1); extra += ` AND r.ep_id = $${args.length}`; }
   if (f.method) { args.push(methodCode(f.method)); extra += ` AND r.method = $${args.length}`; }
   if (f.q) { args.push(`%${f.q}%`); extra += ` AND COALESCE(r.path, e.endpoint) LIKE $${args.length}`; }
-  const from = "FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id WHERE r.service_id=$1 AND r.ts >= $2 AND r.ts < $3";
+  const from = "FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id WHERE r.service_id=$1 AND r.ts >= $2 AND r.ts < $3 AND NOT r.retried";
   const total = one<{ n: number }>(`SELECT count(*) AS n ${from} ${cond} ${extra}`, args)?.n ?? 0;
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const p = Math.min(pages, Math.max(1, page));
   args.push(pageSize, (p - 1) * pageSize);
   const eb = emptyBytes | 0;
   const capture = bodyCaptureIds([svcId]).has(svcId);
-  const rows = q(`SELECT r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint, r.client_ip, r.vhost, r.duration_ms, r.bytes,
+  const rows = q(`SELECT r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint, r.client_ip, r.vhost, r.duration_ms, r.bytes, r.retried,
       ${capture ? payloadSql() : "NULL"} AS payload,
-      CASE WHEN r.status >= 500 THEN '5xx' WHEN r.status >= 400 THEN '4xx' WHEN r.status = 200 AND ${eb} > 0 AND r.bytes < ${eb} THEN 'empty_200' ELSE 'ok' END AS reason
+      CASE WHEN r.status >= 500 THEN '5xx' WHEN r.status >= 400 AND NOT r.retried THEN '4xx' WHEN r.status = 200 AND ${eb} > 0 AND r.bytes < ${eb} THEN 'empty_200' ELSE 'ok' END AS reason
     ${from} ${cond} ${extra}
     ORDER BY r.ts DESC, r.seq DESC LIMIT $${args.length - 1} OFFSET $${args.length}`, args)
     .map((r: any) => ({ ...r, payload: parsePayload(r.payload), body_capture: capture }));
@@ -156,7 +164,7 @@ export async function findLogLine(agent: Agentish, files: string[], r: { ts: num
   // with a filter, read a wider window so 5 / 10 of the API's own lines are around the match
   const before = keep ? 400 : 5, after = keep ? 800 : 10;
   const a = Math.max(1, found.n - before), b = found.n + after;
-  const ctx = await agent.exec(`sed -n -e ${shQuote(`${a},${b}{=;p}`)} -e ${shQuote(`${b}q`)} -- ${shQuote(found.f)} | cut -c1-3000`, 20000);
+  const ctx = await agent.exec(`sed -n -e ${shQuote(`${a},${b}{=;p}`)} -e ${shQuote(`${b}q`)} -- ${shQuote(found.f)} | cut -c1-12000`, 20000);
   const out = ctx.stdout.split("\n"), all: { n: number; text: string; match: boolean }[] = [];
   for (let i = 0; i + 1 < out.length; i += 2) if (/^\d+$/.test(out[i])) all.push({ n: Number(out[i]), text: maskSecrets(out[i + 1]), match: Number(out[i]) === found.n });
   const shown = keep ? all.filter((l) => l.match || keep(l.text)) : all;
@@ -165,16 +173,23 @@ export async function findLogLine(agent: Agentish, files: string[], r: { ts: num
   return { file: found.f, found: true, line: found.n, candidates: count, lines, filtered: !!keep };
 }
 
+/** The visitor's address: what the proxy in front of the dashboard wrote last (its own and Cloudflare's addresses skipped). */
+function clientIp(req: { ip: string; headers: Record<string, unknown> }): string {
+  const via = String(req.headers["x-forwarded-for"] ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+  return [...via, req.ip].reverse().map((x) => x.replace(/^::ffff:/i, "")).find((x) => isIp(x) && !isInternal(x) && !isCloudflare(x)) ?? "";
+}
+
 export async function miscRoutes(app: FastifyInstance) {
   // ---------------- auth ----------------
   app.post("/api/auth/login", { config: { public: true } }, async (req, reply) => {
     const b = z.object({ username: z.string(), password: z.string() }).parse(req.body);
     const u = await one<{ id: number; username: string; password_hash: string; role: string }>("SELECT * FROM users WHERE username=$1", [b.username]);
     if (!u || !(await bcrypt.compare(b.password, u.password_hash))) return reply.code(401).send({ error: "Wrong username or password" });
+    remember(0, clientIp(req), u.username);   // never blocked by the security watch
     const token = app.jwt.sign({ sub: u.id, username: u.username, role: u.role }, { expiresIn: "7d" });
     return { token, user: { username: u.username, role: u.role } };
   });
-  app.get("/api/auth/me", async (req) => req.user);
+  app.get("/api/auth/me", async (req) => { remember(0, clientIp(req), (req.user as any).username); return req.user; });
   app.post("/api/auth/password", async (req, reply) => {
     const b = z.object({ current: z.string(), next: z.string().min(8) }).parse(req.body);
     const u = await one<{ id: number; password_hash: string }>("SELECT * FROM users WHERE id=$1", [(req.user as any).sub]);
@@ -520,7 +535,7 @@ export async function miscRoutes(app: FastifyInstance) {
     const id = Number(req.params.id), svc = svcOf(id);
     const tsS = Math.floor(Number(req.query.ts) / 1000);
     const r = one<any>(`SELECT r.ts, r.seq, r.status, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint, r.client_ip, r.vhost,
-        r.duration_ms, r.bytes, r.tzo, l.path AS log_file
+        r.duration_ms, r.bytes, r.tzo, r.retried, l.path AS log_file
       FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id LEFT JOIN log_sources l ON l.id = r.log_id
       WHERE r.service_id=$1 AND r.ts=$2 AND r.seq=$3`, [id, tsS, Number(req.query.seq)]);
     if (!svc || !r) return reply.code(404).send({ error: "Request not found (it may be older than the retention period)" });
@@ -529,7 +544,7 @@ export async function miscRoutes(app: FastifyInstance) {
     const files = r.log_file ? [r.log_file as string] : logFilesOf(svc).filter((f) => f.type === "access").map((f) => f.path);
     const match = apiMatcher(svc);
     const found = await findLogLine(agent, files, r, (l) => { const a = parseAccessLine(l); return !!a && match(a.path, a.vhost); });
-    return { request: r, ...found };
+    return { request: { ...r, ...payloadOf([id], { ...r, ts: tsS }) }, ...found };
   });
 
   // ---------------- alerts ----------------
@@ -563,20 +578,23 @@ export async function miscRoutes(app: FastifyInstance) {
     one(`SELECT a.*, COALESCE(a.process_id, o.process_id) AS process_id, s.name AS server_name, p.display_name AS process_name, p.kind AS process_kind, p.server_id AS process_server_id, o.name AS service_name, r.name AS rule_name, r.description AS rule_description
          FROM alerts a LEFT JOIN servers s ON s.id=a.server_id LEFT JOIN omn_services o ON o.id=a.service_id LEFT JOIN processes p ON p.id=COALESCE(a.process_id, o.process_id)
          LEFT JOIN alert_rules r ON r.id=a.rule_id WHERE a.id=$1`, [Number(req.params.id)]));
-  const transition = (sql: string) => async (req: any) => {
-    const r = await one(sql, [Number(req.params.id), (req.user as any).username]);
+  const transition = (sql: string, seen = false) => async (req: any) => {
+    const r = await one<any>(sql, [Number(req.params.id), (req.user as any).username]);
     if (r) hub.broadcast("alert:update", r);
+    // a person has seen that the process stopped or went away: it is not monitored while it stays down (monitor/pause.ts)
+    if (r && seen) await pauseForAlerts([r]);
     return r ?? { ok: true };
   };
-  app.post<{ Params: { id: string } }>("/api/alerts/:id/ack", transition("UPDATE alerts SET status='acknowledged', acked_by=$2, updated_at=unixepoch() WHERE id=$1 AND status='open' RETURNING *"));
+  app.post<{ Params: { id: string } }>("/api/alerts/:id/ack", transition("UPDATE alerts SET status='acknowledged', acked_by=$2, updated_at=unixepoch() WHERE id=$1 AND status='open' RETURNING *", true));
   app.post<{ Params: { id: string } }>("/api/alerts/:id/resolve", transition(`UPDATE alerts SET status='resolved', resolved_at=unixepoch(), acked_by=COALESCE(acked_by,$2), updated_at=unixepoch()
     WHERE id=$1 AND status IN ${ACTIVE} RETURNING *`));
   // dismissed = "not a real problem": leaves every active count, stays in the history
   app.post<{ Params: { id: string } }>("/api/alerts/:id/dismiss", transition(`UPDATE alerts SET status='dismissed', resolved_at=unixepoch(), acked_by=COALESCE(acked_by,$2), updated_at=unixepoch()
-    WHERE id=$1 AND status IN ${ACTIVE} RETURNING *`));
+    WHERE id=$1 AND status IN ${ACTIVE} RETURNING *`, true));
   app.post("/api/alerts/ack-all", async (req) => {
-    const rows = await q("UPDATE alerts SET status='acknowledged', acked_by=$1, updated_at=unixepoch() WHERE status='open' RETURNING *", [(req.user as any).username]);
+    const rows = await q<any>("UPDATE alerts SET status='acknowledged', acked_by=$1, updated_at=unixepoch() WHERE status='open' RETURNING *", [(req.user as any).username]);
     for (const r of rows) hub.broadcast("alert:update", r);
+    await pauseForAlerts(rows);
     return { updated: rows.length };
   });
 

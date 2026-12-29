@@ -16,12 +16,15 @@ import { maskSecrets } from "../omn/tailer.js";
 import { parseSize, candidates, vmPrice, diskPrice, monthly, resInfo, diskTierAs, type VmInfo, type DiskInfo } from "../cloud/prices.js";
 import type { ScanData } from "./scan.js";
 import { sizingHistory, resizedAt, SIZING_MIN_DAYS, type History } from "./history.js";
+import type { Item } from "./storage.js";
 import type { Finding, Role } from "./insights.js";
 
 export type Level = "low" | "medium" | "high";
 export interface Option { option: string; monthly?: number | null; change?: number | null; effort: Level; risk: Level; note?: string; pick?: boolean }
 export interface HourRow { h: number; cpu: number; ram: number; users: number | null; req: number | null }
-export interface Detail { why?: string[]; options?: Option[]; steps?: string[]; verify?: string; hours?: HourRow[]; target?: string }
+export interface Detail { why?: string[]; options?: Option[]; steps?: string[]; verify?: string; hours?: HourRow[]; target?: string;
+  /** everything the finding is about (files, folders, processes), largest first */
+  items?: Item[] }
 type Find = (f: Omit<Finding, "facts"> & { facts?: string[]; detail?: Detail }) => void;
 
 const DAY = 86400;
@@ -32,8 +35,31 @@ const span = (hs: number[]) => (hs.length === 1 ? `${hh(hs[0])}–${hh(hs[0] + 1
 const pctile = (xs: number[], p: number) => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(s.length * p))]; };
 export const fmtMoney = (v: number | null | undefined, cur: string) => (v == null ? "—" : `${Math.round(v).toLocaleString("en-IN")} ${cur}`.trim());
 
+/** Where a server runs: decides which firewall, snapshot, disk and resize steps apply (never Azure's for an on-premises server). */
+export type Hosting = "azure" | "onprem" | "cloud" | "unknown";
+export const HOSTING_LABEL: Record<Hosting, string> = { azure: "Azure VM", onprem: "on-premises", cloud: "another cloud provider", unknown: "not linked to a cloud VM" };
+export function where(h: Hosting) {
+  const fw = { azure: "the Azure network security group", onprem: "the network firewall in front of the server", cloud: "the cloud provider's security group",
+    unknown: "the firewall in front of the server" }[h];
+  return {
+    fw,
+    /** a step: allow `port` only from known addresses at the network edge */
+    allowOnly: (port: string | number, who = "those addresses") => h === "azure"
+      ? `Azure portal → the VM's network security group → inbound rule for ${port} → source: ${who}.`
+      : `On ${fw}: allow port ${port} only from ${who}.`,
+    snapshot: { azure: "Take a snapshot of the OS disk in Azure (or check the last backup).", onprem: "Take a snapshot of the VM on its hypervisor, or check the last backup.",
+      cloud: "Take a snapshot of the disk at the cloud provider (or check the last backup).", unknown: "Take a snapshot or check the last backup." }[h],
+    growDisk: { azure: "Or grow the disk in Azure (disk → Size + performance), then grow the partition and file system.",
+      onprem: "Or add disk space (hypervisor / storage), then grow the partition and file system.",
+      cloud: "Or grow the disk at the cloud provider, then grow the partition and file system.", unknown: "Or grow the disk, then grow the partition and file system." }[h],
+    resize: (size?: string) => h === "azure" ? `Azure portal → the VM → Size → ${size ?? "a larger size"} → Resize (it restarts).`
+      : h === "onprem" ? "Give the VM more vCPUs / memory on its hypervisor (or move it to larger hardware); it needs a restart."
+      : "Resize the VM at its provider (it restarts).",
+  };
+}
+
 export interface ServerCtx {
-  serverId: number; name: string; cores: number; ramGb: number; days: number;
+  serverId: number; name: string; cores: number; ramGb: number; days: number; hosting: Hosting;
   m: { hod: number; dn: number; cpu: number; cmax: number; ram: number }[];
   cpuP95: number; ramP95: number; cpuAvg: number; cpuMax: number;
   logIds: number[]; vm: string | null; computeBill: number; currency: string;
@@ -135,7 +161,7 @@ export function capacityDecisions(c: ServerCtx, hours: HourRow[], find: Find, fa
     const up = priced?.alts.filter((a) => a.kind === "larger").sort((a, b) => a.monthly - b.monthly)[0];
     if (up && priced?.current) options.push({ option: `Upscale to ${sizeText(up)}`, monthly: up.monthly, change: up.monthly - priced.current.monthly, effort: "low", risk: "medium",
       note: "a restart: a few minutes down", pick: !heavy && !leaks.length });
-    else options.push({ option: `Upscale to more ${cpuAt >= 80 ? "vCPUs" : "memory"} (${c.cores * 2} vCPU)`, effort: "low", risk: "medium", note: "price: link the server to its Azure VM", pick: !heavy && !leaks.length });
+    else options.push({ option: `Upscale to more ${cpuAt >= 80 ? "vCPUs" : "memory"} (${c.cores * 2} vCPU)`, effort: "low", risk: "medium", note: c.hosting === "azure" ? "price: link the server to its Azure VM" : "a restart: a few minutes down", pick: !heavy && !leaks.length });
     find({ role: "performance", key: "peak-tight", severity: cpuAt >= 95 || ramAt >= 97 ? "critical" : "warning",
       title: `Tight at ${span(run)} UTC: CPU up to ${cpuAt}%, memory ${ramAt}%`, evidence: why.join("; "),
       action: heavy || leaks.length ? "Optimise what takes the server at peak first; upscale only if that is not enough." : "Nothing on the server stands out at peak: give it more capacity.",
@@ -146,7 +172,7 @@ export function capacityDecisions(c: ServerCtx, hours: HourRow[], find: Find, fa
           "Watch the next 2–3 days here; if the peak still passes 80%, take the upscale option.",
         ] : [
           `Pick the quietest hour (${hh(quietest.h)} UTC${quietest.users != null ? `, ${quietest.users} users an hour` : ""}).`,
-          up ? `Azure portal → the VM → Size → ${up.size.replace(/^Standard_/, "")} → Resize (it restarts).` : "Azure portal → the VM → Size → a larger size → Resize (it restarts).",
+          where(c.hosting).resize(up?.size.replace(/^Standard_/, "")),
           "Check on the server page that every process came back.",
         ],
         verify: `Each night the dashboard checks ${span(run)} UTC again; this closes when CPU stays under 80% and memory under 90% there.` } });
@@ -328,7 +354,7 @@ export interface Pinpoint { why: string[]; options: Option[]; steps: string[]; t
 /** Where an API's failures (last 7 days) concentrate: a client IP, an endpoint, a value in the URL, an hour. */
 export function pinpoint(serviceId: number, since: number, minFails = 10, until = nowS() + 60): Pinpoint | null {
   const fails = q<{ ip: string | null; status: number; ep: string | null; path: string | null; hod: number }>(`SELECT r.client_ip AS ip, r.status, e.endpoint AS ep, COALESCE(r.path, e.endpoint) AS path,
-      (r.ts/3600)%24 AS hod FROM api_requests r LEFT JOIN api_endpoints e ON e.id=r.ep_id WHERE r.service_id=$1 AND r.ts >= $2 AND r.ts < $3 AND r.status >= 400 ORDER BY r.ts DESC LIMIT 5000`, [serviceId, since, until]);
+      (r.ts/3600)%24 AS hod FROM api_requests r LEFT JOIN api_endpoints e ON e.id=r.ep_id WHERE r.service_id=$1 AND r.ts >= $2 AND r.ts < $3 AND r.status >= 400 AND NOT r.retried ORDER BY r.ts DESC LIMIT 5000`, [serviceId, since, until]);
   if (fails.length < minFails) return null;
   const total = fails.length, e5 = fails.filter((f) => f.status >= 500).length;
   const why: string[] = [], options: Option[] = [], steps: string[] = [];
@@ -366,7 +392,7 @@ export function pinpoint(serviceId: number, since: number, minFails = 10, until 
   const topVal = byVal[0] && byVal[0][1] >= Math.max(5, total * 0.3) ? byVal[0] : null;
   if (topVal) {
     const needle = topVal[0].includes("=") ? topVal[0] : topVal[0].split("/").pop()!;
-    const all = one<{ n: number; f: number }>("SELECT count(*) AS n, sum(status >= 400) AS f FROM api_requests WHERE service_id=$1 AND ts >= $2 AND ts < $4 AND path LIKE $3",
+    const all = one<{ n: number; f: number }>("SELECT count(*) AS n, sum(status >= 400 AND NOT retried) AS f FROM api_requests WHERE service_id=$1 AND ts >= $2 AND ts < $4 AND path LIKE $3",
       [serviceId, since, `%${needle.replace(/[%_]/g, "")}%`, until]);
     const rate = all?.n ? r0(((all.f ?? 0) / all.n) * 100) : null;
     why.push(`${r0((topVal[1] / total) * 100)}% of the failures are for ${maskSecrets(topVal[0])}${rate != null ? ` — ${rate}% of its ${all!.n} requests fail` : ""}`);
@@ -385,8 +411,9 @@ export function pinpoint(serviceId: number, since: number, minFails = 10, until 
 function decodeURIComponentSafe(s: string) { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } }
 
 // ---------------- security: new since the previous scan ----------------
-export function securityChanges(serverId: number, scan: ScanData | null, find: Find) {
+export function securityChanges(serverId: number, scan: ScanData | null, find: Find, hosting: Hosting = "unknown") {
   if (!scan || scan.skipped) return;
+  const W = where(hosting);
   const prevRow = q<{ data: unknown; ts: number }>("SELECT data, ts FROM ai_scans WHERE server_id=$1 AND ok ORDER BY id DESC LIMIT 2", [serverId])[1];
   if (!prevRow) return;
   let prev: ScanData;
@@ -397,10 +424,10 @@ export function securityChanges(serverId: number, scan: ScanData | null, find: F
   for (const p of scan.ports.filter((x) => !x.local && !was.has(`${x.proto}/${x.port}`))) {
     if (prev.ports.length === 0) break;   // the previous scan could not list ports
     find({ role: "security", key: `new-port:${p.port}`, severity: "warning", title: `New: port ${p.port}/${p.proto} opened to the network${p.proc ? ` (${p.proc})` : ""}`,
-      evidence: `not listening on all networks in the scan of ${when}`, action: "Check it is meant to be public; otherwise bind it to 127.0.0.1 or block it in the Azure network security group.",
-      detail: { options: [{ option: "It must be public: allow it only from the addresses that need it (Azure network security group)", effort: "low", risk: "low" },
+      evidence: `not listening on all networks in the scan of ${when}`, action: `Check it is meant to be public; otherwise bind it to 127.0.0.1 or block it in ${W.fw}.`,
+      detail: { options: [{ option: `It must be public: allow it only from the addresses that need it (${W.fw})`, effort: "low", risk: "low" },
         { option: "It is internal: bind it to 127.0.0.1 / a private address in its config", effort: "low", risk: "low", pick: true }],
-        steps: [`Find the program: sudo ss -tlnp 'sport = :${p.port}'.`, "Change its listen address (or the NSG rule), restart it in a quiet hour.", "Check from outside that the port is closed."],
+        steps: [`Find the program: sudo ss -tlnp 'sport = :${p.port}'.`, `Change its listen address (or the rule in ${W.fw}), restart it in a quiet hour.`, "Check from outside that the port is closed."],
         verify: "The next scan shows the port on 127.0.0.1 only (or closed)." } });
   }
   const members = (s: ScanData) => new Set(s.groups.flatMap((g) => g.members.split(",").map((m) => `${g.group}:${m.trim()}`)).filter((x) => !x.endsWith(":")));
@@ -413,10 +440,10 @@ export function securityChanges(serverId: number, scan: ScanData | null, find: F
       verify: "The next scan no longer lists it, or you mark this Done when it is expected." } });
   if (scan.auth && prev.auth && scan.auth.total >= 200 && scan.auth.total >= prev.auth.total * 3) find({ role: "security", key: "auth-jump", severity: "warning",
     title: `Failed SSH logins jumped: ${scan.auth.total} in 24 h (was ${prev.auth.total})`, evidence: scan.auth.ips.slice(0, 3).map(([ip, n]) => `${ip}: ${n}`).join(", "),
-    action: "Allow SSH only from known addresses in the Azure network security group; keys only; fail2ban.",
-    detail: { options: [{ option: "Allow port 22 only from your office / VPN addresses (Azure network security group)", effort: "low", risk: "medium", note: "keep a working session open while changing it", pick: true },
+    action: `Allow SSH only from known addresses in ${W.fw}; keys only; fail2ban.`,
+    detail: { options: [{ option: `Allow port 22 only from your office / VPN addresses (${W.fw})`, effort: "low", risk: "medium", note: "keep a working session open while changing it", pick: true },
       { option: "Install fail2ban (bans an address after failed logins)", effort: "low", risk: "low" }],
-      steps: ["Note the addresses you connect from.", "Azure portal → the VM's network security group → inbound rule for 22 → source: those addresses.", "Open a new SSH session to test before closing the old one."],
+      steps: ["Note the addresses you connect from.", W.allowOnly(22), "Open a new SSH session to test before closing the old one."],
       verify: "The next scan's failed logins drop." } });
 }
 
@@ -438,12 +465,13 @@ export function alertBursts(fromS: number, toS: number): { at: number; servers: 
 // ---------------- steps for the standard findings (safe order) ----------------
 /** Numbered steps and the check for findings whose rule gives only an action: each in the order that cannot lock anyone
  *  out or lose data (allow SSH before a firewall, test sshd_config, snapshot before updates or deletes). */
-export function standardDetail(key: string, quiet: string): Detail | null {
+export function standardDetail(key: string, quiet: string, hosting: Hosting = "unknown"): Detail | null {
   const [k, arg] = [key.split(":")[0], key.slice(key.indexOf(":") + 1)];
+  const W = where(hosting);
   const keep = "Keep your current SSH session open until a new one logs in.";
   switch (k) {
     case "port": return { steps: [`See who connects from outside: sudo ss -tn state established '( sport = :${arg} )'.`,
-      `Meanwhile allow port ${arg} only from the addresses that need it in the Azure network security group.`,
+      `Meanwhile allow port ${arg} only from the addresses that need it in ${W.fw}.`,
       "If only apps on this server use it: set its listen address to 127.0.0.1 (MySQL bind-address, PostgreSQL listen_addresses, Redis bind, MongoDB net.bindIp).",
       `Restart it at a quiet hour (${quiet}) and check the apps still connect.`], verify: "The next scan shows the port on 127.0.0.1 only." };
     case "firewall": return { steps: ["First allow SSH: sudo ufw allow OpenSSH (and the other ports that must stay public, e.g. 80, 443).", keep,
@@ -452,16 +480,16 @@ export function standardDetail(key: string, quiet: string): Detail | null {
       "sudo sshd -t (no output = valid), then sudo systemctl reload ssh.", keep], verify: "The next scan shows root login off." };
     case "ssh-password": return { steps: ["Check every person who logs in has an SSH key in ~/.ssh/authorized_keys.", "Set PasswordAuthentication no in /etc/ssh/sshd_config (and in files under sshd_config.d).",
       "sudo sshd -t, then sudo systemctl reload ssh.", keep], verify: "The next scan shows password login off." };
-    case "ssh-bruteforce": return { steps: ["Allow port 22 only from your office / VPN addresses in the Azure network security group.", keep,
-      "Optionally: sudo apt install fail2ban (bans an address after failed logins)."], verify: "The next scan's failed logins drop." };
-    case "updates": return { steps: ["Take a snapshot of the OS disk in Azure (or check the last backup).", `At a quiet hour (${quiet}): sudo apt-get update && sudo apt-get upgrade (security only: sudo unattended-upgrade).`,
+    case "ssh-bruteforce": return { steps: [W.allowOnly(22, "your office / VPN addresses"), keep,
+      "Security page → switch on automatic blocking for this server: an address that keeps guessing is blocked on the SSH port only, for an hour, longer when it comes back."], verify: "The next scan's failed logins drop." };
+    case "updates": return { steps: [W.snapshot, `At a quiet hour (${quiet}): sudo apt-get update && sudo apt-get upgrade (security only: sudo unattended-upgrade).`,
       "If a reboot is required, see the reboot steps; check every process came back.", "To keep up: enable unattended security upgrades."], verify: "The next scan shows no pending security updates." };
     case "reboot": return { steps: ["Check everything starts on boot: pm2 save after pm2 startup; systemctl is-enabled for the services.", `Reboot at a quiet hour (${quiet}): sudo reboot.`,
       "Check on the server page that every process came back."], verify: "The next scan no longer finds /var/run/reboot-required." };
     case "cert": return { steps: ["sudo certbot renew --dry-run (or get the new certificate from the provider).", "sudo certbot renew.", "sudo nginx -t && sudo systemctl reload nginx (or apache2ctl configtest && reload)."],
       verify: "The next scan shows the new expiry date." };
     case "disk": case "disk-growth": return { steps: ["Find what is big: the largest folders and files are on the AI insights page (Capacity).", "Free the safe ones first: sudo journalctl --vacuum-size=500M, sudo apt-get clean, old rotated logs.",
-      "Delete or move old dumps / backups only after checking they are copied elsewhere.", "Or grow the disk in Azure (disk → Size + performance), then grow the partition and file system."],
+      "Delete or move old dumps / backups only after checking they are copied elsewhere.", W.growDisk],
       verify: "Checked every night: this closes under 80% full." };
     case "restarts": return { steps: ["Read its error log around the restarts (Logs on the process page, or pm2 logs <name> --err --lines 200).", "Check memory at the restarts: a max_memory_restart limit restarts it silently.",
       "Fix the cause (crash, leak, limit), then watch the restart count."], verify: "Checked every night: this closes when it stops restarting." };
@@ -477,6 +505,13 @@ export function standardDetail(key: string, quiet: string): Detail | null {
       "Delete it: sudo rm <file>. A file a program still holds open frees its space only when emptied instead: sudo truncate -s 0 <file>.",
       "If the program writes a new file every day or month, add a nightly cleanup so they do not pile up again: find <folder> -name '*.log' -mtime +30 -delete (in root's crontab)."],
       verify: "The next scan no longer lists these files." };
+    case "disk-jump": return { steps: ["Open the list of what grew and find the program that writes it (sudo lsof +D <folder>).", "A log: rotate it. Uploads or dumps: move them off the server or delete old ones.", "Check the folder's size again the next day: sudo du -sh <folder>."],
+      verify: "This closes once the disk has not jumped for a week." };
+    case "open-deleted": return { steps: [`Restart the program at a quiet hour (${quiet}).`, "If it is a log: rotate it with copytruncate, or let logrotate reload the program after rotating."], verify: "The next scan finds no large deleted file held open." };
+    case "big-files": return { steps: ["Check nothing uses it: sudo lsof <file>.", "If it may be needed later, copy it off the server first.", "Delete it: sudo rm <file>."], verify: "The next scan no longer lists these files." };
+    case "unused-dirs": return { steps: ["Ask the folder's owner: ls -ld <folder>.", "Keep a copy: sudo tar czf <name>.tar.gz <folder>, and move it off the server.", "Rename the folder for a week to be sure nothing needs it, then delete it."], verify: "The next scan no longer lists these folders." };
+    case "unused-procs": return { steps: ["Ask its owner whether it is still needed (a job that runs once a month also looks unused).", "PM2: pm2 stop <name>; after a week without complaints pm2 delete <name> && pm2 save.",
+      "tmux: tmux kill-session -t <name>. A service: sudo systemctl disable --now <name>.", "Then remove its folder, its Apache site and its database if nothing else uses them."], verify: "The process is gone from the server page." };
     case "orphan": return { steps: ["Azure portal → the resource group → check nothing in it is still needed.", "A data disk may hold data: take a snapshot of it first (a snapshot costs much less than the disk).",
       "Delete in this order: network card, then public IP, then the disks.", "If the resource group held only the old VM, delete the whole group instead."],
       verify: "The resources' cost stops on the Cloud cost page within two days." };

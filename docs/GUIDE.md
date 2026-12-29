@@ -25,6 +25,10 @@ the default is **03:00 UTC = 08:30 IST**.
 | What | When | Notes |
 |---|---|---|
 | Live server numbers (CPU, memory, disk, network, processes) | every **5 seconds** per server | shown live; alerts are checked on every update |
+| Security watch: SSH logins, database ports and logins | every **2 minutes** per server | one read-only command at the lowest priority; a server that does not answer is asked less often |
+| Security watch: logins, API misuse, scraping, probing | every **30 seconds** | from the access-log lines already read; nothing extra runs on the servers |
+| Failing calls: grouping, and the cause on the server | every **2 minutes** | a short read-only look per new group, repeated every few hours (a stopped app every 5 minutes, a renamed folder every 30) |
+| Failing calls: what happened when they began | once per outage, 3 minutes after it began | one or a few read-only looks at the logs of that moment, and one to four short questions to the local model (at most 30 an hour) |
 | API traffic from the access logs | continuously (log lines are read as they are written) | counted per minute |
 | Azure cost copy | current month **every hour**; older months only until they are final | the Cloud cost page reads this copy |
 | Azure budget check | after every cost copy | alert when over budget or heading over it |
@@ -35,17 +39,27 @@ the default is **03:00 UTC = 08:30 IST**.
 | **Monthly report** (last calendar month) | on the **1st** of each month, same time | |
 | A report that failed | tried again up to 3 times, 30 minutes apart | |
 | A server scan that failed (server was offline) | tried again once the server is reachable, at most once an hour | |
-| Cleanup of old data | every hour | see §16 |
+| Cleanup of old data | every hour | see §11 |
 
 So with the default setting the daily report normally appears around **08:40–09:00 IST**. Each report type can be
 switched off in AI insights → Settings.
 
 ## 3. The screens
 
-The menu on the left has nine pages. **Ask AI** in the header opens a chat beside any page.
+The menu on the left has eleven pages. **Ask AI** in the header opens a chat beside any page.
 
 ### Overview
 The first page. The headline says in words how the fleet is, for example *"2 of 9 servers need attention now"*.
+**Needs you now** is the first thing on the page: the few things that matter most on all servers, most urgent first —
+someone who got in over SSH, an unknown address on a database, login guessing, a full disk, a stopped process, money to
+save. Each line says what it is, the evidence and what to do, with the buttons to do it: **Block**, **Ours** (it is one
+of your own: never shown again), **What can be cleared** (the file paths), **Ask** (opens the chat on that subject),
+**Open**. On this page it is one line per server: how bad (critical / warnings / money to save), what comes first and
+how many more; a click opens that server's list, and **Insights** goes to its page on AI insights. A process that is
+down shows its server, name, folder and start command (recorded while it runs: for a tmux pane the program running in it,
+kept after it ends, and its folder even when only a shell ran); **Ignore** (removed or stopped on purpose) stops alerting on it
+until it runs again. The same list, for that server or API only, is at the top of each server page and API page.
+
 Four tiles — **Healthy servers**, **Needs inspection** (CPU / memory / disk above the warning level), **Critical**
 (offline or over the limit) and **Active alerts** — each open the list behind them. Below, every group with its
 servers: a card per server with live CPU, memory and disk meters and its status in words and icon (never colour
@@ -63,8 +77,16 @@ tools on the server before saving. Changes take effect at once, with no restart.
   drawn as dashed lines. Spikes are listed; clicking one shows what ran at that moment.
 - **Processes:** every PM2 app, tmux session and systemd service, with status, restarts, CPU, memory and how long it
   has run. Each row expands to its own charts, its exact start command and folder, **live logs** and **log search**.
+  Live logs, here and on the process and Compare logs pages, open paused: press **Play** to watch, **Pause** to stop.
   **Monitor** decides whether a process raises alerts; **Hide** removes it from the dashboard.
+  **Stopped or removed on purpose:** the stop (or `pm2 delete`, a killed tmux session) is alerted once. Acknowledge
+  or dismiss that alert, or switch **Monitor** off while the process is down, and it raises nothing more while it stays
+  down; a removed one also leaves the list. As soon as it runs again it is monitored again by itself, and its next
+  crash, stop or restart is alerted as before. Switching Monitor off on a running process keeps it off.
 - **APIs on this server** and their failures; **Download** saves the failed requests and alerts of a period as text.
+- **Web server traffic (all sites):** every access log of the server, by path group (`/neapi/v1/`, `/otp-route/` …).
+  Click a path group to see every address that called it in the period (calls, failed, last call; all calls counted,
+  not a sample) and its failed calls; **Its failed calls** narrows them to one address.
 
 ### Process page
 One process in detail: CPU and memory over time, restarts, its last starts and, when it stopped or crashed, the
@@ -75,8 +97,180 @@ Every API (a service on a server, defined by its access log and a URL pattern). 
 (average and 95th percentile), failures split into 4xx / 5xx / empty answers, the busiest hours, the clients calling it
 (and those that look like scanners), the endpoints, and a searchable list of failed requests. **Compare** puts two
 periods side by side. When the server's web server forwards an address to an application port, the dashboard finds
-the process that owns the port and links the API to it, so request counts can be compared with that process's CPU,
+the process that owns the port and links the API to it (again whenever a PM2 app or tmux pane starts, stops or moves, for
+example from a tmux pane to PM2: the API follows the port; nothing extra runs while nothing changes), so request counts can be compared with that process's CPU,
 memory and logs. Request bodies can be shown too (see [request-bodies.md](request-bodies.md)).
+
+**Adding an API:** choose the server and click the PM2 or tmux process it runs in. The dashboard reads which ports the
+process listens on and which addresses the web server (Apache) forwards to them, and lists them as checkboxes, each
+with its access log: the site's `CustomLog` (or the one set outside every site, such as `other_vhosts_access.log`), so
+with several Apache logs the right one is taken without searching the disk. Routes written as `ProxyPass` inside
+`<Location>` blocks and `RewriteRule … [P]` count too. Tick one or more: the name, the URL pattern and the log files (the web server's and the process's
+own) are filled in, and can still be changed. With several ticked, **One API for all** counts them together and
+**One API each** creates one per address. The web server and the process may be on different servers.
+
+**Failed APIs, per process** (server page → click **Failed APIs**): under each process with failed calls in the chosen
+period, what they have in common and what happened then, from the dashboard's own records (nothing runs on the server):
+the reason found for its failing places, one client or value most failures share (`region=poland`), calls cut at a time
+limit, restarts and stops of the process, and CPU / memory / disk at their limit. **Ask AI why** hands the same facts to
+the chat, which reasons over them.
+
+**Why calls fail** (same place): the failing calls of the last 24 hours, grouped
+by place instead of listed one by one, for every site in the access logs the dashboard reads, static folders included.
+When everything under one folder fails while its neighbours work, that is one group (`/statictiles/PhotoTiles/…`); a
+stopped app is one group; scattered failures are grouped by status and area. For each group the dashboard looks on the
+server (read-only: the Apache config, then the folder or the port). Proxy rules are read from `ProxyPass`,
+`<Location>` blocks and `RewriteRule … [P]`, for every site writing to that log, before any DocumentRoot. When the calls
+themselves show an app answers them (a 502 / 504, mostly POST / PUT calls, or an API linked to a PM2 app or tmux pane),
+the disk is not looked at; if no proxy rule is found for them, that is the finding: "these are calls for an app, but no
+enabled Apache site sends this address to one". These looks only collect facts; the local model reasons
+over them and says why the calls fail and what to check. It gets, as they are:
+
+| Facts | Example of what it works out |
+|---|---|
+| where the address leads, what is missing there, and the names and dates of what lies next to it | the folder was renamed to `zz_dontserve_PhotoTiles`: switched off on purpose, ignore these calls? |
+| who calls, which method, which addresses fail and which work | the calling app sends `lat=undefined` |
+| which item in the address fails (a map unit, tile, search text, route) and whether it also works | only the map unit `AB12.zip` fails, others download: its bundle is missing |
+| one client asking the same address again and again | an app stuck retrying one call |
+| how long the failing calls took, beside the working ones | all cut at 60 s: a time limit, the app hung |
+| the app's own error lines from that minute | one client's token has run out |
+| the rights and owner of the file | the web server may not read it |
+| what happened when it began (below) | the database was killed for lack of memory |
+
+Under each group the page also lists, without the model: **Fails for** (the item values that fail most, and whether they
+were seen working), **Keeps retrying** (a client asking the same address 5 times or more) and **Took** (how long the
+failing calls took, and how many were cut at a time limit). Secret values in addresses (token, key, password …) are hidden.
+
+Until the model has answered, when it is not available, or when it cannot tell, a plain description of what was found is shown instead. Each
+place is reasoned about once, and again when a new outage begins or something else is found there. Outages go first; other
+failures get 30 a day and stop at 60% of the monthly token limit, so the assistant always has some left.
+
+**What happened when it began.** For failures with a beginning, the dashboard takes the second of the first failed call
+and collects what happened around it: services and PM2 apps that stopped, crashed or came back, processes the kernel
+killed for memory, containers, updates, a full disk, the load, commands run with `sudo` (stop, restart, delete …), and the
+error lines the app wrote then. When those lines name a database on another server in the dashboard, that server is looked
+at too. The local model reads these facts, may ask for the log of up to four more programs, and says what started it: for
+example *"mongod on db-1 was killed because the server ran out of memory; maps-api lost its database and exited"*. Under it
+are the facts that show it, with their times.
+
+- **Most likely:** means the facts fit, but nothing recorded at that moment proves it.
+- An answer without proof is thrown away, and so is one that names a program, folder or number the facts do not hold, says
+  something was deleted or renamed when nothing shows it, or blames a program this app is not shown to use. If nothing
+  explains it, only what is there now is shown.
+- An outage that is over stays in the list for 24 hours, with its times, so what failed at night can be read in the
+  morning. Each outage is worked out once, from about three minutes after it began.
+- Seen only if the server still has it: the system journal (it needs the dashboard's login to have sudo or journal
+  access), and app logs with a date on each line (`pm2 restart <app> --time` adds one).
+
+**Ignore** leaves the calls of that group out of the requests, failures and alerts from then on (what was counted before
+stays); other errors in the same place still count. It ends **by itself** when the folder is back (looked at every few
+minutes) or the calls are answered again, and the row then says so. If it is switched off again later, you are asked
+again. Groups that look switched off, and those that need someone, are also in **Needs you now**.
+
+**Learned behaviour** (in **Needs you now**): what the dashboard noticed is normal for this app, for example *"the app
+renews its token after a 401, within 30 s"*, or an endpoint that answers 404 to many users every day. The numbers decide
+what is offered, the local model says whether it reads as a feature or a fault, and nothing changes until you click
+**Accept**. After that those answers are no longer counted as failed calls. 403 and 429 are never offered.
+
+**Rate limits** (button on the API Visualization page) gives, per domain, the numbers to set a per-IP rate limit
+(for example a Cloudflare rate-limiting rule), over 24 hours, 3 days or 7 days.
+
+A **domain** is the virtual host of each log line when the log format carries it (Apache `vhost_combined` / `%v`).
+Otherwise it is the sites Apache writes to that log file: the ServerName and ServerAlias of every enabled
+`<VirtualHost>` whose CustomLog is that file (read from the config when the server connects). Logs of the same
+domain (for example the :80 and :443 logs) are counted together. A log that several sites share without `%v` is
+shown once with all their names; switch it to `vhost_combined` to see each site apart. The default site (no
+ServerName) is "Default site".
+
+- **The two numbers** to set, per IP for 1 minute and for 10 seconds: what 99 % of the domain's real visitors stayed
+  under in their busiest minute (10 seconds), × 1.5, rounded up (at least 20 a minute / 5 per 10 s). Next to them:
+  how many real IPs the limit would block and how many scanners it would stop.
+- **Real IPs over the limit**: each with its busiest minute and the URL it mostly asked for (an offline map download
+  shows as its tiles path) — allow them, or let the limit stop them.
+- **The verdict** (one line under the numbers): whether the limit stops the scanners, none / some / all of them. When
+  it stops few, it says to stop them with the attack rule (**AI insights → Security**) and keep this limit only against
+  floods: scanners are slow, a per-IP limit does not stop them. It also says when real IPs would be blocked.
+- **Other limits** (folded): real users per minute, and for every other candidate limit the real IPs it would block
+  and the scanners it would stop (the same scanners as the box; search-engine crawlers are counted as neither).
+
+Real visitors exclude scanners — an IP that asked in the hour for a path only scanners ask for (dot-files such as
+`/.env` or `/.git/config`, `wp-login.php`, phpMyAdmin …, or a script extension the site never serves, whatever the
+answer: a proxy may answer them 503; the same patterns as the Web attacks page) or whose hour is mostly 4xx — crawlers and scripts by user
+agent (bot, crawler, curl, wget, python …), private / internal addresses and the monitored servers' own addresses.
+Requests from Cloudflare's own addresses are not counted per IP: such a log hides the visitors' addresses (one edge
+address carries many visitors) and the page says how much of the traffic that is — restore the real address on the
+web server first (Apache `mod_remoteip` with `RemoteIPHeader CF-Connecting-IP`, nginx
+`real_ip_header CF-Connecting-IP`). Only access logs configured for an API are read; the numbers start from the
+read-back history of each log and grow to 7 days.
+
+### Security
+Who is attacking what, what was done about it, and what needs your decision. The server list at the top has a checkbox
+per server: tick one or several (none = all servers); the automatic-blocking switch then applies to the ticked ones. It watches six things:
+
+| Watched | Counts as an attack when | Certain? |
+|---|---|---|
+| **SSH** | 10 failed logins in 10 minutes, 30 in a day, or 8 with five or more user names | yes |
+| **SSH, got in** | a login that worked after 10 or more wrong tries | yes; critical alert, never blocked by itself |
+| **Databases** | an internet address is connected to a database port | critical alert; may be your own app, so you decide |
+| **Databases** | 10 refused logins in 10 minutes or 30 in a day (MySQL, PostgreSQL, MongoDB logs) | yes |
+| **Login and OTP calls** | 20 refused, or 100 tries, in an hour | certain from 50 refused with none accepted and nothing else done |
+| **API misuse** | 200 refused or failed calls in an hour, at least half of its calls | judged |
+| **Scraping** | 1,000 different data URLs in an hour and five times what 95 % of that site's clients ask for; map tiles are not counted | judged |
+| **Probing** | 10 requests in an hour for secret files, admin pages or code injection | certain when the address hardly does anything else |
+
+**Judged** means the local model first reads the facts (how the client behaves, what is normal for that site, whether the
+address also uses it normally) and says malicious, legitimate or unsure, with a reason. Only malicious ones are shown as
+attacks. The model's word alone never blocks anyone.
+
+- **Block attackers automatically** — one switch for all servers, and one per server that overrides it. It is **off**
+  until you switch it on. When on, certain attacks are blocked as they happen and the alert says so, for example
+  *"maps-1: blocked 203.0.113.5, trying to log in over SSH (412 times)"*. When off, the same attacks are listed with
+  a **Block** button.
+- **What a block is:** that address, only on the ports it attacks, for 1 hour; 1 day the second time and 7 days after
+  that (within 30 days). It ends by itself on the server, even when the dashboard is down, and a reboot clears it. It
+  sits in a table of its own (nftables `omn_guard`, or the iptables chain `OMN_GUARD`): your own firewall rules are not
+  touched and no program is restarted. It needs sudo and nftables or iptables on the server.
+- **Never blocked:** private addresses, Cloudflare, the monitored servers, the address the dashboard connects from,
+  addresses someone logged in from over SSH or to this dashboard in the last 30 days, and your **Never block** list
+  (put your offices there). On the web ports, also any address with 50 or more normal requests in 7 days.
+- **Sites behind Cloudflare:** the attacker's address never reaches the server, so a block there would do nothing. Such
+  a row says it must be blocked in Cloudflare.
+- **Tabs:** Need a decision, Blocked (with **Unblock**), Block ended (certain attackers whose block ran out or was
+  lifted and that are quiet now; **Block** blocks one again, and one that comes back is handled as a new attack),
+  Judged normal (with the reason; you can overrule it),
+  **SSH and databases** (per server: the SSH port, failed logins, who tries most, which databases can be reached and who
+  is connected) and Block history.
+
+One alert rule, **Security threat**: one alert per server and kind of attack, kept up to date while it goes on and closed
+after six quiet hours. A login after guessing stays open until someone has looked at it.
+
+### Web attacks
+Requests only scanners and attackers make, read from the same access logs: **secret files** (`/.env`, `/.git/`,
+`/.aws/credentials`, backups and dumps), **admin / login pages** (wp-login, phpMyAdmin, phpinfo, `/actuator` …),
+**path tricks** (`../`, `/etc/passwd`, encoded variants), **code injection** in the URL, and **script probes** (`.php`
+on a site that serves none). Over 24 h / 3 days / 7 days, for all servers or one. Every row shows its server, as a tag.
+- **Tiles**: each one opens what it counts: Answered 200 the lists below, Attack requests the paths, Attacker IPs the
+  IPs, Sites attacked the sites. **Answered 200** counts every attack path answered 2xx; its line says how many may
+  have served something and how many got the normal page.
+- **Answered 200: may have served what was asked for** (red): 2xx answers with no evidence that nothing was served.
+  Click one for the reply the attacker got — kept when the server's ModSecurity audit log is set to keep replies to
+  attacks ([request bodies](request-bodies.md), section 3), its secret values masked. Without that, Apache logs only
+  the status and size.
+- **Answered 200 with the normal page** (folded): the size shows nothing was served —
+  the same size as the page's usual answer (the attack sat in a parameter the page ignores, e.g. `/?file=../.env`
+  answered with the home page), or the same size as other attack paths (the page a site shows for any unknown URL).
+  Each row says which.
+- **IPs**: each attacker IP, its requests, what it looked for, the answers it got, where (server, site), its user
+  agent and what the Security page decided about it; click for every path. Addresses judged normal are folded away.
+- **Paths**: each path asked for, by how many IPs, the answers and the servers.
+- **Sites**: per server and site, the attack requests, IPs, paths and answers OK; click one to see only that server.
+
+Two alert rules (Alert rules → Attacks): **Attack answered OK** (critical, at once; any attack answered 2xx unless
+its size shows the normal page) and
+**Attack flood** — 20 or more attack requests on one server within a minute (warning; at most one notification per
+15 minutes). The AI insights nightly check adds a Security finding with the attacks of 7 days and how to stop them on
+that server: blocking by the dashboard where traffic arrives directly, or a Cloudflare rate rule that counts attack
+requests only (its number is worked out from that server's own visitors) where it arrives through Cloudflare.
 
 ### Cloud cost
 The Azure bill, copied in the background: this month so far, the forecast, last month, the budget, and the cost over
@@ -84,21 +278,44 @@ time by service, resource group or resource (every VM, disk, IP…). Click to dr
 (cost per day, what it is billed for, its properties and, for a monitored VM, its CPU / memory). **Count each VM with
 its disks, network card and IP** shows a VM's full cost. Views (filters, grouping, chart type) can be saved and shared.
 
+**Failed requests and 401.** A 401 that the same client (IP and browser) gets answered successfully on the same endpoint
+within 10 seconds is a token refresh: it counts as a success and is not listed anywhere. Only a 401 with no success after it
+is a failed call. The **401 Unauthorized** box on the failed calls has two views:
+- **Endpoints:** per endpoint, the 401s and whether one IP, some callers or everyone gets them. Click a row for the IPs and
+  their counts.
+- **IPs:** the client IPs with the most 401s, how many endpoints, the last one.
+
+Click an IP to read its requests from the access log: first its calls to that endpoint, **show all paths** for everything it
+asked for (any site on the server), each with its status, size and time. Click any request for the full URL, its parameters
+and, when [request bodies](request-bodies.md) are set up for the API, the POST body. Live alerts and the error counts change
+only in that a 401 waits up to 20 seconds for its retry before it is counted.
+
 ### AI insights
 Two tabs:
 - **Servers:** the nightly check of every server. At the top, **Do first** (the few most important actions across all
   servers, each starting with the server name), then tiles — **Critical**, **Warnings**, **Possible saving / month** —
   which open the list behind them. Below, each server with its findings in four areas (security, performance,
   capacity, cost). Each finding shows its evidence and action; **Options, steps and check** opens the full decision.
-  **Check now** (one server) and **Check all now** run the check on demand. **Done** closes a finding until the next
-  check finds it still true; **Ignore** hides it while it stays the same; a fixed problem closes by itself.
+  **Check now** (one server) and **Check all now** run the check on demand. Each server's settings (gear) hold its **Hosting** — Automatic (an Azure VM when one is linked or matched by name), Azure VM, On-premises or Other cloud — and every firewall, snapshot, disk and resize step follows it: an on-premises server is told to use its network firewall and hypervisor, never Azure. **Done** closes a finding until the next
+  check finds it still true; **Ignore** hides it for good on every page (home page, server pages, chat, reports), also after later checks; it can be
+  opened again under **Done & ignored**. A fixed problem closes by itself.
+  **Ignore is learned.** A finding about how a server is set up (SSH accepts passwords, root login, no host firewall,
+  updates, caches …) ignored on one server is a choice for all of them: it is ignored on every server, also on servers
+  added later ("Ignored like on zeus"), the advice of other findings stops asking for it (no "keys only" once passwords
+  are kept), and the model is told never to suggest it, in **Do first** and in chat. Opened again on one server, it is
+  kept there; opened again where it was first ignored, the choice is taken back everywhere. A finding about one thing
+  (an API, a port, a disk) is ignored only where it is. **Do first** drops a line as soon as its finding is ignored or
+  done, without waiting for the next check, and a removed server leaves no findings behind.
+  **Unused large files** leave out what belongs to installed software, package managers and caches (`/usr`, `.cache`,
+  `node_modules`, apt / pip caches: these are under Caches with their own clean command). Many files in one folder are one
+  line (`/srv/dumps/ (17 files)`), and each line says why: an archive or backup copy, and since when nothing opened it.
 - **Reports & questions:** the scheduled reports, plus **Write analysis** for any period and a box to ask a question
   about a period. **Data sent** shows exactly what the model received. Reports download as Markdown.
 
 ### Alert history
 Every alert, newest first, filtered by Stopped / Failed / Restarted / CPU-RAM-Disk / Failed requests / Offline.
 Each alert explains what happened, why it matters and carries the captured evidence. **Acknowledge** takes it off the
-active count; **Resolve** closes it; most alerts resolve by themselves when the problem clears.
+active count (for a stopped or removed process it also stops monitoring it until it runs again, see Server page); **Resolve** closes it; most alerts resolve by themselves when the problem clears.
 
 ### Alert rules
 When an alert is raised. A rule can apply to everything, a group, a server, an API or a single process — **the most
@@ -159,7 +376,8 @@ One process, one database file. No database server, no Docker, nothing installed
    never on a command line). sudo lets it see root's PM2 apps and tmux sessions and protected logs. If sudo is refused
    it falls back to what the user can see and says so on the server page.
 5. **Logs.** The same connection runs `tail -F` on each configured access log (API traffic, counted per minute),
-   `pm2 logs` / `journalctl -f` / the tmux screen for the live log view, and `grep` + `sed` for log search — the log
+   `pm2 logs` / `journalctl -f` / the tmux screen for the live log view (only while it is playing; paused, nothing
+   runs on the server), and `grep` + `sed` for log search — the log
    files never leave the server; only the matching lines are read.
 6. **Evidence.** When a monitored process stops, fails or restarts, the last 120 error and 80 output lines (PM2), the
    journal (systemd) or the last captured screen (tmux, captured every ~30 s) are attached to the alert.
@@ -216,9 +434,9 @@ line that cites no fact, or a number that is not in the facts, is dropped.
 
 | Area | What it checks | Example of a decision |
 |---|---|---|
-| Security | ports open to the network and the process behind each; firewall; SSH root / password login; failed SSH logins; pending security updates; reboot needed; certificates of the enabled sites (Apache / nginx `sites-enabled`); extra admin accounts; **what is new since the last scan** | "A database port is open to all networks" — options: close it at the firewall / bind to localhost; steps in a safe order (allow SSH first) |
+| Security | ports open to the network and the process behind each; firewall; SSH root / password login; failed SSH logins; pending security updates; reboot needed; certificates of the enabled sites (Apache / nginx `sites-enabled`); extra admin accounts; **what is new since the last scan**; **attacks in the access logs** (7 days) and how to stop them | "A database port is open to all networks" — options: close it at the firewall / bind to localhost; steps in a safe order (allow SSH first) |
 | Performance | CPU and memory hour by hour, the process using them in the busy hours, memory that grows day by day, restarts, failed units, API errors and slowness — and **where API failures concentrate** (one client IP, one endpoint, one value in the URL, one hour) | "Tight at peak 11:00–13:00 UTC" — options: optimise the busiest process first, or upscale (with the price) |
-| Capacity | headroom and growth, users a day and at the peak hour, disks (use, days until full), large folders; big logs still written but never rotated (**rotate**) and big logs nothing has written for 30 days (**delete**) | "Disk full in ~20 days" — with a ready logrotate entry to check |
+| Capacity | headroom and growth, users a day and at the peak hour, disks (use, days until full), largest files and folders, **what grew** when a disk jumps, files unused for 30 days, folders unused for 90 days, processes with no work for 7 days, deleted files still held open; big logs still written but never rotated (**rotate**) and big logs nothing has written for 30 days (**delete**) | "Disk full in ~20 days" — with a ready logrotate entry to check |
 | Cost | the VM's full cost; right-size; same size cheaper (AMD / newer generation); 1- or 3-year reservation; stopping a non-production VM in its quiet hours; Premium → Standard SSD disks; disks and IPs left behind by deleted VMs | "Resize D8s → D4s, saves ₹X a month" — options table with price, effort, risk |
 
 Each decision has: **why** (the numbers), **options** (price a month, effort, risk, ✔ recommended), **steps** in a
@@ -233,6 +451,8 @@ longer true closes by itself.
 | CPU / memory by hour, busiest processes, restarts, API errors and slowness, users | the **last 7 days** |
 | Security, disks, large files, logs, certificates | the **latest daily scan** (failed SSH logins: its last 24 hours) |
 | New since last scan | the latest scan against the one before |
+| What grew on the disk | the scans before and after the jump (kept: one a day for 14 days) |
+| Unused processes / files / folders | 7 / 30 / 90 days without use |
 | Disk days-until-full, request growth | the trend of the last 7 / 30 days |
 | VM resize, reservations | the hourly history **since the last resize, up to 180 days** (at least 30) |
 | Cost | the Azure bill of the last 30 days and this month |
@@ -253,14 +473,16 @@ Each option shows the CPU and memory peaks expected on that size and what it wou
 Other cost advice needs less history: a cheaper same-sized VM 14 days, a reservation 30 days of being billed daily.
 
 ### The model's part
-- **Nightly check:** one call per server with that server's facts, labelled S (security), P (performance),
-  C (capacity), K (cost); then one call for **Do first** across all servers. A server whose facts did not change is not
-  asked again. Each line must name the server and cite a fact.
+- **Nightly check:** one call for **Do first**, over the most important open findings of all servers and their own fixes.
+  It is not asked again while they stay the same, and each line must cite a finding. Findings and fixes themselves come
+  from rules, not from the model.
 - **Reports:** the dashboard builds the full report (decisions, cost, servers by hour, APIs, alerts, watch list); the
   model writes the 3–5 line summary. If the model is unavailable, the dashboard writes the summary itself.
-- **Ask AI chat:** the dashboard first gathers the facts for the page (and, for admins on a server page, read-only live
-  checks picked from the question's words — memory, CPU, disk, logs, network, security), then the model answers from
-  those facts only. 20 questions per user per 10 minutes.
+- **Ask AI chat:** the model first picks which read-only checks the question needs, from a fixed list; the dashboard runs
+  them now (admins only, on at most 2 servers) and the model answers from the results. Corrections are remembered.
+  20 questions per user per 10 minutes. See [ai-insights.md](ai-insights.md).
+- **Security:** one short question per uncertain client, at most 30 an hour. It can call a client malicious or
+  legitimate; it cannot block.
 - **Token limit:** a monthly limit (default 5 million). Above it, findings still update; only the advice waits.
 - **Model:** a local model (for example qwen3-vl:8b) reached through the company's own proxy. Nothing is sent to an
   external AI service.
@@ -284,7 +506,7 @@ it, forecast, budget, savings still open), **Servers by hour** (busiest / quiete
 | Data | Kept |
 |---|---|
 | 10-second server samples, 60-second process samples | 48 hours |
-| 5-minute history, API statistics, failed requests, resolved alerts | 7 days |
+| 5-minute history, API statistics, failed requests, resolved alerts, rate-limit numbers per minute and per visitor IP | 7 days |
 | Hourly history (for VM sizing) | 400 days |
 | Azure cost copy | 13 months |
 | AI reports | 2 years (scheduled), 180 days (on demand) |
@@ -297,8 +519,9 @@ every hour in small batches, so the dashboard never pauses.
 - Login with username and password (bcrypt hashes); a session token is valid 7 days. Two roles: Admin and Viewer.
 - SSH passwords, PEM keys, sudo passwords, the Firebase key and the mail password are **encrypted at rest**
   (AES-256-GCM) and never sent to the browser. Without the `ENCRYPTION_KEY` in `.env` they cannot be read.
-- Everything the dashboard runs on a server is read-only: the probe, the daily scan, log reads and searches. It never
-  restarts, changes or installs anything.
+- What the dashboard runs on a server is read-only: the probe, the daily scan, the security watch, log reads and
+  searches. The one exception is **blocking an address** (Security page), which only you can start or switch on; it adds
+  a timed entry to a firewall table of its own. The dashboard never restarts, deletes or installs anything.
 - Secrets in logs, URLs and request bodies (passwords, tokens, OTPs, card numbers…) are masked before storage.
 - AI: local model only; the model gets facts, never credentials; it cannot run commands.
 - External calls: Azure (cost and properties, read-only roles) and the public price list (only size names, region

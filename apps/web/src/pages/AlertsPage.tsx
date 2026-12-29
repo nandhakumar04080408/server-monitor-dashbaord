@@ -27,9 +27,9 @@ export default function AlertsPage() {
   if (serverId) qs.set("serverId", serverId);
   if (serviceId) qs.set("serviceId", serviceId);
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery<Paged<Alert>>({ queryKey: ["alerts", "page", qs.toString()], queryFn: () => api(`/api/alerts?${qs}`), refetchInterval: 30000, placeholderData: keepPreviousData });
+  const { data, isLoading } = useQuery<Paged<Alert>>({ queryKey: ["alerts", "page", qs.toString()], queryFn: () => api(`/api/alerts?${qs}`), refetchInterval: 120_000, placeholderData: keepPreviousData });
   const { data: counts } = useQuery<{ byCategory: { category: string; n: number }[]; byStatus: { status: string; n: number }[] }>({
-    queryKey: ["alerts", "counts", status], queryFn: () => api(`/api/alerts/counts?status=${status}`), refetchInterval: 30000,
+    queryKey: ["alerts", "counts", status], queryFn: () => api(`/api/alerts/counts?status=${status}`), refetchInterval: 120_000,
   });
   const ack = useMutation({ mutationFn: (id: number) => api(`/api/alerts/${id}/ack`, { body: {} }), onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }) });
   const ackAll = useMutation({ mutationFn: () => api(`/api/alerts/ack-all`, { body: {} }), onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }) });

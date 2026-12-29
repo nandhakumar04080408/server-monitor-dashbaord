@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Plus, Pencil, Trash2, Activity, FolderPlus, LineChart, Columns2, Boxes, TerminalSquare, AlertTriangle } from "lucide-react";
+import { Plus, Pencil, Trash2, Activity, FolderPlus, LineChart, Columns2, Boxes, TerminalSquare, AlertTriangle, Gauge } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
 import type { OmnService, Product } from "../lib/types";
 import { Spinner, Empty, Modal, StatusBadge, ProcStatus } from "../components/ui";
@@ -37,7 +37,8 @@ export default function ApiVizPage() {
     <div className="space-y-6">
       <div className="flex items-center gap-2">
         <h1 className="text-2xl font-semibold">API Visualization</h1>
-        {isAdmin() && <div className="ml-auto flex gap-2">
+        <Link to="/api-viz/rate-limits" className="btn ml-auto"><Gauge size={15} />Rate limits</Link>
+        {isAdmin() && <div className="flex gap-2">
           <button className="btn" onClick={() => setEditP("new")}><FolderPlus size={15} />New product</button>
           <button className="btn-primary" onClick={() => setEdit({ svc: null })}><Plus size={15} />Add API</button>
         </div>}

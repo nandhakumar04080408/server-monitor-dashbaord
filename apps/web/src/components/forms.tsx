@@ -5,7 +5,7 @@ import clsx from "clsx";
 import { api } from "../lib/api";
 import type { Group, Server, OmnService, Rule, Product, Proc, LogFile } from "../lib/types";
 import { LogTypeBadge } from "./LogSearch";
-import { Modal, Field, Toggle, NumberInput } from "./ui";
+import { Modal, Field, Toggle, NumberInput, Segmented } from "./ui";
 import { isCancelled } from "../lib/confirm";
 
 function useErr() {
@@ -224,6 +224,9 @@ export function ProductForm({ product, onClose }: { product?: Product | null; on
 const fileAge = (ms: number) => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 60 ? "now" : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; };
 const fileSize = (b: number) => (b > 1 << 30 ? `${(b / (1 << 30)).toFixed(1)} GB` : b > 1 << 20 ? `${(b / (1 << 20)).toFixed(1)} MB` : `${Math.ceil(b / 1024)} KB`);
 
+/** A reverse-proxy route to the chosen process, with the log files of its site */
+interface ProxyPick { id: string; port: number; path: string; path_regex: string; match: boolean; whole: boolean; vhost: string; target: string; api_vhost: string; logs: LogFile[]; configured: { id: number; name: string } | null }
+
 export function ServiceForm({ service, defaultProductId, onClose }: { service?: OmnService | null; defaultProductId?: number | null; onClose: () => void }) {
   const qc = useQueryClient();
   const { data: servers = [] } = useQuery<Server[]>({ queryKey: ["servers"], queryFn: () => api("/api/servers") });
@@ -246,20 +249,61 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
   const [manualPath, setManualPath] = useState("");
   const [more, setMore] = useState(false);
   const { setErr, box } = useErr();
+  // Apache's log folder, read only when the list is opened: a chosen PM2 app / tmux pane's routes bring their own logs
+  const [wantFiles, setWantFiles] = useState(false);
   const files = useQuery<{ path: string; size: number; mtime: number; type: LogFile["type"] }[]>({
-    queryKey: ["log-files", f.server_id], queryFn: () => api(`/api/servers/${f.server_id}/log-files`), enabled: !!f.server_id, staleTime: 30000, retry: false,
+    queryKey: ["log-files", f.server_id], queryFn: () => api(`/api/servers/${f.server_id}/log-files`), enabled: !!f.server_id && wantFiles, staleTime: 30000, retry: false,
   });
   const { data: procs = [] } = useQuery<Proc[]>({
     queryKey: ["processes", procServerId, "map"], queryFn: () => api(`/api/servers/${procServerId}/processes`), enabled: !!procServerId,
   });
   const mappable = procs.filter((p) => (p.kind === "pm2" || p.kind === "tmux") && !p.hidden);
-  const accessLogs = f.log_files.filter((x) => x.type === "access").map((x) => x.path);
-  const proxies = useQuery<{ ports: number[]; log_has_vhost: boolean; remote?: boolean; hosts?: string[]; proxies: { id: string; port: number; path: string; path_regex: string; vhost: string; file: string; target: string; api_vhost: string; configured: { id: number; name: string } | null }[] }>({
-    queryKey: ["proxy-mappings", f.server_id, f.process_id, accessLogs.join("\n")],
-    queryFn: () => api(`/api/servers/${f.server_id}/proxy-mappings?processId=${f.process_id}&logPaths=${encodeURIComponent(accessLogs.join("\n"))}`),
-    enabled: !!f.server_id && !!f.process_id, retry: false,
+  const proxies = useQuery<{ ports: number[]; remote?: boolean; hosts?: string[]; proxies: ProxyPick[] }>({
+    queryKey: ["proxy-mappings", f.server_id, f.process_id],
+    queryFn: () => api(`/api/servers/${f.server_id}/proxy-mappings?processId=${f.process_id}`),
+    enabled: !!f.server_id && !!f.process_id, retry: false, staleTime: 60_000,
   });
+  const routes = proxies.data?.proxies ?? [];
+  /** already visualized by another API: it would count the same requests twice */
+  const takenBy = (p: ProxyPick) => (p.configured && p.configured.id !== service?.id ? p.configured : null);
   const [selectedProxies, setSelectedProxies] = useState<string[]>([]);
+  const [separate, setSeparate] = useState(false);   // several routes ticked: one API with all of them, or one API each
+  const picked = routes.filter((p) => selectedProxies.includes(p.id));
+  /** what the ticked routes last filled in: only that is replaced when the ticks change, never what was typed or chosen by hand */
+  const filled = useRef<{ path: string; vhost: string; name: string; logs: string[] }>({ path: "", vhost: "", name: "", logs: [] });
+  const pickRoutes = (ids: string[]) => {
+    setSelectedProxies(ids);
+    const on = routes.filter((p) => ids.includes(p.id)), was = filled.current;
+    const uniq = (xs: string[]) => [...new Set(xs.filter(Boolean))];
+    const paths = on.some((p) => p.whole) ? ["^/"] : uniq(on.map((p) => p.path_regex));
+    // one plain prefix reads as it is written in the proxy ("/api/v1/"), several as one filter ("^/a/|^/b/")
+    const path = paths.length === 1 && on.find((p) => p.path_regex === paths[0])?.path.length! > 1 && !on.find((p) => p.path_regex === paths[0])!.match
+      ? on.find((p) => p.path_regex === paths[0])!.path : paths.join("|");
+    const next = { path, vhost: uniq(on.map((p) => p.api_vhost)).join(","), name: on.length ? `${on[0].vhost || procs.find((p) => p.id === f.process_id)?.display_name || ""}${on.length === 1 && !on[0].whole ? ` ${on[0].path}` : ""}`.trim().slice(0, 80) : "", logs: uniq(on.flatMap((p) => p.logs.map((l) => l.path))) };
+    const logs = on.flatMap((p) => p.logs);
+    filled.current = next;
+    setF((x) => {
+      const kept = x.log_files.filter((l) => !was.logs.includes(l.path) && !next.logs.includes(l.path));
+      return { ...x, path_regex: !x.path_regex || x.path_regex === was.path ? next.path || (service ? x.path_regex : "") : x.path_regex,
+        vhost: !x.vhost || x.vhost === was.vhost ? next.vhost : x.vhost, name: !x.name || x.name === was.name ? next.name : x.name,
+        log_files: on.length ? [...logs.filter((l, i) => logs.findIndex((y) => y.path === l.path) === i), ...kept] : kept };
+    });
+  };
+  // routes found: the one this API already covers is ticked; a new API with a single free route is filled in at once
+  useEffect(() => {
+    if (!proxies.data) return;
+    if (service) {
+      const on = routes.filter((p) => service.path_regex.split("|").includes(p.path_regex) && (!service.vhost || service.vhost.split(",").includes(p.api_vhost)));
+      filled.current = { path: service.path_regex, vhost: service.vhost ?? "", name: "", logs: on.flatMap((p) => p.logs.map((l) => l.path)) };
+      setSelectedProxies(on.map((p) => p.id));
+      return;
+    }
+    const free = routes.filter((p) => !takenBy(p));
+    if (free.length === 1 && !selectedProxies.length) pickRoutes([free[0].id]);
+  }, [proxies.data]);   // eslint-disable-line react-hooks/exhaustive-deps
+  const clearRoutes = () => { if (!service && filled.current.logs.length) pickRoutes([]); else setSelectedProxies([]); };
+  // a whole site and a path of another site cannot share one filter
+  const mustSplit = !service && picked.some((p) => p.whole) && picked.some((p) => !p.whole && !picked.some((w) => w.whole && w.vhost === p.vhost));
   // which requests belong to the API changes → the server deletes what was collected and collects again from the chosen log files
   const accessOf = (l: LogFile[]) => l.filter((x) => x.type === "access").map((x) => x.path).sort().join("\n");
   const anchored = (v: string) => (/^\/[\w\-./:~%]*$/.test(v.trim()) ? `^${v.trim()}` : v.trim());
@@ -270,7 +314,7 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     || service.path_regex !== anchored(f.path_regex) || (service.exclude_regex ?? "") !== f.exclude_regex || (service.vhost ?? "") !== f.vhost.trim().toLowerCase()
     || service.latency_unit !== f.latency_unit || service.empty_200_bytes !== (f.empty_200_bytes ?? 0));
   const save = useMutation({
-    mutationFn: () => api(service ? `/api/omn-services/${service.id}` : "/api/omn-services", { method: service ? "PUT" : "POST", body: { ...f, refresh_sec: f.refresh_sec ?? 15, empty_200_bytes: f.empty_200_bytes ?? 0 },
+    mutationFn: () => api(service ? `/api/omn-services/${service.id}` : "/api/omn-services", { method: service ? "PUT" : "POST", body: { ...f, whole_site: picked.some((p) => p.whole), refresh_sec: f.refresh_sec ?? 15, empty_200_bytes: f.empty_200_bytes ?? 0 },
       confirm: !service ? `Add API ${f.name}? Its requests of the last days are read from the whole history of the chosen log files now (every rotated file), new ones as they arrive.`
         : sourceChanged ? `You changed the log files or the endpoints of ${f.name}. Its data is collected again: deleted from the dashboard, then read from the whole history of its log files (every rotated file of the retention period). The log files themselves are not touched. Continue?`
         : `Save changes to ${f.name}?` }),
@@ -279,16 +323,16 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
   });
   const createProxyApis = useMutation({
     mutationFn: async () => {
-      const selected = (proxies.data?.proxies ?? []).filter((p) => selectedProxies.includes(p.id) && !p.configured);
-      const accessFiles = f.log_files.filter((x) => x.type === "access");
+      const selected = picked.filter((p) => !p.configured);
       const outcomes = await Promise.allSettled(selected.map((p) => api("/api/omn-services", {
         method: "POST",
         confirm: false,
         body: {
-          name: `${p.vhost ? `${p.vhost} ` : ""}${p.path}`.slice(0, 80),
+          name: (p.whole ? p.vhost || p.path : `${p.vhost} ${p.path}`).trim().slice(0, 80), whole_site: p.whole,
           kind: "custom", icon: "activity", product_id: f.product_id, server_id: f.server_id, process_id: f.process_id,
-          log_path: accessFiles[0].path, log_files: f.log_files, path_regex: p.path_regex, exclude_regex: "",
-          vhost: p.api_vhost, empty_200_bytes: 0, latency_unit: "us", enabled: true, sort_order: 0, refresh_sec: 15,
+          // its own site's logs, and the ones added by hand
+          log_files: [...p.logs, ...f.log_files.filter((x) => !filled.current.logs.includes(x.path))], path_regex: p.path_regex, exclude_regex: f.exclude_regex,
+          vhost: p.api_vhost, empty_200_bytes: f.empty_200_bytes ?? 0, latency_unit: f.latency_unit, enabled: true, sort_order: 0, refresh_sec: f.refresh_sec ?? 15,
         },
       })));
       return {
@@ -299,19 +343,22 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
     onSuccess: ({ created, failures }) => {
       qc.invalidateQueries();
       void proxies.refetch();
-      setSelectedProxies(failures.map((f) => f.id));
+      setSelectedProxies(failures.map((x) => x.id));
       if (failures.length) setErr(`Created ${created} API visualization${created === 1 ? "" : "s"}. Failed: ${failures.map((f) => f.message).join("; ")}`);
       else onClose();
     },
     onError: (e: any) => setErr(e),
   });
   const hasAccess = f.log_files.some((x) => x.type === "access");
+  const each = !service && picked.length > 1 && (separate || mustSplit);
   const toggleFile = (path: string, type: LogFile["type"]) =>
     set({ log_files: f.log_files.some((x) => x.path === path) ? f.log_files.filter((x) => x.path !== path) : [...f.log_files, { path, type }] });
 
   return (
     <Modal wide title={service ? `Edit ${service.name}` : "Add an API"} onClose={onClose}
-      footer={<><button className="btn" onClick={onClose}>Cancel</button><button className="btn-primary" disabled={!f.name || !f.server_id || !hasAccess || !f.path_regex.trim() || save.isPending} title={!hasAccess ? "Select at least one access log" : !f.path_regex.trim() ? "Enter the API's endpoint prefix" : undefined} onClick={() => save.mutate()}>Save</button></>}>
+      footer={<><button className="btn" onClick={onClose}>Cancel</button>{each ? <button className="btn-primary" disabled={createProxyApis.isPending || picked.some((p) => !p.logs.some((l) => l.type === "access"))} onClick={() => createProxyApis.mutate()}>
+          {createProxyApis.isPending && <Loader2 size={13} className="animate-spin" />}Add {picked.length} APIs</button>
+        : <button className="btn-primary" disabled={!f.name || !f.server_id || !hasAccess || !f.path_regex.trim() || save.isPending} title={!hasAccess ? "Select at least one access log" : !f.path_regex.trim() ? "Enter the API's endpoint prefix" : undefined} onClick={() => save.mutate()}>Save</button>}</>}>
       {box}
       <div className="grid md:grid-cols-2 gap-4">
         <div className="space-y-3">
@@ -329,13 +376,13 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
             </select>
           </Field>
           <Field label="Process runs on server">
-            <select className="input" value={procServer ?? ""} disabled={!f.server_id} onChange={(e) => { setProcServer(e.target.value && Number(e.target.value) !== f.server_id ? Number(e.target.value) : null); set({ process_id: null }); setSelectedProxies([]); }}>
+            <select className="input" value={procServer ?? ""} disabled={!f.server_id} onChange={(e) => { setProcServer(e.target.value && Number(e.target.value) !== f.server_id ? Number(e.target.value) : null); clearRoutes(); set({ process_id: null }); }}>
               <option value="">Same as the hosted server</option>
               {servers.filter((s) => s.id !== f.server_id).map((s) => <option key={s.id} value={s.id}>{s.name} ({s.host})</option>)}
             </select>
           </Field>
           <Field label="Runs on (PM2 / tmux)">
-            <select className="input" value={f.process_id ?? ""} disabled={!procServerId} onChange={(e) => { set({ process_id: e.target.value ? Number(e.target.value) : null }); setSelectedProxies([]); }}>
+            <select className="input" value={f.process_id ?? ""} disabled={!procServerId} onChange={(e) => { clearRoutes(); set({ process_id: e.target.value ? Number(e.target.value) : null }); }}>
               <option value="">— not mapped —</option>
               {(["pm2", "tmux"] as const).map((k) => {
                 const list = mappable.filter((p) => p.kind === k);
@@ -346,40 +393,33 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
             </select>
           </Field>
           {!!f.process_id && <div className="rounded-lg border border-line p-3 space-y-2">
-            <div className="text-sm font-medium">Apache reverse proxies</div>
-            {proxies.isLoading ? <div className="text-xs text-muted">Checking process ports and Apache configuration…</div>
+            <div className="flex items-center gap-2"><span className="text-sm font-medium">Reverse proxy routes</span>
+              {!!proxies.data?.ports.length && <span className="text-xs text-muted">port {proxies.data.ports.join(", ")}</span>}</div>
+            {proxies.isLoading ? <div className="text-xs text-muted inline-flex items-center gap-1.5"><Loader2 size={12} className="animate-spin" />Reading the Apache configuration…</div>
               : proxies.error ? <div className="text-xs text-crit">{String((proxies.error as Error).message)}</div>
-                : proxies.data && <>
-                  <div className="text-xs text-muted">Listening ports: {proxies.data.ports.length ? proxies.data.ports.join(", ") : "none detected"}{accessLogs.length && proxies.data.log_has_vhost ? " · access log records virtual hosts" : ""}</div>
-                  {!proxies.data.proxies.length ? <div className="text-xs text-muted">No Apache ProxyPass route points to this process{proxies.data.remote && proxies.data.hosts?.length ? ` (looked for targets ${proxies.data.hosts.join(", ")} on these ports)` : ""}. You can still enter the endpoint prefix below by hand.</div>
-                    : <div className="space-y-1">
-                      {proxies.data.proxies.map((p) => (
-                        <label key={p.id} className="flex items-start gap-2 text-xs">
-                          <input type="checkbox" className="mt-0.5 accent-accent" disabled={!!p.configured || !accessLogs.length}
-                            checked={!!p.configured || selectedProxies.includes(p.id)}
-                            onChange={(e) => setSelectedProxies((current) => e.target.checked ? [...current, p.id] : current.filter((id) => id !== p.id))} />
-                          <span className="min-w-0 flex-1">
-                            <span className="font-medium">{p.vhost ? `${p.vhost} ` : ""}{p.path}</span>
-                            <span className="text-muted"> → :{p.port} · {p.file}</span>
-                            {p.configured && <span className="text-good"> · already visualized as {p.configured.name}</span>}
-                          </span>
-                        </label>
-                      ))}
-                    </div>}
-                  {!accessLogs.length && <div className="text-[11px] text-serious">Select an access log above before creating API visualizations.</div>}
-                  {!!selectedProxies.length && <button type="button" className="btn-primary text-xs" disabled={!accessLogs.length || createProxyApis.isPending}
-                    onClick={() => createProxyApis.mutate()}>
-                    {createProxyApis.isPending ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
-                    Create {selectedProxies.length} selected API visualization{selectedProxies.length === 1 ? "" : "s"}
-                  </button>}
-                </>}
+                : !routes.length ? <div className="text-xs text-muted">No route points to this process. Enter the endpoint prefix by hand.</div>
+                  : <div className="space-y-1.5">
+                    {routes.map((p) => { const taken = takenBy(p), access = p.logs.find((l) => l.type === "access")?.path; return (
+                      <label key={p.id} className={clsx("flex items-start gap-2 text-xs rounded-md border px-2 py-1.5", selectedProxies.includes(p.id) ? "border-accent/60 bg-accent/5" : "border-line", taken ? "opacity-60" : "cursor-pointer")}>
+                        <input type="checkbox" className="mt-0.5 accent-accent" disabled={!!taken} checked={!!taken || selectedProxies.includes(p.id)}
+                          onChange={(e) => pickRoutes(e.target.checked ? [...selectedProxies, p.id] : selectedProxies.filter((id) => id !== p.id))} />
+                        <span className="min-w-0 flex-1">
+                          <span className="font-medium break-all">{p.vhost}{p.whole ? " (whole site)" : <> <span className="font-mono">{p.path}</span></>}</span>
+                          <span className="text-muted"> → :{p.port}</span>
+                          <span className="block text-muted font-mono text-[11px] truncate" title={access}>{access ?? "no access log found"}</span>
+                          {taken && <span className="block text-good">Already visualized as {taken.name}</span>}
+                        </span>
+                      </label>); })}
+                    {!service && picked.length > 1 && !mustSplit && <Segmented value={separate ? "each" : "one"} onChange={(v) => setSeparate(v === "each")}
+                      options={[{ id: "one", label: "One API for all" }, { id: "each", label: "One API each" }]} />}
+                  </div>}
           </div>}
         </div>
         <div className="space-y-3">
           <div>
             <span className="label">Log files</span>
             {!f.server_id ? <div className="input text-muted">Choose a server first</div> : <>
-              <LogFilePicker files={files.data ?? []} loading={files.isLoading} error={files.isError ? String((files.error as any)?.message ?? "") : null} selected={f.log_files} onToggle={toggleFile} />
+              <LogFilePicker onOpen={() => setWantFiles(true)} files={files.data ?? []} loading={files.isFetching && !files.data} error={files.isError ? String((files.error as any)?.message ?? "") : null} selected={f.log_files} onToggle={toggleFile} />
               <div className="mt-2 space-y-1">
                 {f.log_files.map((x) => (
                   <div key={x.path} className="flex items-center gap-2 text-xs rounded-md border border-line px-2 py-1">
@@ -430,7 +470,7 @@ export function ServiceForm({ service, defaultProductId, onClose }: { service?: 
 }
 
 /** Dropdown of the server's live log files with checkboxes; closes after each pick, on outside click and on Esc. */
-function LogFilePicker({ files, loading, error, selected, onToggle }: { files: { path: string; size: number; mtime: number; type: LogFile["type"] }[]; loading: boolean; error: string | null; selected: LogFile[]; onToggle: (path: string, type: LogFile["type"]) => void }) {
+function LogFilePicker({ files, loading, error, selected, onToggle, onOpen }: { onOpen: () => void; files: { path: string; size: number; mtime: number; type: LogFile["type"] }[]; loading: boolean; error: string | null; selected: LogFile[]; onToggle: (path: string, type: LogFile["type"]) => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -443,14 +483,14 @@ function LogFilePicker({ files, loading, error, selected, onToggle }: { files: {
   const isSel = (p: string) => selected.some((x) => x.path === p);
   return (
     <div className="relative" ref={ref}>
-      <button type="button" className="input text-left flex items-center gap-2 text-xs" onClick={() => setOpen(!open)}>
-        {loading ? <><Loader2 size={13} className="animate-spin" />Finding live .log files…</> : <span className="text-muted">{selected.length ? `${selected.length} selected — add or remove…` : "Choose log files…"}</span>}
+      <button type="button" className="input text-left flex items-center gap-2 text-xs" onClick={() => { if (!open) onOpen(); setOpen(!open); }}>
+        {loading ? <><Loader2 size={13} className="animate-spin" />Reading the Apache logs…</> : <span className="text-muted">{selected.length ? `${selected.length} selected — add or remove…` : "Choose log files…"}</span>}
         <ChevronDown size={13} className="ml-auto text-muted" />
       </button>
       {open && (
         <div className="absolute z-40 mt-1 w-full card shadow-xl max-h-72 overflow-y-auto py-1">
           {error && <div className="text-xs text-crit px-3 py-2">{error} — type the path below instead.</div>}
-          {!error && !files.length && <div className="text-xs text-muted px-3 py-2">No recent .log file — type the path below.</div>}
+          {!error && !loading && !files.length && <div className="text-xs text-muted px-3 py-2">No Apache log written this week — type the path below.</div>}
           {files.map((x) => (
             <button key={x.path} type="button" onClick={() => { onToggle(x.path, x.type); setOpen(false); }} className="w-full text-left px-3 py-1.5 text-xs hover:bg-panel2 flex items-center gap-2">
               <span className={clsx("h-4 w-4 rounded border flex items-center justify-center shrink-0", isSel(x.path) ? "bg-accent border-accent text-white" : "border-line")}>{isSel(x.path) && <Check size={11} />}</span>
@@ -466,7 +506,7 @@ function LogFilePicker({ files, loading, error, selected, onToggle }: { files: {
 }
 
 // ============================ ALERT RULE ============================
-export type MetricCat = "server" | "process" | "api";
+export type MetricCat = "server" | "process" | "api" | "security";
 export const METRICS: Record<string, { label: string; unit: string; plain: string; hasThreshold: boolean; cat: MetricCat; scopes: string[] }> = {
   cpu: { label: "CPU usage", unit: "%", plain: "How busy the processor is", hasThreshold: true, cat: "server", scopes: ["global", "group", "server"] },
   ram: { label: "Memory (RAM) usage", unit: "%", plain: "How full the memory is", hasThreshold: true, cat: "server", scopes: ["global", "group", "server"] },
@@ -484,12 +524,15 @@ export const METRICS: Record<string, { label: string; unit: string; plain: strin
   latency_avg: { label: "Average response time", unit: " ms", plain: "Mean time per request", hasThreshold: true, cat: "api", scopes: ["global", "server", "service"] },
   latency_p95: { label: "Slow API (95th percentile)", unit: " ms", plain: "Time 95% of requests finish within", hasThreshold: true, cat: "api", scopes: ["global", "server", "service"] },
   requests_low: { label: "Too few requests per minute", unit: "/min", plain: "Traffic dropped (API may be down)", hasThreshold: true, cat: "api", scopes: ["global", "server", "service"] },
+  threat: { label: "Security threat", unit: "", plain: "Someone attacks SSH, a database, a login or an API, or copies data", hasThreshold: false, cat: "security", scopes: ["global", "group", "server"] },
+  attack_ok: { label: "Attack answered OK", unit: "", plain: "A request for a secret file, admin page or file outside the site got a 2xx answer", hasThreshold: false, cat: "security", scopes: ["global", "group", "server"] },
+  attack_min: { label: "Attack requests per minute", unit: "/min", plain: "On one server: secret files, admin pages, ../ file reads, injection, unknown scripts", hasThreshold: true, cat: "security", scopes: ["global", "group", "server"] },
 };
-export const CAT_LABEL: Record<MetricCat, string> = { server: "Server", process: "Process / service", api: "API requests" };
+export const CAT_LABEL: Record<MetricCat, string> = { server: "Server", process: "Process / service", api: "API requests", security: "Attacks" };
 const SCOPE_LABEL: Record<string, string> = { global: "Everything", group: "A server group", server: "One server", process: "One process (PM2 app / tmux pane / systemd service)", service: "One API" };
 /** Example threshold shown in the empty field of a new rule. */
 const EXAMPLE: Record<string, number> = { cpu: 90, ram: 90, disk: 90, load1: 8, process_cpu: 80, process_mem: 1024, failed_requests: 20, err_5xx: 5,
-  error_rate: 10, latency_avg: 1000, latency_p95: 2000, requests_low: 1 };
+  error_rate: 10, latency_avg: 1000, latency_p95: 2000, requests_low: 1, attack_min: 20 };
 /** First metric offered when the target changes to a kind the current metric does not fit. */
 const DEFAULT_METRIC: Record<string, string> = { process: "process_cpu", service: "failed_requests", global: "cpu", group: "cpu", server: "cpu" };
 

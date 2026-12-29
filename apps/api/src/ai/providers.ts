@@ -129,7 +129,7 @@ async function askLocal(system: string, prompt: string, model?: string, opts: Ge
   if (opts.direct && /qwen/i.test(m) && aiEnv.localApi !== "openai") {
     const raw = `<|im_start|>system\n${system}<|im_end|>\n<|im_start|>user\n${prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`;
     const url = aiEnv.localApi === "generate" ? aiEnv.localUrl : `${aiEnv.localUrl}/api/generate`;
-    const j = await post(url, { model: m, prompt: raw, raw: true, stream: false, keep_alive: "30m", options }, true).catch(() => null);
+    const j = await post(url, { model: m, prompt: raw, raw: true, stream: false, keep_alive: "30m", options }, true).catch((e) => { if (/HTTP 429/.test(String(e?.message))) throw e; return null; });   // too many calls: a second one would only add to them
     const text = j && typeof j.response === "string" ? stripThinking(j.response) : "";
     if (text) return { text, model: String(j.model ?? m), tokensIn: j.prompt_eval_count ?? null, tokensOut: j.eval_count ?? null };
   }

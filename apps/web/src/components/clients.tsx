@@ -110,11 +110,88 @@ function RequestBody({ r }: { r: any }) {
     );
   }
   if (r.payload === undefined || /^(GET|HEAD|OPTIONS)$/i.test(r.method ?? "")) return null;   // no body expected, or a list that never has them
+  return <div className="text-[11px] text-muted mb-2">Request body: {r.body_capture ? "not captured for this request" : "not logged — add a “bodies” log file to this API"}</div>;
+}
+
+/** The parameters sent in the URL, decoded and readable (JSON values laid out); nothing for a URL without any. */
+function QueryParams({ path }: { path?: string | null }) {
+  const i = path?.indexOf("?") ?? -1;
+  if (i < 0) return null;
+  const decode = (s: string) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  const rows = path!.slice(i + 1).split("&").filter(Boolean).map((kv) => {
+    const e = kv.indexOf("=");
+    let v = decode(e < 0 ? "" : kv.slice(e + 1));
+    if (/^[[{]/.test(v)) { try { v = JSON.stringify(JSON.parse(v), null, 2); } catch { /* not JSON: as sent */ } }
+    return [decode(e < 0 ? kv : kv.slice(0, e)), v] as const;
+  });
   return (
-    <div className="text-[11px] text-muted mb-2">
-      {r.body_capture
-        ? "Request body: none captured for this request (ModSecurity keeps only the requests it is set to, e.g. failed ones)."
-        : <>Request body: not collected for this API. Apache writes no body to its access log — add Apache's ModSecurity audit log to the API's log files as type <b className="text-ink">bodies</b> (setup: docs/request-bodies.md).</>}
+    <div className="mb-2">
+      <div className="text-[11px] text-muted mb-0.5">Parameters</div>
+      <pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all max-h-60 overflow-auto">{rows.map(([k, v]) => `${k} = ${v}`).join("\n")}</pre>
+    </div>
+  );
+}
+
+/** What a request carried: its URL parameters and its body. */
+export const Payload = ({ r }: { r: any }) => <><QueryParams path={r.path} /><RequestBody r={r} /></>;
+
+/** A status code. (A 401 the client retried with success is a success and never listed.) */
+export const StatusCode = ({ r }: { r: any }) => <b style={{ color: statusColor(r.status) }}>{r.status}</b>;
+
+type AuthRow = { endpoint: string; api: string; calls: number; clients: number; callers: number; ip: string; ips: { ip: string; n: number }[]; who: "one" | "some" | "all" };
+type AuthIp = { ip: string; n: number; endpoints: number; last: number };
+
+/** The 401s of a period that were not retried with success: per endpoint (one client, some of them, or everyone) and per client IP.
+ *  An IP opens its requests read from the log: of that endpoint only, or every path it asked for. Nothing when there are none. */
+export function Unauthorized({ query, win, range, serviceId }: { query: string; win?: { from: number; to: number } | null; range?: string; serviceId?: number }) {
+  const { data } = useQuery<{ total: number; server_id: number | null; ips: AuthIp[]; rows: AuthRow[] }>({
+    queryKey: ["auth-failures", query], queryFn: () => api(`/api/auth-failures?${query}`) });
+  const [view, setView] = useState("endpoints");
+  const [open, setOpen] = useState<string | null>(null);
+  const [page, setPage] = useState(1);
+  const [pick, setPick] = useState<{ ip: string; endpoint?: string } | null>(null);
+  if (!data?.rows.length) return null;
+  const canOpen = data.server_id != null;
+  const IpLink = ({ ip, endpoint, children }: { ip: string; endpoint?: string; children: React.ReactNode }) => canOpen
+    ? <button type="button" className="font-mono hover:underline text-accent" onClick={(e) => { e.stopPropagation(); setPick({ ip, endpoint }); }}>{children}</button>
+    : <span className="font-mono">{children}</span>;
+  return (
+    <div className="rounded-lg border border-line p-3">
+      <div className="flex items-center gap-2 mb-1">
+        <span className="text-sm font-medium">401 Unauthorized</span>
+        <div className="ml-auto"><Segmented value={view} onChange={(v) => { setView(v); setPage(1); }}
+          options={[{ id: "endpoints", label: `Endpoints · ${num(data.total)}` }, { id: "ips", label: `IPs · ${num(data.ips.length)}` }]} /></div>
+      </div>
+      {view === "endpoints" ? (
+        <div className="overflow-x-auto"><table className="w-full text-xs">
+          <thead><tr>{["", "Endpoint", "401s", "Who"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <tbody>{data.rows.map((r) => {
+            const k = `${r.api}|${r.endpoint}`;
+            return [
+              <tr key={k} className="cursor-pointer hover:bg-panel2/60" onClick={() => setOpen(open === k ? null : k)}>
+                <td className="td w-5 text-muted">{open === k ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</td>
+                <td className="td font-mono break-all">{r.endpoint}</td><td className="td tabular-nums">{num(r.calls)}</td>
+                <td className="td whitespace-nowrap">{r.who === "one" ? <>Only <IpLink ip={r.ip} endpoint={r.endpoint}>{r.ip}</IpLink>{r.callers > 1 && <span className="text-muted"> of {num(r.callers)} clients</span>}</>
+                  : r.who === "all" ? <b className="text-crit">Everyone ({num(r.clients)} clients)</b> : <>{num(r.clients)} of {num(r.callers)} clients</>}</td>
+              </tr>,
+              open === k && <tr key={`${k}-o`}><td colSpan={4} className="px-3 pb-2">
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">{r.ips.map((x) => <span key={x.ip}><IpLink ip={x.ip} endpoint={r.endpoint}>{x.ip}</IpLink> <span className="text-muted">× {num(x.n)}</span></span>)}</div>
+              </td></tr>,
+            ];
+          })}</tbody>
+        </table></div>
+      ) : (<>
+        <div className="overflow-x-auto"><table className="w-full text-xs">
+          <thead><tr>{["Client IP", "401s", "Endpoints", "Last 401"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <tbody>{data.ips.slice((page - 1) * 10, page * 10).map((x) => (
+            <tr key={x.ip} className={clsx(canOpen && "cursor-pointer hover:bg-panel2/60")} onClick={() => canOpen && setPick({ ip: x.ip })}>
+              <td className="td font-mono">{x.ip}</td><td className="td tabular-nums font-medium">{num(x.n)}</td>
+              <td className="td tabular-nums">{num(x.endpoints)}</td><td className="td whitespace-nowrap">{dateTime(x.last)}</td>
+            </tr>))}</tbody>
+        </table></div>
+        <Pager page={page} total={data.ips.length} onPage={setPage} noun="IPs" />
+      </>)}
+      {pick && data.server_id != null && <ClientModal base={`/api/servers/${data.server_id}`} ip={pick.ip} range={range ?? "24h"} win={win} endpoint={pick.endpoint} serviceId={serviceId} onClose={() => setPick(null)} />}
     </div>
   );
 }
@@ -124,20 +201,20 @@ export function RequestResponse({ r, serviceId }: { r: any; serviceId?: number }
   return (
     <div className="grid lg:grid-cols-2 gap-3 text-xs">
       <div className="rounded-lg border border-line p-2.5">
-        <div className="font-semibold mb-1">Request <span className="font-normal text-muted">— what the client asked</span></div>
+        <div className="font-semibold mb-1">Request</div>
         <div className="grid grid-cols-[90px_1fr] gap-y-0.5 mb-2">
           <span className="text-muted">Method</span><span className="font-mono">{r.method}</span>
           <span className="text-muted">URL</span><span className="font-mono break-all">{r.path}</span>
           <span className="text-muted">Client</span><span className="font-mono">{r.ip ?? r.client_ip}{r.vhost ? ` → ${r.vhost}` : ""}</span>
           <span className="text-muted">Time</span><span>{dateTime(r.ts)}</span>
         </div>
-        <RequestBody r={r} />
+        <Payload r={r} />
         {r.text && <><div className="text-[11px] text-muted mb-0.5">Access-log line</div><pre className="bg-black/85 text-[#d4d4d4] rounded p-2 text-[11px] whitespace-pre-wrap break-all">{r.text}</pre></>}
       </div>
       <div className="rounded-lg border border-line p-2.5">
-        <div className="font-semibold mb-1">Response <span className="font-normal text-muted">— what the server sent back</span></div>
+        <div className="font-semibold mb-1">Response</div>
         <div className="grid grid-cols-[90px_1fr] gap-y-0.5 mb-2">
-          <span className="text-muted">Status</span><span><b style={{ color: statusColor(r.status) }}>{r.status}</b> {HTTP_TEXT[r.status] ?? ""}</span>
+          <span className="text-muted">Status</span><span><StatusCode r={r} /> {HTTP_TEXT[r.status] ?? ""}</span>
           <span className="text-muted">Size</span><span>{num(r.bytes)} bytes</span>
           <span className="text-muted">Time taken</span><span>{r.duration_us != null ? ms(r.duration_us / 1000) : r.duration_ms != null ? ms(r.duration_ms) : "not in the log format (%D)"}</span>
         </div>
@@ -151,7 +228,7 @@ export function RequestLines({ requests, truncated, serviceId }: { requests: any
   const [page, setPage] = useState(1);
   const [status, setStatus] = useState("all");
   const [open, setOpen] = useState<number | null>(null);
-  const list = useMemo(() => requests.filter((r) => status === "all" || (status === "ok" ? r.status < 400 : status === "4xx" ? r.status >= 400 && r.status < 500 : status === "5xx" ? r.status >= 500 : String(r.status) === status)), [requests, status]);
+  const list = useMemo(() => requests.filter((r) => status === "all" || (status === "ok" ? r.status < 400 || r.retried : status === "4xx" ? r.status >= 400 && r.status < 500 && !r.retried : status === "5xx" ? r.status >= 500 : String(r.status) === status)), [requests, status]);
   const rows = list.slice((page - 1) * 10, page * 10);
   return (
     <div>
@@ -167,9 +244,9 @@ export function RequestLines({ requests, truncated, serviceId }: { requests: any
             <tr key={`r${k}`} className="hover:bg-panel2/60 cursor-pointer" onClick={() => setOpen(open === k ? null : k)} title="Show the request and its response">
               <td className="td w-5 text-muted">{open === k ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</td>
               <td className="td whitespace-nowrap">{dateTime(r.ts)}</td>
-              <td className="td font-mono">{r.method}</td><td className="td font-mono break-all max-w-lg">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</td>
+              <td className="td font-mono">{r.method}</td><td className="td font-mono break-all max-w-lg"><div className="line-clamp-3">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</div></td>
               <td className="td font-mono">{r.ip}</td>
-              <td className="td"><span className="font-semibold" style={{ color: statusColor(r.status) }}>{r.status}</span> <span className="text-muted">{HTTP_TEXT[r.status] ?? ""}</span></td>
+              <td className="td"><StatusCode r={r} /> <span className="text-muted">{HTTP_TEXT[r.status] ?? ""}</span></td>
               <td className="td tabular-nums">{num(r.bytes)} B</td><td className="td">{r.duration_us != null ? ms(r.duration_us / 1000) : "—"}</td>
             </tr>,
             open === k && <tr key={`o${k}`}><td colSpan={8} className="px-3 pb-3"><RequestResponse r={r} serviceId={serviceId} /></td></tr>,
@@ -197,12 +274,16 @@ const perMinuteSeries = (pm: any[]) => [
   { name: "5xx", data: pm.map((m) => [m.t, m.e5] as [number, number]), color: RED },
 ];
 
-/** One client IP: when it came, what it asked for, what it got back. */
-export function ClientModal({ base, ip, range, onClose }: { base: string; ip: string; range: string; onClose: () => void }) {
-  const { data, isLoading, error } = useQuery<any>({ queryKey: ["client", base, ip, range], queryFn: () => api(`${base}/client?ip=${encodeURIComponent(ip)}&range=${range}`) });
+/** One client IP: when it came, what it asked for, what it got back. `win` (ms) instead of `range` for a chosen period;
+ *  `endpoint`: list only its requests to that endpoint at first (one click shows every path). */
+export function ClientModal({ base, ip, range, win, endpoint, serviceId, onClose }: { base: string; ip: string; range: string; win?: { from: number; to: number } | null; endpoint?: string; serviceId?: number; onClose: () => void }) {
+  const when = win ? `from=${win.from}&to=${win.to}` : `range=${range}`;
+  const { data, isLoading, error } = useQuery<any>({ queryKey: ["client", base, ip, when], queryFn: () => api(`${base}/client?ip=${encodeURIComponent(ip)}&${when}`) });
+  const [ep, setEp] = useState<string | null>(endpoint ?? null);
+  const shown = useMemo(() => (ep ? (data?.requests ?? []).filter((r: any) => r.endpoint === ep) : data?.requests ?? []), [data, ep]);
   const exact = (data?.hours ?? []).reduce((a: any, h: any) => ({ total: a.total + h.total, ok: a.ok + h.ok, e4: a.e4 + h.err_4xx, e5: a.e5 + h.err_5xx, paths: Math.max(a.paths, h.paths) }), { total: 0, ok: 0, e4: 0, e5: 0, paths: 0 });
   return (
-    <Modal wide="xl" title={<span className="font-mono">{ip} <span className="font-sans text-sm text-muted font-normal">· last {range}</span></span>} onClose={onClose}>
+    <Modal wide="xl" title={<span className="font-mono">{ip} <span className="font-sans text-sm text-muted font-normal">· {win ? windowLabel(win.from, win.to) : `last ${range}`}</span></span>} onClose={onClose}>
       {isLoading ? <div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" />Reading this client's requests from the log…</div>
         : error ? <div className="text-sm text-crit">{(error as any).message}</div> : data && <div className="space-y-4">
           <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-sm">
@@ -211,12 +292,15 @@ export function ClientModal({ base, ip, range, onClose }: { base: string; ip: st
           </div>
           {data.perMinute.length > 0 && <div><div className="text-sm font-medium mb-1">Requests per minute</div><TimeChart dots height={170} valueFormat={countFmt} series={perMinuteSeries(data.perMinute)} /></div>}
           <div className="grid lg:grid-cols-2 gap-4">
-            <div><div className="text-sm font-medium mb-1">Endpoints it requested</div>{data.endpoints.length ? <ClassTable rows={data.endpoints} label="Endpoint" /> : <div className="text-xs text-muted">None found in the log.</div>}</div>
+            <div><div className="text-sm font-medium mb-1">Endpoints it requested</div>{data.endpoints.length ? <ClassTable rows={data.endpoints} label="Endpoint" onPick={setEp} /> : <div className="text-xs text-muted">None found in the log.</div>}</div>
             <div><div className="text-sm font-medium mb-1">Status codes</div><CodeTable codes={data.codes} /></div>
           </div>
-          <div><div className="text-sm font-medium mb-1">Its requests <span className="text-xs text-muted font-normal">· click one to see the request and the response it got</span></div>
+          <div><div className="flex flex-wrap items-center gap-2 mb-1"><span className="text-sm font-medium">Its requests</span>
+              {ep ? <span className="inline-flex items-center gap-1.5 text-xs rounded-full bg-panel2 px-2 py-0.5">only <span className="font-mono break-all">{ep}</span>
+                <button type="button" className="text-accent hover:underline" onClick={() => setEp(null)}>show all paths</button></span>
+                : <span className="text-xs text-muted">· every path</span>}</div>
             {!data.connected ? <div className="text-xs text-serious">The server is not connected — only the hourly totals above are available.</div>
-              : <RequestLines requests={data.requests} truncated={data.truncated} serviceId={/^\/api\/omn-services\/(\d+)$/.exec(base) ? Number(/(\d+)$/.exec(base)![1]) : undefined} />}
+              : <RequestLines key={ep ?? ""} requests={shown} truncated={data.truncated} serviceId={serviceId ?? (/^\/api\/omn-services\/(\d+)$/.exec(base) ? Number(/(\d+)$/.exec(base)![1]) : undefined)} />}
           </div>
         </div>}
     </Modal>

@@ -2,18 +2,15 @@ import type { FastifyInstance } from "fastify";
 import { q, one } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import { shQuote } from "../ssh/transport.js";
-import { parseAccessLine, maskSecrets, apiMatcher, logFilesOf } from "../omn/tailer.js";
+import { parseAccessLine, maskSecrets, apiMatcher, logFilesOf, withRetries, type AccessLine } from "../omn/tailer.js";
 import { normalizeEndpoint, methodSql } from "../omn/endpoint.js";
 import { windowOf } from "./range.js";
+import { isScan, domainRates } from "../omn/rate.js";
+import { attackView } from "../omn/attacks.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
 import { apacheTime } from "./misc.js";
 
-/** A client that looks like a scan: it keeps asking for things that do not exist / are refused —
- *  30+ requests with at least half answered 4xx, or 20+ different URLs with at least a third answered 4xx.
- *  A busy client whose requests succeed (e.g. a map app loading many tiles) is never a scan. */
-const isScan = (c: { total: number; err_4xx: number; paths: number }) =>
-  c.total >= 30 && (c.err_4xx / c.total >= 0.5 || (c.paths >= 20 && c.err_4xx / c.total >= 0.33));
 
 const LINE_CAP = 20000;   // lines read from the log per request (newest kept)
 
@@ -41,25 +38,33 @@ function clientTable(scope: string, args: unknown[], from: number, to: number, o
 async function grepLogs(agent: { exec: (c: string, t?: number) => Promise<{ stdout: string }> }, files: string[], patterns: string[]) {
   const pats = patterns.map((p) => `-e ${shQuote(p)}`).join(" ");
   const parts = files.flatMap((f) => [`${f}.1`, f]).map((f) => `timeout 25 grep -a -h -F ${pats} -- ${shQuote(f)} 2>/dev/null`);
-  const res = await agent.exec(`{ ${parts.join("; ")}; } | tail -n ${LINE_CAP} | cut -c1-3000`, 40000);
+  const res = await agent.exec(`{ ${parts.join("; ")}; } | tail -n ${LINE_CAP} | cut -c1-12000`, 40000);
   return res.stdout.split("\n").filter(Boolean);
 }
 
 /** Lines → parsed requests in [from, to), newest first, with summaries by status / endpoint / client / minute. */
 function summarize(lines: string[], from: number, to: number, keep: (a: ReturnType<typeof parseAccessLine> & {}) => boolean = () => true) {
-  const reqs: any[] = [];
+  const reqs: any[] = [], text = new Map<AccessLine, string>();
+  const counted = withRetries((a) => {
+    const l = text.get(a)!;
+    const last = a.tail.trim().split(/\s+/).pop();
+    reqs.push({ ts: a.when, tzo: a.tzo, status: a.status, retried: a.retried, method: a.method, path: maskSecrets(a.path), endpoint: normalizeEndpoint(a.path), ip: a.ip, vhost: a.vhost || null,
+      bytes: a.bytes, duration_us: last && /^\d+$/.test(last) ? Number(last) : null, text: maskSecrets(l) });
+  });
   for (const l of lines) {
     const a = parseAccessLine(l);
     if (!a || a.when < from || a.when >= to || !keep(a)) continue;
-    const last = a.tail.trim().split(/\s+/).pop();
-    reqs.push({ ts: a.when, tzo: a.tzo, status: a.status, method: a.method, path: maskSecrets(a.path), endpoint: normalizeEndpoint(a.path), ip: a.ip, vhost: a.vhost || null,
-      bytes: a.bytes, duration_us: last && /^\d+$/.test(last) ? Number(last) : null, text: maskSecrets(l) });
+    text.set(a, l);
+    counted.add(a);
   }
+  counted.end();
   reqs.sort((x, y) => y.ts - x.ts);
+  const listed = reqs.filter((r) => !r.retried);   // a 401 retried with success is counted as a success, never listed
   const codes = new Map<number, number>(), eps = new Map<string, any>(), ips = new Map<string, any>(), minutes = new Map<number, any>();
   for (const r of reqs) {
-    codes.set(r.status, (codes.get(r.status) ?? 0) + 1);
-    const cls = r.status >= 500 ? "e5" : r.status >= 400 ? "e4" : "ok";
+    const code = r.retried ?? r.status;
+    codes.set(code, (codes.get(code) ?? 0) + 1);
+    const cls = r.status >= 500 ? "e5" : r.status >= 400 && !r.retried ? "e4" : "ok";
     for (const [m, k] of [[eps, r.endpoint], [ips, r.ip]] as const) {
       const x = m.get(k) ?? { key: k, total: 0, ok: 0, e4: 0, e5: 0 };
       x.total++; x[cls]++; m.set(k, x);
@@ -70,7 +75,7 @@ function summarize(lines: string[], from: number, to: number, keep: (a: ReturnTy
   }
   const top = (m: Map<string, any>) => [...m.values()].sort((a, b) => b.total - a.total).slice(0, 50);
   return {
-    total: reqs.length, requests: reqs.slice(0, 3000), truncated: reqs.length > 3000,
+    total: reqs.length, requests: listed.slice(0, 3000), truncated: listed.length > 3000,
     codes: [...codes.entries()].map(([status, n]) => ({ status, n })).sort((a, b) => b.n - a.n),
     endpoints: top(eps), clients: top(ips), perMinute: [...minutes.values()].sort((a, b) => a.t - b.t),
   };
@@ -105,6 +110,20 @@ const logStem = (p: string) => (p.split("/").pop() ?? "").replace(/\.log(\.\d+)?
 const QUIET_MS = 15 * 60000;
 
 export async function trafficRoutes(app: FastifyInstance) {
+  /** Rate-limit numbers per domain over 24 h / 3 d / 7 d: real visitors per minute and requests per IP (minute, 10 s). */
+  app.get<{ Querystring: { range?: string } }>("/api/rate-limits", async (req) => {
+    const sec = ({ "24h": 86400, "3d": 3 * 86400, "7d": 7 * 86400 } as Record<string, number>)[req.query.range ?? "7d"] ?? 7 * 86400;
+    const to = Math.floor(Date.now() / 1000);
+    return domainRates(to - sec, to);
+  });
+
+  /** Attacks seen in the access logs over 24 h / 3 d / 7 d: attacker IPs, the paths they asked for, the answers. */
+  app.get<{ Querystring: { range?: string; server?: string } }>("/api/attacks", async (req) => {
+    const sec = ({ "24h": 86400, "3d": 3 * 86400, "7d": 7 * 86400 } as Record<string, number>)[req.query.range ?? "7d"] ?? 7 * 86400;
+    const to = Math.floor(Date.now() / 1000);
+    return attackView(to - sec, to, req.query.server ? Number(req.query.server) : undefined);
+  });
+
   /** Are the API's log files still written, do their lines carry a response time (%D), and did Apache move the site to
    *  another file in the same folder (same base name, written more recently)? → the API page offers to add it. */
   app.get<{ Params: { id: string } }>("/api/omn-services/:id/log-health", async (req, reply) => {

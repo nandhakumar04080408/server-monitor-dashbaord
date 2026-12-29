@@ -59,17 +59,40 @@ export function endpointTable(serviceIds: number[], from: number, to: number, op
   return { rows, total };
 }
 
-/** Status class filter for request rows. */
+/** Who gets the 401s of some APIs, per endpoint (busiest first): one client, some, or every client that calls it; and per client
+ *  IP (most 401s first). 401s retried with success are not among them. From the kept request rows, only when the failed calls
+ *  are opened. `server_id`: where an IP's requests can be read back from the log. */
+export function authFailures(serviceIds: number[], from: number, to: number) {
+  const ids = inList(serviceIds), span = `r.service_id IN ${ids} AND r.ts >= $1 AND r.ts < $2`;
+  const rows = q<{ ep: number; ip: string; n: number }>(`SELECT r.ep_id AS ep, r.client_ip AS ip, count(*) AS n FROM api_requests r
+    WHERE ${span} AND r.status = 401 AND NOT r.retried GROUP BY 1, 2 ORDER BY n DESC`, [from, to]);
+  const eps = new Map<number, { calls: number; ips: string[]; per: { ip: string; n: number }[] }>();
+  for (const r of rows) { const e = eps.get(r.ep) ?? eps.set(r.ep, { calls: 0, ips: [], per: [] }).get(r.ep)!; e.calls += r.n; e.ips.push(r.ip); e.per.push({ ip: r.ip, n: r.n }); }
+  const top = [...eps].sort((a, b) => b[1].calls - a[1].calls);
+  const ips = q<{ ip: string; n: number; endpoints: number; last: number }>(`SELECT r.client_ip AS ip, count(*) AS n, count(DISTINCT r.ep_id) AS endpoints, max(r.ts) AS last
+    FROM api_requests r WHERE ${span} AND r.status = 401 AND NOT r.retried GROUP BY 1 ORDER BY n DESC, last DESC LIMIT 100`, [from, to]).map((r) => ({ ...r, last: r.last * 1000 }));   // ms, as the other times
+  const server = serviceIds.length ? one<{ id: number }>(`SELECT server_id AS id FROM omn_services WHERE id IN ${ids} LIMIT 1`)?.id ?? null : null;
+  return { total: top.length, server_id: server, ips, rows: top.slice(0, 10).map(([ep, e]) => {
+    const name = one<{ endpoint: string; api: string }>("SELECT e.endpoint, o.name AS api FROM api_endpoints e JOIN omn_services o ON o.id = e.service_id WHERE e.id=$1", [ep]);
+    // the clients the same endpoint answered well meanwhile (method 7 = OPTIONS: the browser's preflight needs no login)
+    const ok = q<{ ip: string }>(`SELECT DISTINCT r.client_ip AS ip FROM api_requests r WHERE ${span} AND r.ep_id = $3 AND (r.status < 400 OR r.retried) AND r.method <> 7`, [from, to, ep]).map((r) => r.ip);
+    const callers = new Set([...ok, ...e.ips]).size;
+    return { endpoint: name?.endpoint ?? null, api: name?.api ?? null, calls: e.calls, clients: e.ips.length, callers, ip: e.ips[0], ips: e.per.slice(0, 50),
+      who: e.ips.length === 1 ? "one" : ok.length === 0 ? "all" : "some" };
+  }) };
+}
+
+/** Status class filter for request rows. A 401 retried with success counts as a success. */
 export function statusCond(status: string | undefined, emptyBytes = 0): string {
   switch (status) {
-    case "ok": return emptyBytes > 0 ? `AND status < 400 AND NOT (status = 200 AND bytes < ${emptyBytes | 0})` : "AND status < 400";
-    case "failed": return emptyBytes > 0 ? `AND (status >= 400 OR (status = 200 AND bytes < ${emptyBytes | 0}))` : "AND status >= 400";
+    case "ok": return emptyBytes > 0 ? `AND (status < 400 OR retried) AND NOT (status = 200 AND bytes < ${emptyBytes | 0})` : "AND (status < 400 OR retried)";
+    case "failed": return emptyBytes > 0 ? `AND ((status >= 400 AND NOT retried) OR (status = 200 AND bytes < ${emptyBytes | 0}))` : "AND status >= 400 AND NOT retried";
     case "2xx": return "AND status BETWEEN 200 AND 299";
     case "3xx": return "AND status BETWEEN 300 AND 399";
-    case "4xx": return "AND status BETWEEN 400 AND 499";
+    case "4xx": return "AND status BETWEEN 400 AND 499 AND NOT retried";
     case "5xx": return "AND status >= 500";
     case "empty_200": return `AND status = 200 AND bytes < ${Math.max(1, emptyBytes | 0)}`;
-    default: return /^\d{3}$/.test(status ?? "") ? `AND status = ${Number(status)}` : "";
+    default: return /^\d{3}$/.test(status ?? "") ? `AND status = ${Number(status)} AND NOT retried` : "";
   }
 }
 

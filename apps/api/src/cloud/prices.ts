@@ -79,11 +79,29 @@ function cached<T>(key: string, ttl = PRICE_TTL): T | null | undefined {
 }
 const store = (key: string, v: unknown) => run("INSERT INTO azure_prices(key, json, at) VALUES ($1,$2,$3) ON CONFLICT(key) DO UPDATE SET json=excluded.json, at=excluded.at", [key, JSON.stringify(v ?? {}), Date.now()]);
 
+/** The price list refuses bursts (HTTP 429): one request at a time, GAP_MS apart; a 429 waits (its Retry-After, else
+ *  5 s, 10 s, 20 s) and tries again; still refused, the rest waits for the next run (the prices read stay cached). */
+const GAP_MS = 500, RETRIES = 3;
+export const _pace = { last: 0, sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
+export class PriceListBusy extends Error {}
+async function paced(url: string): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const wait = _pace.last + GAP_MS - Date.now();
+    if (wait > 0) await _pace.sleep(wait);
+    _pace.last = Date.now();
+    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(20000) });
+    if (res.status !== 429 && res.status !== 503) return res;
+    if (attempt >= RETRIES) throw new PriceListBusy(`Azure price list busy (HTTP ${res.status}, too many requests): the rest is read on the next run`);
+    const after = Number(res.headers.get("retry-after"));
+    await _pace.sleep(Math.min(60, after > 0 ? after : 5 * 2 ** attempt) * 1000);
+  }
+}
+
 async function retail(currency: string, filter: string): Promise<any[]> {
   const items: any[] = [];
   let url: string | null = `https://prices.azure.com/api/retail/prices?currencyCode='${encodeURIComponent(currency)}'&$filter=${encodeURIComponent(filter)}`;
   for (let page = 0; url && page < 5; page++) {
-    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(20000) });
+    const res = await paced(url);
     if (!res.ok) throw new Error(`Azure price list: HTTP ${res.status}`);
     const j: any = await res.json();
     items.push(...(j.Items ?? []));
@@ -134,10 +152,11 @@ export function resInfo<T extends VmInfo | DiskInfo | NicInfo | IpInfo>(id: stri
   const j = parseJson(r.json);
   return { info: j && Object.keys(j).length ? (j as T) : null, error: r.error };
 }
-async function readInfo(id: string): Promise<void> {
+/** `fresh`: ask Azure now, whatever was read before (a resource may have been deleted since). */
+async function readInfo(id: string, fresh = false): Promise<void> {
   const key = id.toLowerCase();
   const prev = one<{ at: number }>("SELECT at FROM azure_res_info WHERE resource=$1", [key]);
-  if (prev && Date.now() - Number(prev.at) < INFO_TTL) return;
+  if (!fresh && prev && Date.now() - Number(prev.at) < INFO_TTL) return;
   let json: unknown = {}, error: string | null = null;
   try {
     if (/\/virtualmachines\/[^/]+$/.test(key)) {
@@ -171,10 +190,11 @@ async function readInfo(id: string): Promise<void> {
 
 const NIC_OF = /^(.*\/networkinterfaces\/[^/]+)\/ipconfigurations\//;
 /** Reads from Azure what really uses these disks / network cards / public IPs (and the VMs named), for partOwner.
- *  Kept 20 hours like the other properties; needs the Reader role (without it each is "unknown"). */
+ *  Always asked again (`fresh`), never from an earlier answer: one may have been deleted or attached since. They are the
+ *  few suspected leftovers only. Needs the Reader role (without it each is "unknown"). */
 export async function readParts(ids: string[]): Promise<void> {
   if (azureMissing().length) return;
-  for (const id of ids) await readInfo(id).catch(() => undefined);
+  for (const id of ids) await readInfo(id, true).catch(() => undefined);
   for (const id of ids) {
     const i = resInfo<IpInfo>(id)?.info;
     const nic = i?.kind === "ip" && i.usedBy ? NIC_OF.exec(i.usedBy)?.[1] : null;
@@ -222,6 +242,14 @@ export async function prefetchAzure(vmIds: string[], currency: string): Promise<
   if (azureMissing().length) return { errors };
   for (const id of vmIds) await readInfo(id).catch(() => undefined);
   const cur = currency || "USD";
+  let busy = false;   // the price list kept refusing: no more asking this run
+  const price = async (k: string, label: string, get: () => Promise<unknown>) => {
+    if (busy || cached(k) !== undefined) return true;
+    try { store(k, await get()); return true; } catch (e: any) {
+      if (e instanceof PriceListBusy) { busy = true; errors.push(e.message); } else errors.push(`price ${label}: ${e?.message ?? e}`);
+      return false;
+    }
+  };
   for (const id of vmIds) {
     const vm = resInfo<VmInfo>(id);
     if (vm?.error) { errors.push(`${id.split("/").pop()}: ${vm.error}`); continue; }
@@ -230,19 +258,13 @@ export async function prefetchAzure(vmIds: string[], currency: string): Promise<
     for (const d of info.disks) await readInfo(d).catch(() => undefined);
     const spec = parseSize(info.size);
     const sizes = [info.size, ...(spec ? candidates(spec).map((c) => c.size) : [])];
-    for (const s of sizes) {
-      const k = priceKey("vm", info.location, s, cur, info.os);
-      if (cached(k) !== undefined) continue;
-      try { store(k, await fetchVmPrice(info.location, s, cur, info.os)); } catch (e: any) { errors.push(`price ${s}: ${e?.message ?? e}`); break; }
-    }
+    for (const s of sizes) if (!(await price(priceKey("vm", info.location, s, cur, info.os), s, () => fetchVmPrice(info.location, s, cur, info.os)))) break;
     for (const d of info.disks) {
       const di = resInfo<DiskInfo>(d)?.info;
       if (!di?.sku) continue;
       for (const sku of [diskTierAs(di.sku, di.tier, di.sizeGb, "P"), diskTierAs(di.sku, di.tier, di.sizeGb, "E"), diskTierAs(di.sku, di.tier, di.sizeGb, "S")]) {
         if (!sku) continue;
-        const k = priceKey("disk", di.location || info.location, sku, cur);
-        if (cached(k) !== undefined) continue;
-        try { store(k, await fetchDiskPrice(di.location || info.location, sku, cur)); } catch (e: any) { errors.push(`price ${sku}: ${e?.message ?? e}`); break; }
+        if (!(await price(priceKey("disk", di.location || info.location, sku, cur), sku, () => fetchDiskPrice(di.location || info.location, sku, cur)))) break;
       }
     }
   }

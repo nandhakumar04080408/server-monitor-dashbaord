@@ -27,20 +27,23 @@ export const accessStatus = (l: string) => Number(l.match(/" (\d{3}) /)?.[1] ?? 
 export const isAccessFailure = (l: string) => accessStatus(l) >= 400;
 export const isErrorLine = (l: string) => /error|exception|fail|fatal|unhandled|ECONN|EADDR|ETIMEDOUT|\b5\d\d\b/i.test(l);
 
-/** Live lines from a process (PM2 log files / journalctl / tmux screen) or an API access log, via the WebSocket. */
-export function useLogStream(src: Source | null, paused = false) {
+/** Live lines from a process (PM2 log files / journalctl / tmux screen) or an API access log, via the WebSocket.
+ *  Paused (the default on every page) means not subscribed at all: nothing is read on the server until Play. */
+export function useLogStream(src: Source | null, paused = true) {
   const [lines, setLines] = useState<LogLine[]>([]);
   const [error, setError] = useState<string | null>(null);
   const key = src ? (src.serviceId ? `svc-${src.serviceId}-${src.file ?? ""}-${src.apiOnly === false ? "all" : "api"}` : `proc-${src.processId}`) : "";
   const subId = useMemo(() => `logs-${key}-${Math.random().toString(36).slice(2)}`, [key]);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
+  useEffect(() => { setLines([]); setError(null); }, [subId]);
   useEffect(() => {
+    if (!src || paused) return;
+    // Play starts afresh with the recent lines the server sends first
     setLines([]); setError(null);
-    if (!src) return;
     send({ type: "logs:subscribe", subId, ...src });
     return () => send({ type: "logs:unsubscribe", subId });
-  }, [subId]); // eslint-disable-line
+  }, [subId, paused]); // eslint-disable-line
   useWsMessages((type, data) => {
     if (data?.subId !== subId) return;
     if (type === "logs:error") setError(data.error);
@@ -86,7 +89,7 @@ export function LogBox({ lines, filter, height = "60vh", paused, isBad = isError
   return (
     <pre ref={box} style={{ height }} className="bg-black/85 text-[#d4d4d4] rounded-lg p-3 text-[11px] leading-relaxed font-mono overflow-auto whitespace-pre-wrap">
       {shown.length ? shown.slice(-2000).map((l, i) => <div key={i} className={isBad(l.text) ? "text-[#ff8a8a]" : /warn/i.test(l.text) ? "text-[#ffd479]" : ""}>{l.text}</div>)
-        : <span className="text-[#888]">{empty ?? "Waiting for log lines…"}</span>}
+        : <span className="text-[#888]">{paused ? "Paused. Press Play to watch live." : empty ?? "Waiting for log lines…"}</span>}
     </pre>
   );
 }
@@ -100,7 +103,7 @@ const download = (lines: LogLine[], name: string) => {
 export function LogViewer({ processId, title, onClose, initialTab = "live" }: { processId: number; title: string; onClose: () => void; initialTab?: "live" | "search" }) {
   const [tab, setTab] = useState<"live" | "search">(initialTab);
   const { data: files = [] } = useQuery<LogFile[]>({ queryKey: ["log-sources", "proc", processId], queryFn: () => api(`/api/log-sources?processId=${processId}`) });
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(true);
   const [filter, setFilter] = useState("");
   const [sec, setSec] = useState(10);
   const { lines, error } = useLogStream(tab === "live" ? { processId } : null, paused);
@@ -115,7 +118,7 @@ export function LogViewer({ processId, title, onClose, initialTab = "live" }: { 
       <div className="flex flex-wrap items-center gap-2 mb-2">
         <input className="input flex-1 min-w-[160px]" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <IntervalInput value={sec} onChange={setSec} />
-        <button className="btn" onClick={() => setPaused(!paused)}>{paused ? <><Play size={14} />Resume</> : <><Pause size={14} />Pause</>}</button>
+        <button className="btn" onClick={() => setPaused(!paused)}>{paused ? <><Play size={14} />Play</> : <><Pause size={14} />Pause</>}</button>
         <button className="btn" onClick={() => download(lines, title)}><Download size={14} />Save</button>
       </div>
       {series[0].data.length > 1 && <TimeChart height={140} valueFormat={(v) => (Number.isInteger(v) ? String(v) : "")} series={series} />}

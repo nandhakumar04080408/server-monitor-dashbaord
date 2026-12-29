@@ -27,6 +27,8 @@ export interface ServerRow {
 
 interface ProcMem {
   id: number; kind: string; key: string; display_name: string; space: string; monitored: boolean; hidden: boolean;
+  /** stopped or removed on purpose: not monitored while down, monitored again once it runs (pause.ts) */
+  paused?: boolean;
   status: string; raw_status?: string; restarts: number; cpu?: number; mem_mb?: number; state: any; last_capture: string | null;
   sig?: string; writtenAt?: number;
   /** how it was started: JSON {cmd, cwd, user} — the last one seen while it ran (kept when it stops / vanishes) */
@@ -49,14 +51,22 @@ function launchOf(o: { kind: string; space: string; state: any }, loginUser: str
     // the program running in the pane (not the shell around it), oldest first
     const procs = [...(st.processes ?? [])].filter((p: any) => !SHELLS.test(String(p.comm ?? ""))).sort((a: any, b: any) => (b.etimes ?? 0) - (a.etimes ?? 0));
     cmd = procs[0]?.args || (st.command && !SHELLS.test(st.command) ? st.command : "");
-    if (!cmd) return null;
     cwd = st.path ?? "";
+    // only a shell runs in it: its folder is still worth knowing (the program last seen in it is kept, see mergeLaunch)
+    if (!cmd && !cwd) return null;
     user = st.owner ?? "";
   } else if (o.kind === "systemd") {
     if (!st.execStart) return null;
     cmd = st.execStart; cwd = st.workDir ?? ""; user = "";
   } else return null;
   return JSON.stringify({ cmd: String(cmd).slice(0, 2000), cwd: String(cwd).slice(0, 500), user });
+}
+/** The launch to keep: a pane where only a shell runs (no command) keeps the program last seen in it. */
+export function mergeLaunch(fresh: string | null, known: string | null): string | null {
+  if (!fresh) return known;
+  if (!known) return fresh;
+  try { if (!JSON.parse(fresh).cmd && JSON.parse(known).cmd) return known; } catch { /* */ }
+  return fresh;
 }
 interface PaneCapture { ts: number; screen: string }
 
@@ -88,7 +98,8 @@ export interface LiveState {
   /** Why the server is "getting busy" / "needs attention": each resource over its level, with the level used. */
   reasons: { resource: "cpu" | "ram" | "disk"; value: number; level: "warning" | "critical"; threshold: number }[];
   /** Monitored processes that are stopped / failed / gone right now. */
-  problems: { id: number; kind: string; name: string; status: string; detail: string }[];
+  /** monitored processes that are down; `cmd` / `cwd` / `user`: how it was last started (to start it again, or to see it was removed on purpose) */
+  problems: { id: number; kind: string; name: string; status: string; detail: string; cmd?: string; cwd?: string; user?: string }[];
   /** PM2 per space: running (N apps) / no daemon / not readable. */
   pm2: { space: string; state: "running" | "down" | "error"; apps: number; detail: string }[];
 }
@@ -109,6 +120,9 @@ export class ServerAgent {
   private backoff = 5000;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private watchdog: NodeJS.Timeout | null = null;
+  /** which PM2 apps / tmux panes run (their ids): the proxy routes are matched to ports again only when this changes */
+  private runningSig = "";
+  private proxyTimers: NodeJS.Timeout[] = [];
   private lastFrameAt = 0;
   private lastStderr = "";
   private sudoFallback = false;
@@ -159,14 +173,16 @@ export class ServerAgent {
 
   async start() {
     this.stopped = false;
-    const rows = q<ProcMem>("SELECT id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state, last_capture FROM processes WHERE server_id=$1", [this.row.id]);
-    this.procs = new Map(rows.map((p) => [`${p.kind}|${p.key}`, p]));
+    // launch is read as text (AS lj): the row mapper would turn a "launch" column into an object
+    const rows = q<ProcMem & { lj: string | null }>("SELECT id, kind, key, display_name, space, monitored, hidden, paused, status, raw_status, restarts, cpu, mem_mb, state, last_capture, launch AS lj FROM processes WHERE server_id=$1", [this.row.id]);
+    this.procs = new Map(rows.map(({ lj, ...p }) => [`${p.kind}|${p.key}`, { ...p, launch: lj }]));
     this.watchdog = setInterval(() => this.checkWatchdog(), 5000);
     void this.run();
   }
 
   async stop() {
     this.stopped = true;
+    for (const t of this.proxyTimers) clearTimeout(t);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.watchdog) clearInterval(this.watchdog);
     this.stream?.kill();
@@ -291,10 +307,11 @@ export class ServerAgent {
       const GB = 1024 ** 3;
 
       await this.syncProcesses(f);
-      if (firstFrame) {
-        void syncServerProxies(this.row.id, (cmd, ms) => this.exec(cmd, ms))
-          .catch((e) => console.error(`[${this.row.name}] auto-proxy sync error`, e));
-      }
+      // which process serves each proxied address: read on connect, then only after an app started, stopped or moved
+      // (e.g. from a tmux pane to PM2) — the list above is read anyway, so noticing it costs nothing
+      const sig = this.runningProcs();
+      if (firstFrame) { this.runningSig = sig; this.syncProxies(); }
+      else if (sig !== this.runningSig) { this.runningSig = sig; this.syncProxiesSoon(); }
 
       const counts: LiveState["counts"] = {};
       for (const p of this.procs.values()) {
@@ -310,7 +327,9 @@ export class ServerAgent {
       for (const p of this.procs.values()) {
         if (!p.monitored || p.hidden || !["failed", "stopped", "missing"].includes(p.status)) continue;
         if (p.kind === "systemd" && !this.row.systemd_show_all && !p.monitored) continue;
-        problemList.push({ id: p.id, kind: p.kind, name: p.display_name, status: p.status, detail: p.raw_status ?? "" });
+        let l: { cmd?: string; cwd?: string; user?: string } = {};
+        try { l = typeof p.launch === "string" ? JSON.parse(p.launch) : (p.launch ?? {}); } catch { /* none */ }
+        problemList.push({ id: p.id, kind: p.kind, name: p.display_name, status: p.status, detail: p.raw_status ?? "", cmd: l.cmd, cwd: l.cwd, user: l.user });
       }
       const reasons: LiveState["reasons"] = [];
       for (const [resource, v] of [["cpu", cpu], ["ram", ram], ["disk", disk]] as const) {
@@ -479,13 +498,13 @@ export class ServerAgent {
         // the exact start command / folder: recorded when first seen and on every change (kept when it stops — no command then)
         // in memory once seen; processes preloaded at start-up carry no launch yet → read the stored one (no duplicate history entry)
         const known = prev && prev.launch !== undefined ? prev.launch : (one<{ lj: string | null }>("SELECT launch AS lj FROM processes WHERE id=$1", [id])?.lj ?? null);
-        const launch = launchOf(o, this.row.username);
+        const launch = mergeLaunch(launchOf(o, this.row.username), known);
         if (launch && launch !== known) {
           run("UPDATE processes SET launch=$2 WHERE id=$1", [id, launch]);
           run("INSERT OR REPLACE INTO process_launches(process_id, ts, launch) VALUES ($1,$2,$3)", [id, now, launch]);
         }
         const cur: ProcMem = {
-          id: id!, kind: o.kind, key: o.key, display_name: o.display_name, space: o.space, monitored, hidden: prev?.hidden ?? false,
+          id: id!, kind: o.kind, key: o.key, display_name: o.display_name, space: o.space, monitored, hidden: prev?.hidden ?? false, paused: prev?.paused ?? false,
           status: o.status, raw_status: o.raw_status, restarts: o.restarts, cpu: o.cpu, mem_mb: o.mem_mb, state: o.state,
           last_capture: prev?.last_capture ?? null, sig, writtenAt, launch: launch ?? known,
         };
@@ -504,6 +523,12 @@ export class ServerAgent {
               run("UPDATE processes SET last_capture=$2 WHERE id=$1", [cur.id, cap]);
             }
           }
+        }
+        // stopped or removed on purpose, and running again: monitored again from now on (back in the list if it was removed)
+        if (cur.paused && cur.status === "running") {
+          run("UPDATE processes SET monitored=1, hidden=0, paused=0 WHERE id=$1", [cur.id]);
+          Object.assign(cur, { monitored: true, hidden: false, paused: false });
+          console.log(`[${this.row.name}] ${cur.kind} ${cur.display_name} runs again: monitored again`);
         }
         this.procs.set(k, cur);
         if (prev) transitions.push([prev, cur]);
@@ -662,11 +687,41 @@ export class ServerAgent {
 
   setMonitored(processId: number, monitored: boolean) {
     for (const p of this.procs.values()) if (p.id === processId) p.monitored = monitored;
+    this.unlist(processId);
+  }
+
+  /** A process that is no longer monitored, or hidden, leaves the problems now, not at the next frame. */
+  private unlist(processId: number) {
+    const p = this.liveProc(processId);
+    if (!p || (p.monitored && !p.hidden) || !this.live.problems.some((x) => x.id === processId)) return;
+    const problems = this.live.problems.filter((x) => x.id !== processId);
+    const status = !this.live.online ? this.live.status : problems.length ? "critical" : this.live.reasons.length ? "warning" : "healthy";
+    this.live = { ...this.live, problems, status };
+  }
+
+  private runningProcs(): string {
+    return [...this.procs.values()].filter((p) => (p.kind === "pm2" || p.kind === "tmux") && p.status === "running").map((p) => p.id).sort((a, b) => a - b).join(",");
+  }
+  private syncProxies() {
+    if (this.stopped) return;
+    void syncServerProxies(this.row.id, (cmd, ms) => this.exec(cmd, ms)).catch((e) => console.error(`[${this.row.name}] auto-proxy sync error`, e));
+  }
+  /** After a change: once the new app has had time to open its port (30 s), and once more for a slow one (3 min). */
+  private syncProxiesSoon() {
+    for (const t of this.proxyTimers) clearTimeout(t);
+    this.proxyTimers = [30_000, 180_000].map((ms) => { const t = setTimeout(() => this.syncProxies(), ms); t.unref?.(); return t; });
+  }
+
+  /** Paused (pause.ts): not monitored while down; `hidden`: a removed one also leaves the list. */
+  setPaused(processId: number, paused: boolean, hidden = false) {
+    for (const p of this.procs.values()) if (p.id === processId) { p.paused = paused; if (paused) { p.monitored = false; p.hidden = p.hidden || hidden; } }
+    this.unlist(processId);
   }
 
   /** Hidden processes are left out of the dashboard counts (and are never monitored while hidden). */
   setHidden(processId: number, hidden: boolean) {
     for (const p of this.procs.values()) if (p.id === processId) { p.hidden = hidden; if (hidden) p.monitored = false; }
+    this.unlist(processId);
   }
 }
 

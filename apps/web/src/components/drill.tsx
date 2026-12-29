@@ -8,7 +8,7 @@ import type { Paged } from "../lib/types";
 import { Modal, Segmented, Spinner, Empty } from "./ui";
 import { Pager } from "./Pager";
 import { dateTime, ms, num } from "../lib/format";
-import { AppLogAt, RequestResponse } from "./clients";
+import { AppLogAt, Payload, RequestResponse, StatusCode, Unauthorized } from "./clients";
 import { DownloadDialog } from "./DownloadDialog";
 
 const RED = "#dc3c3d", ORANGE = "#f18a59", GREY = "#9c9c9c", GREEN = "#0aac23";
@@ -114,9 +114,9 @@ export function RequestsTable({ serviceId, window: w, range, status: initialStat
             return (
               <tr key={`${r.ts}-${r.seq}`} className={isSel ? "bg-accent/15 ring-1 ring-inset ring-accent/50 cursor-pointer" : "hover:bg-panel2/60 cursor-pointer"} onClick={() => setEntry({ ts: r.ts, seq: r.seq })} title="Open the raw access-log line">
                 <td className="td text-xs whitespace-nowrap">{dateTime(r.ts)}</td>
-                <td className="td"><span className="text-xs font-semibold rounded px-1.5 py-0.5 bg-panel2" style={{ color: statusColor(r.status) }}>{r.status}{r.reason === "empty_200" && " empty"}</span></td>
+                <td className="td"><span className="text-xs font-semibold rounded px-1.5 py-0.5 bg-panel2"><StatusCode r={r} />{r.reason === "empty_200" && " empty"}</span></td>
                 <td className="td text-xs font-mono">{r.method}</td>
-                <td className="td font-mono text-xs break-all max-w-xl">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</td>
+                <td className="td font-mono text-xs break-all max-w-xl"><div className="line-clamp-3">{r.path}{r.vhost && <span className="text-muted"> @{r.vhost}</span>}</div></td>
                 <td className="td text-xs">{ms(r.duration_ms)}</td><td className="td text-xs tabular-nums">{num(r.bytes)}</td>
                 <td className="td font-mono text-xs">{r.client_ip}</td>
                 <td className="td text-right"><FileText size={13} className={isSel ? "text-accent inline" : "text-muted inline"} /></td>
@@ -141,9 +141,10 @@ export function LogEntryModal({ serviceId, ts, seq, url, onClose }: { serviceId?
       {isLoading ? <div className="flex items-center gap-2 text-sm text-muted"><Loader2 size={14} className="animate-spin" />Reading the log file on the server…</div>
         : error ? <div className="text-sm text-crit">{(error as any).message}</div> : data && <>
           <div className="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs mb-3">
-            <KV k="Time" v={dateTime(data.request.ts)} /><KV k="Status" v={<span style={{ color: statusColor(data.request.status) }}>{data.request.status}</span>} />
+            <KV k="Time" v={dateTime(data.request.ts)} /><KV k="Status" v={<StatusCode r={data.request} />} />
             <KV k="Method" v={data.request.method} /><KV k={data.request.endpoint ? "Endpoint" : "Request"} v={data.request.endpoint ?? data.request.path} mono /><KV k="Time taken" v={ms(data.request.duration_ms)} /><KV k="Client" v={data.request.client_ip} mono />
           </div>
+          <Payload r={data.request} />
           <div className="text-xs text-muted mb-1 font-mono">{data.file}{data.found && ` · line ${num(data.line)}`}{data.candidates > 1 && ` · ${data.candidates} identical requests in that second, showing the first`}{data.filtered && <span className="font-sans"> · only this API's lines are shown around it</span>}</div>
           {data.found ? (
             <pre className="bg-black/85 text-[#d4d4d4] rounded-lg p-2 text-[11px] leading-relaxed font-mono whitespace-pre-wrap break-all max-h-[55vh] overflow-auto">
@@ -185,6 +186,7 @@ function FailedView({ serviceId, data, window: w, range }: { serviceId: number; 
       </div>
       <div><div className="text-sm font-medium mb-1">Failing status codes <span className="text-xs text-muted font-normal">click one to list only its calls</span></div><CodeTable codes={codes} onPick={setSt} /></div>
       <div>
+        <div className="mb-4 empty:hidden"><Unauthorized query={`service=${serviceId}&${w ? `from=${w.from}&to=${w.to}` : `range=${range}`}`} win={w} range={range} serviceId={serviceId} /></div>
         <div className="text-sm font-medium mb-1">Failed calls <span className="text-xs text-muted font-normal">{w ? windowLabel(w.from, w.to) : `last ${range}`} · newest first · click one for its access-log line</span></div>
         <RequestsTable key={st} serviceId={serviceId} window={w} range={range} status={st} failedOnly />
       </div>
@@ -312,8 +314,8 @@ export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }
               <tr key={k} className={isSel ? "bg-accent/15 border-l-2 border-l-accent cursor-pointer" : "hover:bg-panel2/60 cursor-pointer"} onClick={() => setOpen(isSel ? null : k)} title="Show the request and the response">
                 <td className={isSel ? "td w-5 text-accent font-bold" : "td w-5 text-muted"}>{isSel ? "▾" : "▸"}</td>
                 <td className="td whitespace-nowrap">{dateTime(r.ts)}</td><td className="td">{r.api}</td><td className="td font-mono">{r.method}</td>
-                <td className="td font-mono break-all max-w-md">{r.path}</td>
-                <td className="td"><b style={{ color: statusColor(r.status) }}>{r.status}</b></td>
+                <td className="td font-mono break-all max-w-md"><div className="line-clamp-3">{r.path}</div></td>
+                <td className="td"><StatusCode r={r} /></td>
                 <td className="td">{ms(r.duration_ms)}</td>
                 <td className="td tabular-nums">{r.cpu != null ? `${r.cpu}%` : "—"}</td><td className="td tabular-nums">{r.mem_mb != null ? `${num(r.mem_mb)} MB` : "—"}</td>
               </tr>,
@@ -324,6 +326,7 @@ export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }
       )}
       {!isLoading && !data?.rows?.length && <div className="text-xs text-muted py-3 text-center">No API calls in this window.</div>}
       <Pager page={data?.page ?? 1} total={data?.total ?? 0} onPage={setPage} noun="calls" />
+      {(status === "failed" || status === "4xx") && <div className="mt-3 empty:hidden"><Unauthorized query={`process=${processId}&from=${from}&to=${to}`} win={{ from, to }} /></div>}
     </div>
   );
 }

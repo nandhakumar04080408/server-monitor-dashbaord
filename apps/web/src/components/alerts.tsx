@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import clsx from "clsx";
-import { Check, CheckCheck, Square, XOctagon, RotateCcw, Gauge, Globe, WifiOff, FileText, Ban, ExternalLink, Cloud } from "lucide-react";
+import { Check, CheckCheck, Square, XOctagon, RotateCcw, Gauge, Globe, WifiOff, FileText, Ban, ExternalLink, Cloud, ShieldAlert } from "lucide-react";
 import { api } from "../lib/api";
 import type { Alert, Paged } from "../lib/types";
 import { Pager } from "./Pager";
@@ -17,11 +17,12 @@ export const CATEGORIES: Record<string, { label: string; Icon: any; plain: strin
   requests: { label: "Failed requests", Icon: Globe, plain: "API errors or slow responses" },
   offline: { label: "Offline", Icon: WifiOff, plain: "Server not reachable" },
   cost: { label: "Cloud cost", Icon: Cloud, plain: "Azure cost over the monthly budget" },
+  security: { label: "Attacks", Icon: ShieldAlert, plain: "Attack answered OK, or many attacks from one IP" },
 };
 
 /** The one source of "active alerts" (not acknowledged yet — acknowledging clears them) — top bar, side pane, Overview, server cards all read this. */
 export function useActiveAlerts() {
-  return useQuery<Alert[]>({ queryKey: ["alerts", "active"], queryFn: () => api("/api/alerts?status=active&limit=500"), refetchInterval: 30000 });
+  return useQuery<Alert[]>({ queryKey: ["alerts", "active"], queryFn: () => api("/api/alerts?status=active&limit=500"), refetchInterval: 120_000 });
 }
 export const STATUS_LABEL: Record<string, string> = { open: "Active", acknowledged: "Acknowledged", resolved: "Resolved", dismissed: "Dismissed" };
 
@@ -29,7 +30,7 @@ export const STATUS_LABEL: Record<string, string> = { open: "Active", acknowledg
 export function AlertList({ query, empty = "No alerts" }: { query: string; empty?: string }) {
   const [page, setPage] = useState(1);
   const qc = useQueryClient();
-  const { data } = useQuery<Paged<Alert>>({ queryKey: ["alerts", "list", query, page], queryFn: () => api(`/api/alerts?${query}&page=${page}&pageSize=10`), refetchInterval: 30000 });
+  const { data } = useQuery<Paged<Alert>>({ queryKey: ["alerts", "list", query, page], queryFn: () => api(`/api/alerts?${query}&page=${page}&pageSize=10`), refetchInterval: 120_000 });
   const [open, setOpen] = useState<number | null>(null);
   const ack = useMutation({ mutationFn: (id: number) => api(`/api/alerts/${id}/ack`, { body: {} }), onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }) });
   return (
@@ -46,6 +47,8 @@ export function AlertList({ query, empty = "No alerts" }: { query: string; empty
 export function alertTarget(a: Alert, serverOnly = true): string | null {
   if (a.process_id && (a.process_server_id ?? a.server_id)) return `/servers/${a.process_server_id ?? a.server_id}/processes/${a.process_id}?alertId=${a.id}${a.category === "requests" ? "&filter=failed" : ""}`;
   if (a.category === "cost") return "/cloud-cost";
+  if (a.snapshot?.threat && a.server_id) return `/security?server=${a.server_id}`;
+  if (a.category === "security") return `/attacks${a.server_id ? `?server=${a.server_id}` : ""}`;
   if (a.server_id && (a.service_id || serverOnly)) return `/servers/${a.server_id}?alertId=${a.id}`;
   return null;
 }

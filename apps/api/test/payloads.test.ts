@@ -66,6 +66,30 @@ test("masks sensitive fields in JSON, form and other bodies; keeps the rest", ()
   assert.equal(isSensitiveKey("api_key"), true);
 });
 
+test("the reply to an attack (part E) is read and masked: what leaked shows, its values never do", async () => {
+  const { maskLeak } = await import("../src/omn/payloads.js");
+  const lines = [
+    "--r1-A--", "[08/Dec/2026:13:02:49 +0530] Zr1 192.0.2.40 51234 10.0.0.5 443",
+    "--r1-B--", "GET /.env HTTP/1.1", "Host: app.example.com", "",
+    "--r1-F--", "HTTP/1.1 200 OK", "Content-Type: text/plain", "",
+    "--r1-E--", "APP_NAME=shop", "DB_PASSWORD=hunter2", "export AWS_SECRET_ACCESS_KEY=AKIAxyz", "DATABASE_URL=postgres://app:s3cret@db.example.com/app",
+    "-----BEGIN RSA PRIVATE KEY-----", "MIIEabc", "-----END RSA PRIVATE KEY-----",
+    "--r1-Z--",
+  ];
+  const [p] = parseAll(lines);
+  assert.equal(p.path, "/.env");
+  assert.equal(p.status, 200);
+  assert.equal(p.body, "", "no request body");
+  assert.equal(p.response!.contentType, "text/plain");
+  const b = p.response!.body;
+  for (const s of ["hunter2", "AKIAxyz", "s3cret", "MIIEabc", "shop"]) assert.ok(!b.includes(s), `${s} masked: ${b}`);
+  for (const s of ["APP_NAME=***", "DB_PASSWORD=***", "AWS_SECRET_ACCESS_KEY=***", "PRIVATE KEY"]) assert.ok(b.includes(s), `${s} kept: ${b}`);
+  // an HTML page keeps its shape
+  assert.equal(maskLeak("<html>\n<title>Home</title>\n</html>", "text/html"), "<html>\n<title>Home</title>\n</html>");
+  // an entry with neither a request body nor a reply is skipped
+  assert.equal(parseAll(lines.filter((l, i) => i < 9 || l.startsWith("--r1-Z"))).length, 0);
+});
+
 test("a body is kept whole, however long and however many lines", () => {
   const lines = Array.from({ length: 6000 }, (_, i) => `  "point${i}": [${i}.123456, ${i}.654321],`);
   const [p] = parseAll(entry("big", "POST /api/v1/route HTTP/1.1", ["{", ...lines, '  "end": true', "}"], "400 Bad Request"));

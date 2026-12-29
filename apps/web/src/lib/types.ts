@@ -9,7 +9,7 @@ export interface Live {
   disks: { mount: string; usedGb: number; totalGb: number; pct: number }[];
   counts: Record<string, { total: number; running: number; problem: number; monitored: number }>;
   reasons?: { resource: "cpu" | "ram" | "disk"; value: number; level: "warning" | "critical"; threshold: number }[];
-  problems?: { id: number; kind: string; name: string; status: string; detail: string }[];
+  problems?: { id: number; kind: string; name: string; status: string; detail: string; cmd?: string; cwd?: string; user?: string }[];
   pm2?: { space: string; state: "running" | "down" | "error"; apps: number; detail: string }[];
 }
 export interface Paged<T> { rows: T[]; total: number; page: number; pageSize: number }
@@ -26,7 +26,7 @@ export interface Server {
 export const privilegeLabel = (m: Server["sudo_mode"]) => (m === "none" ? "Normal user" : "Sudo user");
 export interface Proc {
   id: number; server_id: number; kind: "pm2" | "tmux" | "systemd"; key: string; display_name: string; space: string;
-  monitored: boolean; hidden: boolean; status: string; raw_status: string; restarts: number; cpu: number; mem_mb: number; state: any;
+  monitored: boolean; hidden: boolean; paused?: boolean; status: string; raw_status: string; restarts: number; cpu: number; mem_mb: number; state: any;
   first_seen: number; last_seen: number; has_capture: boolean; apis?: { id: number; name: string }[]; active_alerts?: number;
 }
 export interface Alert {

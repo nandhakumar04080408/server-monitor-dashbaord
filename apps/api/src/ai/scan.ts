@@ -11,7 +11,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const SCAN_PATH = [join(here, "../probe/omn-scan.sh"), resolve(here, "../../../../probe/omn-scan.sh"), resolve(process.cwd(), "../../probe/omn-scan.sh")]
   .find((p) => existsSync(p));
 const SCAN_SRC = SCAN_PATH ? readFileSync(SCAN_PATH, "utf8").replace(/\r\n/g, "\n") : "";
-const KEEP_SCANS = 7;
+const KEEP_DAYS = 14;   // one scan a day is kept this long (what grew is worked out by comparing them)
 
 export interface Proc { pid: number; user: string; cpu: number; rssMb: number; ageS: number; name: string }
 export interface Port { proto: string; addr: string; port: number; proc: string; local: boolean }
@@ -32,8 +32,14 @@ export interface ScanData {
   uid0: string[]; groups: { group: string; members: string }[];
   topCpu: Proc[]; topMem: Proc[]; failed: string[];
   df: { mount: string; type: string; sizeKb: number; usedKb: number; inodePct: number }[];
-  du: { kb: number; path: string }[]; big: { kb: number; mtime: number; path: string }[];
+  du: { kb: number; path: string }[]; big: { kb: number; mtime: number; /** last read */ atime?: number; /** 1 = open now, 2 = in a folder a running program or site uses */ use?: number; path: string }[];
+  /** sections stopped by a time limit: their lists are not complete */
+  cut?: string[];
+  /** folders nobody changed, read or runs anything from for 90 days; deleted files a program still holds open */
+  idle?: { kb: number; mtime: number; path: string }[]; open?: { kb: number; proc: string; path: string }[];
   oldLogs: { count: number; kb: number } | null;
+  /** caches and journals that can be emptied safely */
+  cache?: { kb: number; kind: string; path: string }[];
 }
 
 const num = (s: string | undefined) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
@@ -44,10 +50,11 @@ export function parseScan(out: string): ScanData {
   const d: ScanData = { mem: [], cpuNow: null, net: null, rotate: [], info: {}, ports: [], fw: {}, sshd: {}, auth: null, upd: null, certs: [], uid0: [], groups: [], topCpu: [], topMem: [],
     failed: [], df: [], du: [], big: [], oldLogs: null };
   let sec = "";
+  const seen = new Set<string>();
   const proc = (f: string[]): Proc => ({ pid: num(f[0]), user: f[1] ?? "", cpu: num(f[2]), rssMb: Math.round(num(f[3]) / 1024), ageS: num(f[4]), name: f[5] ?? "" });
   for (const raw of out.split("\n")) {
     const line = raw.replace(/\r$/, "");
-    if (line.startsWith("@@")) { sec = line.slice(2).trim(); continue; }
+    if (line.startsWith("@@")) { sec = line.slice(2).trim(); seen.add(sec); continue; }
     if (!line.trim()) continue;
     const f = line.split("\t");
     switch (sec) {
@@ -86,15 +93,21 @@ export function parseScan(out: string): ScanData {
       case "FAILED": d.failed.push(f[0]); break;
       case "DF": d.df.push({ mount: f[0], type: f[1], sizeKb: num(f[2]), usedKb: num(f[3]), inodePct: num(f[4]) }); break;
       case "DU": d.du.push({ kb: num(f[0]), path: f[1] }); break;
-      case "BIG": d.big.push({ kb: num(f[0]), mtime: num(f[1]), path: f[2] ?? "" }); break;
+      case "BIG": d.big.push({ kb: num(f[0]), mtime: num(f[1]), ...(f.length > 3 ? { atime: num(f[2]), use: num(f[3]) } : {}), path: f[f.length > 3 ? 4 : 2] ?? "" }); break;
+      case "CUT": (d.cut ??= []).push(f[0]); break;
+      case "IDLE": (d.idle ??= []).push({ kb: num(f[0]), mtime: num(f[1]), path: f[2] ?? "" }); break;
+      case "OPEN": (d.open ??= []).push({ kb: num(f[0]), proc: f[1] ?? "", path: f[2] ?? "" }); break;
+      case "CACHE": (d.cache ??= []).push({ kb: num(f[0]), kind: f[1] ?? "", path: f[2] ?? "" }); break;
       case "OLDLOGS": d.oldLogs = { count: num(f[0]), kb: num(f[1]) }; break;
     }
   }
+  // stopped as a whole by its time limit: what it did not get to is missing, not empty
+  if (Number(d.info.scan_v) >= 2 && !seen.has("END")) for (const s of ["du", "big", "oldlogs", "rotate"]) if (!seen.has(s.toUpperCase()) && !d.busy?.includes(s)) (d.cut ??= []).push(s);
   return d;
 }
 
-export interface AiServerConfig { server_id: number; scan: number; azure_vm: string | null }
-export const serverConfig = (id: number): AiServerConfig | null => one<AiServerConfig>("SELECT server_id, scan, azure_vm FROM ai_server_config WHERE server_id=$1", [id]);
+export interface AiServerConfig { server_id: number; scan: number; azure_vm: string | null; hosting: "auto" | "azure" | "onprem" | "cloud" }
+export const serverConfig = (id: number): AiServerConfig | null => one<AiServerConfig>("SELECT server_id, scan, azure_vm, hosting FROM ai_server_config WHERE server_id=$1", [id]);
 
 /** One scan at a time per server (the nightly scan and chat checks never overlap on a server). */
 const busyServers = new Set<number>();
@@ -138,7 +151,9 @@ export async function scanServer(serverId: number): Promise<ScanData> {
     run("INSERT INTO ai_scans(server_id, ok, error, ms) VALUES ($1, 0, $2, $3)", [serverId, String(e?.message ?? e).slice(0, 500), Date.now() - t0]);
     throw e;
   } finally {
-    run(`DELETE FROM ai_scans WHERE server_id=$1 AND id NOT IN (SELECT id FROM ai_scans WHERE server_id=$1 ORDER BY id DESC LIMIT ${KEEP_SCANS})`, [serverId]);
+    // the last 3 scans, and the last one of each day
+    run(`DELETE FROM ai_scans WHERE server_id=$1 AND id NOT IN (SELECT id FROM ai_scans WHERE server_id=$1 ORDER BY id DESC LIMIT 3)
+      AND (ts < unixepoch() - ${KEEP_DAYS} * 86400 OR id NOT IN (SELECT max(id) FROM ai_scans WHERE server_id=$1 AND ok GROUP BY ts / 86400))`, [serverId]);
   }
 }
 

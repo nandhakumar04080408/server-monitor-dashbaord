@@ -22,6 +22,10 @@ import { startAzureSync } from "./cloud/sync.js";
 import { aiRoutes } from "./routes/ai.js";
 import { startAiReports } from "./ai/reports.js";
 import { startInsights } from "./ai/insights.js";
+import { startGuard } from "./sec/guard.js";
+import { startBehaviour } from "./ai/behaviour.js";
+import { startCauses } from "./ai/causes.js";
+import { securityRoutes } from "./routes/security.js";
 
 declare module "fastify" {
   interface FastifyInstance { adminOnly: (req: FastifyRequest, reply: FastifyReply) => Promise<void> }
@@ -72,6 +76,7 @@ await app.register(logRoutes, { prefix: config.basePath });
 await app.register(trafficRoutes, { prefix: config.basePath });
 await app.register(cloudRoutes, { prefix: config.basePath });
 await app.register(aiRoutes, { prefix: config.basePath });
+await app.register(securityRoutes, { prefix: config.basePath });
 
 // ---------------- WebSocket: live updates + log streaming ----------------
 app.get<{ Querystring: { token?: string } }>(`${config.basePath}/api/ws`, { websocket: true }, async (socket, req) => {
@@ -188,6 +193,9 @@ startAzureSync((m) => app.log.warn(m));
 startAiReports((m) => app.log.warn(m));
 startInsights((m) => app.log.warn(m));
 await tailers.startAll();
+startGuard((m) => app.log.warn(m));
+startBehaviour((m) => app.log.warn(m));
+startCauses((m) => app.log.warn(m));
 
 setInterval(() => void housekeeping().catch(() => {}), 60_000);
 // 7-day retention: hourly, chunked deletes + incremental vacuum + WAL truncate

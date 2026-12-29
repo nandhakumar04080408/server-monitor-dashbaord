@@ -1,3 +1,5 @@
+import { pauseUntilRuns } from "../monitor/pause.js";
+import { whyFailing } from "../ai/failwhy.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { q, one, run, nowS } from "../db/index.js";
@@ -16,21 +18,21 @@ import { tailers, logFilesOf, parseAccessLine } from "../omn/tailer.js";
 import { findLogLine } from "./misc.js";
 import { methodSql } from "../omn/endpoint.js";
 import { windowOf, fillSeries, barBin, lineBin, type Window } from "./range.js";
-import { windowSummary, statusCodes, endpointTable } from "../omn/analytics.js";
-import { parseApacheProxyRoutes } from "../omn/proxy.js";
+import { windowSummary, statusCodes, endpointTable, authFailures } from "../omn/analytics.js";
+import { parseApacheProxyRoutes, PROXY_GREP } from "../omn/proxy.js";
 import { shQuote } from "../ssh/transport.js";
 import { TEXT_ROW_LIMIT, statusText, zoneOf, textTable, sendText, alertsSql, alertLines, bodyNote, bodyHeader, type AlertRow } from "./textReport.js";
-import { payloadSql, parsePayload, bodyCaptureIds } from "../omn/payloads.js";
+import { payloadSql, parsePayload, payloadOf, bodyCaptureIds } from "../omn/payloads.js";
 export { rangeOf } from "./range.js";
 
 type RangeQ = { range?: string; from?: string; to?: string };
 /** Status tabs of a process's request list (and its download). */
 const PROC_STATUS: Record<string, { cond: string; label: string }> = {
   all: { cond: "", label: "all requests" },
-  ok: { cond: "AND r.status < 400", label: "successful requests" },
-  "4xx": { cond: "AND r.status BETWEEN 400 AND 499", label: "4xx only" },
+  ok: { cond: "AND (r.status < 400 OR r.retried)", label: "successful requests" },
+  "4xx": { cond: "AND r.status BETWEEN 400 AND 499 AND NOT r.retried", label: "4xx only" },
   "5xx": { cond: "AND r.status >= 500", label: "5xx only" },
-  failed: { cond: "AND r.status >= 400", label: "all failed requests (4xx and 5xx)" },
+  failed: { cond: "AND r.status >= 400 AND NOT r.retried", label: "all failed requests (4xx and 5xx)" },
 };
 const ms = (w: Window) => ({ from: w.from * 1000, to: w.to * 1000, bin: w.bin * 1000 });
 
@@ -230,20 +232,22 @@ export async function serverRoutes(app: FastifyInstance) {
     return { ok: steps.every((s) => s.level !== "error"), steps };
   });
 
-  /** Live .log files on a server (written to in the last hour), newest first — for picking an API's log file. */
+  /** The web server's own log files (Apache's log folder, written to in the last week), newest first — for picking an API's
+   *  log file by hand. Nothing else on the disk is searched: a PM2 app / tmux pane's routes name their access log themselves
+   *  (proxy-mappings, from the site's CustomLog), and a log kept elsewhere is typed in. */
   app.get<{ Params: { id: string } }>("/api/servers/:id/log-files", async (req, reply) => {
     const a = manager.get(Number(req.params.id));
     if (!a) return reply.code(409).send({ error: "Server is not being monitored" });
-    const prune = "\\( -name node_modules -o -name .git -o -name .cache -o -name .npm -o -name .nvm \\) -prune";
-    const r = await a.exec(`timeout 25 find /var/log /home /root /opt /srv /var/www -xdev -maxdepth 7 ${prune} ` +
-      `-o -type f -name '*.log' -mmin -60 -size +0c -printf '%T@\\t%s\\t%p\\n' 2>/dev/null | sort -rn | head -400`, 40000);
+    const r = await a.exec("find /var/log/apache2 /var/log/httpd -maxdepth 1 -type f \\( -name '*.log' -o -name '*_log' \\) -mtime -7 -size +0c " +
+      "-printf '%T@\\t%s\\t%p\\n' 2>/dev/null | sort -rn | head -200", 15000);
     return r.stdout.split("\n").filter(Boolean).map((l) => {
       const [t, size, path] = l.split("\t");
       return { path, size: Number(size), mtime: Math.round(Number(t) * 1000), type: guessLogType(path ?? "") };
     }).filter((f) => f.path);
   });
 
-  /** Apache reverse-proxy routes whose backend port is owned by a selected PM2 app or tmux pane.
+  /** Apache reverse-proxy routes whose backend port is owned by a selected PM2 app or tmux pane, each with the log files of its
+   *  site (its CustomLog / ErrorLog, and the app's own PM2 logs): the API form fills itself in from them.
    *  :id is the web server (Apache config, access logs); the app may run on another server: its ports are read there,
    *  and only ProxyPass targets that point at that server's names / addresses count. */
   app.get<{ Params: { id: string }; Querystring: { processId?: string; logPaths?: string } }>("/api/servers/:id/proxy-mappings", async (req, reply) => {
@@ -265,14 +269,15 @@ export async function serverRoutes(app: FastifyInstance) {
       "printf '\\n@@PROCS\\n'; ps -eo pid=,ppid= 2>/dev/null",
       ...(remote ? ["printf '\\n@@NAMES\\n'; hostname 2>/dev/null; hostname -f 2>/dev/null; hostname -I 2>/dev/null | tr ' ' '\\n'"] : []),
     ];
-    const apacheCmd = "printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]]))' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true";
+    const apacheCmd = `printf '\\n@@APACHE\\n'; grep -R -n -E '^[[:space:]]*(<VirtualHost([[:space:]>])|</VirtualHost[[:space:]]*>|ServerName[[:space:]]|CustomLog[[:space:]]|ErrorLog[[:space:]]|ProxyPass([[:space:]]|Match[[:space:]])|${PROXY_GREP})' /etc/apache2/sites-enabled /etc/apache2/conf-enabled /etc/apache2/apache2.conf /etc/httpd/conf.d /etc/httpd/conf/httpd.conf 2>/dev/null || true`
+      + "; printf '\\n@@DEFAULT_LOGS\\n'; ls -1t /var/log/apache2/*access*.log /var/log/httpd/*access*log 2>/dev/null | head -n 5 || true";
     const output = remote
       ? (await Promise.all([procAgent.exec(portsCmd.join("; "), 30000), agent.exec(apacheCmd, 30000)])).map((r) => r.stdout).join("\n")
       : (await agent.exec([...portsCmd, apacheCmd].join("; "), 30000)).stdout;
     const sections = new Map<string, string[]>();
     let section = "";
     for (const line of output.split("\n")) {
-      const marker = line.match(/^@@(LISTEN|PROCS|APACHE|NO_SS|NAMES)$/);
+      const marker = line.match(/^@@(LISTEN|PROCS|APACHE|NO_SS|NAMES|DEFAULT_LOGS)$/);
       if (marker) { section = marker[1]; sections.set(section, []); continue; }
       if (section) sections.get(section)!.push(line);
     }
@@ -295,32 +300,42 @@ export async function serverRoutes(app: FastifyInstance) {
       if (port > 0 && [...line.matchAll(/pid=(\d+)/g)].some((m) => roots.has(Number(m[1])))) ports.add(port);
     }
 
-    const logPaths = (req.query.logPaths ?? "").split("\n").filter((path) => path.startsWith("/"));
-    let logHasVhost = false;
-    if (logPaths.length) {
-      const sampleCommand = logPaths.map((path, i) => `echo "@@LOG ${i}"; tail -n 30 -- ${shQuote(path)} 2>/dev/null`).join("; ");
-      const samples = (await agent.exec(sampleCommand, 20000)).stdout.split("\n");
-      const withVhost = new Set<number>();
-      let current = -1;
-      for (const line of samples) {
-        const marker = line.match(/^@@LOG (\d+)$/);
-        if (marker) { current = Number(marker[1]); continue; }
-        if (current >= 0 && parseAccessLine(line)?.vhost) withVhost.add(current);
-      }
-      logHasVhost = logPaths.every((_, i) => withVhost.has(i));
-    }
     // another server: the ProxyPass target must name it (its host as added here, its hostnames or one of its addresses)
     let hosts: Set<string> | undefined;
     if (remote) {
       const host = one<{ host: string }>("SELECT host FROM servers WHERE id=$1", [proc.server_id])?.host ?? "";
       hosts = new Set([host, ...(sections.get("NAMES") ?? [])].map((h) => h.trim().toLowerCase()).filter(Boolean));
     }
-    const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports, hosts);
+    const routes = parseApacheProxyRoutes(sections.get("APACHE") ?? [], ports, hosts, true);
+
+    // the access log of each route: its site's CustomLog, else the one Apache writes to by default
+    const defaultLog = (sections.get("DEFAULT_LOGS") ?? []).map((x) => x.trim()).find((x) => x.startsWith("/")) ?? "";
+    const accessOf = (r: (typeof routes)[number]) => r.access_log || defaultLog;
+    const chosen = (req.query.logPaths ?? "").split("\n").filter((path) => path.startsWith("/"));
+    const logPaths = [...new Set([...chosen, ...routes.map(accessOf).filter(Boolean)])].slice(0, 20);
+    const withVhostLog = new Set<string>();
+    if (logPaths.length) {
+      const sampleCommand = logPaths.map((path, i) => `echo "@@LOG ${i}"; tail -n 30 -- ${shQuote(path)} 2>/dev/null`).join("; ");
+      const samples = (await agent.exec(sampleCommand, 20000)).stdout.split("\n");
+      let current = -1;
+      for (const line of samples) {
+        const marker = line.match(/^@@LOG (\d+)$/);
+        if (marker) { current = Number(marker[1]); continue; }
+        if (current >= 0 && parseAccessLine(line)?.vhost) withVhostLog.add(logPaths[current]);
+      }
+    }
+    const logHasVhost = chosen.length > 0 && chosen.every((path) => withVhostLog.has(path));
+    // the app's own PM2 logs, for search (only when it runs on this server: that is where the files are)
+    const pm2Logs = remote || proc.kind !== "pm2" ? [] : [["error", state.err_log], ["app", state.out_log]]
+      .filter(([, path]) => typeof path === "string" && path.startsWith("/")).map(([type, path]) => ({ type, path }));
     const proxies = routes.map((route) => {
-      const apiVhost = logHasVhost ? route.vhost : "";
+      const access = accessOf(route);
+      const apiVhost = access && withVhostLog.has(access) ? route.vhost : "";
+      const logs = [...(access ? [{ type: "access", path: access }] : []), ...(route.error_log ? [{ type: "error", path: route.error_log }] : []), ...pm2Logs]
+        .filter((x, i, all) => all.findIndex((y) => y.path === x.path) === i);
       const existing = one<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE server_id=$1 AND process_id=$2 AND path_regex=$3 AND vhost=$4 AND kind <> 'auto_proxy' AND NOT deleting LIMIT 1",
         [serverId, processId, route.path_regex, apiVhost]);
-      return { ...route, api_vhost: apiVhost, configured: existing ?? null };
+      return { ...route, id: `${route.vhost}|${route.path_regex}|${route.port}`, whole: route.path_regex === "^/", api_vhost: apiVhost, logs, configured: existing ?? null };
     });
     return { ports: [...ports].sort((a, b) => a - b), log_has_vhost: logHasVhost, remote, hosts: hosts ? [...hosts] : [], proxies };
   });
@@ -378,7 +393,14 @@ export async function serverRoutes(app: FastifyInstance) {
       LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
       WHERE ${scope} AND NOT o.deleting
     `, [id, w.from, w.to, pid]) ?? { total: 0, failed: 0, err_4xx: 0, err_5xx: 0 };
-    return { ...ms(w), ...totals, by_process: rows };
+    return { ...ms(w), range: req.query.from ? null : req.query.range ?? "24h", ...totals, by_process: rows };
+  });
+
+  /** Why each process's APIs failed in the period (ai/failwhy.ts): `processes` = ids, at most 10. Asked only while the list is open. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { processes?: string } }>("/api/servers/:id/failed-why", async (req) => {
+    const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
+    const ids = String(req.query.processes ?? "").split(",").map(Number).filter((x) => x > 0).slice(0, 10);
+    return Object.fromEntries(ids.map((pid) => [pid, whyFailing(pid, w.from, w.to)]));
   });
 
   /** Failed requests of every API logged on this server in a chosen period, with the alerts raised for those APIs, as a text file.
@@ -390,8 +412,8 @@ export async function serverRoutes(app: FastifyInstance) {
     const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
     const z = zoneOf(req.query.tz);
     const st = req.query.status === "4xx" || req.query.status === "5xx" ? req.query.status : "failed";
-    const cond = st === "4xx" ? "r.status BETWEEN 400 AND 499" : st === "5xx" ? "r.status >= 500"
-      : "(r.status >= 400 OR (o.empty_200_bytes > 0 AND r.status = 200 AND r.bytes < o.empty_200_bytes))";
+    const cond = st === "4xx" ? "r.status BETWEEN 400 AND 499 AND NOT r.retried" : st === "5xx" ? "r.status >= 500"
+      : "((r.status >= 400 AND NOT r.retried) OR (o.empty_200_bytes > 0 AND r.status = 200 AND r.bytes < o.empty_200_bytes))";
     // q() returns ts in epoch ms
     const cap = bodyCaptureIds(q<{ id: number }>("SELECT id FROM omn_services WHERE server_id=$1 AND NOT deleting", [id]).map((s) => s.id));
     const rows = q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null; payload: string | null }>(`
@@ -510,7 +532,20 @@ export async function serverRoutes(app: FastifyInstance) {
   });
 
   /** Failed requests of the whole web server (every access log, every site / URL — also the ones no API owns), newest first, paged. */
-  app.get<{ Params: { id: string }; Querystring: RangeQ & { page?: string; pageSize?: string; status?: string; logId?: string; vhost?: string; q?: string } }>(
+  /** One path group of the web server's traffic (a row of its table clicked): every address that called it in the period, with
+   *  how many of its calls failed. Its failed calls themselves: access-failures with `prefix`. */
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { grp?: string } }>("/api/servers/:id/path-group", async (req, reply) => {
+    const w = windowOf(req.query, 60), id = Number(req.params.id), grp = String(req.query.grp ?? "");
+    if (!grp) return reply.code(400).send({ error: "grp is required" });
+    const args = [id, grp, Math.floor(w.from / 3600) * 3600, w.to];
+    const where = "FROM access_group_ips g JOIN log_sources l ON l.id=g.log_id WHERE l.server_id=$1 AND g.grp=$2 AND g.hour >= $3 AND g.hour < $4";
+    const sum = one<{ ips: number; total: number; failed: number }>(`SELECT count(DISTINCT ip) AS ips, COALESCE(sum(total),0) AS total, COALESCE(sum(failed),0) AS failed ${where} AND g.ip <> '(other)'`, args);
+    const callers = q(`SELECT ip, sum(total) AS total, sum(failed) AS failed, max(last_ts) AS last_s ${where} GROUP BY ip ORDER BY total DESC LIMIT 200`, args)
+      .map((r: any) => ({ ...r, last: Number(r.last_s) * 1000 }));
+    return { ...ms(w), grp, ...sum, callers };
+  });
+
+  app.get<{ Params: { id: string }; Querystring: RangeQ & { page?: string; pageSize?: string; status?: string; logId?: string; vhost?: string; q?: string; prefix?: string; ip?: string } }>(
     "/api/servers/:id/access-failures", async (req) => {
       const w = windowOf(req.query, 60), id = Number(req.params.id);
       const args: unknown[] = [id, w.from, w.to + 60];
@@ -522,6 +557,9 @@ export async function serverRoutes(app: FastifyInstance) {
       if (req.query.logId) { args.push(Number(req.query.logId)); extra += ` AND f.log_id = $${args.length}`; }
       if (req.query.vhost) { args.push(req.query.vhost); extra += ` AND f.vhost = $${args.length}`; }
       if (req.query.q) { args.push(`%${req.query.q}%`); extra += ` AND f.path LIKE $${args.length}`; }
+      // one path group (as the traffic table counts it): the paths that start with it, and are in no narrower group
+      if (req.query.prefix) { args.push(req.query.prefix); extra += ` AND substr(f.path, 1, length($${args.length})) = $${args.length} AND ep_group(f.path) = $${args.length}`; }
+      if (req.query.ip) { args.push(req.query.ip); extra += ` AND f.client_ip = $${args.length}`; }
       const from = `FROM access_failures f JOIN log_sources l ON l.id = f.log_id WHERE l.server_id = $1 AND f.ts >= $2 AND f.ts < $3 ${extra}`;
       const total = one<{ n: number }>(`SELECT count(*) AS n ${from}`, args)?.n ?? 0;
       const pageSize = Math.min(100, Number(req.query.pageSize) || 10);
@@ -541,14 +579,15 @@ export async function serverRoutes(app: FastifyInstance) {
     if (!r) return reply.code(404).send({ error: "Request not found (it may be older than the retention period)" });
     const agent = manager.get(id);
     if (!agent) return reply.code(409).send({ error: "Server is not connected" });
-    return { request: r, ...(await findLogLine(agent, [r.log_file], r)) };
+    const ids = q<{ id: number }>("SELECT id FROM omn_services WHERE server_id=$1 AND NOT deleting", [id]).map((s) => s.id);
+    return { request: { ...r, ...payloadOf(ids, { ...r, ts: Math.floor(Number(r.ts) / 1000) }) }, ...(await findLogLine(agent, [r.log_file], r)) };
   });
 
   // ---------------- processes ----------------
   /** Without `page`: every process (array). With `page`: one page of the filtered list + counts per view (server-side pagination). */
   app.get<{ Params: { id: string }; Querystring: { kind?: string; page?: string; pageSize?: string; q?: string; view?: string } }>("/api/servers/:id/processes", async (req) => {
     const sid = Number(req.params.id);
-    const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, status, raw_status, restarts, cpu, mem_mb, state,
+    const rows = q(`SELECT id, server_id, kind, key, display_name, space, monitored, hidden, paused, status, raw_status, restarts, cpu, mem_mb, state,
                 first_seen, last_seen, (last_capture IS NOT NULL) AS has_capture,
                 (SELECT json_group_array(json_object('id', o.id, 'name', o.name)) FROM omn_services o WHERE o.process_id = processes.id AND o.kind <> 'auto_proxy' AND NOT o.deleting) AS apis,
                 (SELECT count(*) FROM alerts a WHERE a.process_id = processes.id AND a.status = 'open') AS active_alerts
@@ -590,24 +629,27 @@ export async function serverRoutes(app: FastifyInstance) {
     const b = z.object({ monitored: z.boolean().optional(), hidden: z.boolean().optional() })
       .refine((x) => x.monitored !== undefined || x.hidden !== undefined, "monitored or hidden is required").parse(req.body);
     const p = await one<{ id: number; server_id: number; kind: string; monitored: boolean; hidden: boolean }>(
-      `UPDATE processes SET hidden = COALESCE($3, hidden),
+      `UPDATE processes SET hidden = COALESCE($3, hidden), paused = 0,
          monitored = CASE WHEN $3 = 1 THEN 0 ELSE COALESCE($2, monitored) END
        WHERE id=$1 RETURNING id, server_id, kind, monitored, hidden`, [Number(req.params.id), b.monitored ?? null, b.hidden ?? null]);
     if (p) {
       const a = manager.get(p.server_id);
       a?.setMonitored(p.id, p.monitored);
       a?.setHidden(p.id, p.hidden);
+      a?.setPaused(p.id, false);
+      // switched off while it is down: it was stopped on purpose; monitored again once it runs
+      if (b.monitored === false && !b.hidden) await pauseUntilRuns(p.id, true);
     }
-    return p;
+    return p && { ...p, paused: !!one<{ paused: boolean }>("SELECT paused FROM processes WHERE id=$1", [p.id])?.paused };
   });
 
   app.post<{ Params: { id: string } }>("/api/servers/:id/processes/bulk-monitor", { preHandler: app.adminOnly }, async (req) => {
     const b = z.object({ kind: z.enum(["pm2", "tmux", "systemd"]), monitored: z.boolean(), ids: z.array(z.number()).optional() }).parse(req.body);
     const rows = q<{ id: number }>(
-      "UPDATE processes SET monitored=$3 WHERE server_id=$1 AND kind=$2 AND ($4 IS NULL OR id IN (SELECT value FROM json_each($4))) RETURNING id",
+      "UPDATE processes SET monitored=$3, paused=0 WHERE server_id=$1 AND kind=$2 AND ($4 IS NULL OR id IN (SELECT value FROM json_each($4))) RETURNING id",
       [Number(req.params.id), b.kind, b.monitored, b.ids ?? null]);
     const a = manager.get(Number(req.params.id));
-    for (const r of rows) a?.setMonitored(r.id, b.monitored);
+    for (const r of rows) { a?.setMonitored(r.id, b.monitored); a?.setPaused(r.id, false); if (!b.monitored) await pauseUntilRuns(r.id, true); }
     return { updated: rows.length };
   });
 
@@ -646,12 +688,12 @@ export async function serverRoutes(app: FastifyInstance) {
     const cap = bodyCaptureIds(sids);
     const cond = PROC_STATUS[req.query.status ?? "all"]?.cond ?? "";
     const base = `FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id LEFT JOIN omn_services o ON o.id = r.service_id
-      WHERE r.service_id IN (${sids.join(",")}) AND r.ts >= $1 AND r.ts < $2 ${cond}`;
+      WHERE r.service_id IN (${sids.join(",")}) AND r.ts >= $1 AND r.ts < $2 AND NOT r.retried ${cond}`;
     const total = one<{ n: number }>(`SELECT count(*) AS n ${base}`, [from, to])?.n ?? 0;
     const pageSize = Math.min(100, Number(req.query.pageSize) || 10);
     const page = Math.min(Math.max(1, Math.ceil(total / pageSize)), Math.max(1, Number(req.query.page) || 1));
     const rows = q(`SELECT r.service_id, o.name AS api, r.ts, r.seq, r.status, r.tzo, ${methodSql("r.method")} AS method, COALESCE(r.path, e.endpoint) AS path, e.endpoint,
-        r.client_ip, r.vhost, r.duration_ms, r.bytes, ${cap.size ? payloadSql() : "NULL"} AS payload,
+        r.client_ip, r.vhost, r.duration_ms, r.bytes, r.retried, ${cap.size ? payloadSql() : "NULL"} AS payload,
         -- the process sample nearest the request: the last one at / before it (within 90 s), else the first one after it
         COALESCE((SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts BETWEEN r.ts - 90 AND r.ts ORDER BY m.ts DESC LIMIT 1),
                  (SELECT round(m.cpu / 10.0, 1) FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS cpu,
@@ -659,6 +701,14 @@ export async function serverRoutes(app: FastifyInstance) {
                  (SELECT m.mem_mb FROM process_metrics m WHERE m.process_id = ${id} AND m.ts > r.ts AND m.ts <= r.ts + 90 ORDER BY m.ts LIMIT 1)) AS mem_mb
       ${base} ORDER BY r.ts DESC, r.seq DESC LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`, [from, to]);
     return { rows: rows.map((r: any) => ({ ...r, payload: parsePayload(r.payload), body_capture: cap.has(r.service_id) })), total, page, pageSize, has_api: true };
+  });
+
+  /** Who gets the 401s in a period, per endpoint: of one API (`service`) or of the APIs a process serves (`process`). */
+  app.get<{ Querystring: RangeQ & { service?: string; process?: string } }>("/api/auth-failures", async (req) => {
+    const w = windowOf({ range: req.query.range ?? "24h", from: req.query.from, to: req.query.to });
+    const ids = req.query.process ? q<{ id: number }>("SELECT id FROM omn_services WHERE process_id=$1 AND NOT deleting", [Number(req.query.process)]).map((s) => s.id)
+      : req.query.service ? [Number(req.query.service)] : [];
+    return ids.length ? authFailures(ids, w.from, w.to) : { total: 0, server_id: null, ips: [], rows: [] };
   });
 
   /** The API requests of a process in a chosen period (from / to epoch ms), with the process CPU and memory at each one, as a text file. */
@@ -674,11 +724,11 @@ export async function serverRoutes(app: FastifyInstance) {
     const svcs = q<{ id: number; name: string }>("SELECT id, name FROM omn_services WHERE process_id=$1 AND NOT deleting ORDER BY name", [id]);
     // q() returns ts in epoch ms
     const cap = bodyCaptureIds(svcs.map((s) => s.id));
-    const rows = svcs.length ? q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null; payload: string | null }>(`
-      SELECT r.ts, r.status, ${methodSql("r.method")} AS method, o.name AS api, r.vhost, COALESCE(r.path, e.endpoint) AS path, r.duration_ms AS ms, r.bytes, r.client_ip AS ip,
+    const rows = svcs.length ? q<{ ts: number; status: number; method: string; api: string; vhost: string | null; path: string | null; ms: number | null; bytes: number | null; ip: string | null; retried: number; payload: string | null }>(`
+      SELECT r.ts, r.status, ${methodSql("r.method")} AS method, o.name AS api, r.vhost, COALESCE(r.path, e.endpoint) AS path, r.duration_ms AS ms, r.bytes, r.client_ip AS ip, r.retried,
         ${cap.size ? payloadSql() : "NULL"} AS payload
       FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id JOIN omn_services o ON o.id = r.service_id
-      WHERE r.service_id IN (${svcs.map((s) => s.id).join(",")}) AND r.ts >= $1 AND r.ts < $2 ${PROC_STATUS[st].cond}
+      WHERE r.service_id IN (${svcs.map((s) => s.id).join(",")}) AND r.ts >= $1 AND r.ts < $2 AND NOT r.retried ${PROC_STATUS[st].cond}
       ORDER BY r.ts, r.seq LIMIT ${TEXT_ROW_LIMIT + 1}`, [from, to]) : [];
     const alerts = q<AlertRow>(alertsSql("a.process_id = $3 OR a.service_id IN (SELECT id FROM omn_services WHERE process_id = $3)"), [from, to, id]);
     const shown = rows.slice(0, TEXT_ROW_LIMIT);

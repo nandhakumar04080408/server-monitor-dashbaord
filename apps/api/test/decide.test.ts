@@ -215,3 +215,24 @@ test("the decision report: options table, steps, check; the summary keeps only n
   const heads = c.markdown.split("\n").filter((l) => l.startsWith("### "));
   assert.ok(heads.length >= 1 && heads.every((h) => !/Tight at/.test(h)) && !c.markdown.includes("## Servers by hour"), heads.join(" | "));
 });
+
+test("the price list's 429 (too many requests): waits and tries again, then stops asking for this run", async () => {
+  const real = globalThis.fetch, sleep = P._pace.sleep;
+  const waits: number[] = [];
+  P._pace.sleep = async (ms: number) => { waits.push(ms); };
+  const item = { type: "Consumption", meterName: "E20 LRS Disk", unitOfMeasure: "1/Month", unitPrice: 2.4 };
+  let calls = 0, refuse = 2;
+  globalThis.fetch = (async () => {
+    calls++;
+    if (refuse-- > 0) return new Response("", { status: 429, headers: { "retry-after": "3" } });
+    return new Response(JSON.stringify({ Items: [item], NextPageLink: null }), { headers: { "content-type": "application/json" } });
+  }) as any;
+  try {
+    assert.deepEqual(await P._price.fetchDiskPrice("centralindia", "E20 LRS", "USD"), { month: 2.4 });
+    assert.equal(calls, 3, "two refusals, then the answer");
+    assert.ok(waits.filter((w) => w === 3000).length === 2, `Retry-After honoured: ${waits}`);
+    refuse = 99; calls = 0;
+    await assert.rejects(P._price.fetchDiskPrice("centralindia", "E20 LRS", "USD"), P.PriceListBusy);
+    assert.equal(calls, 4, "three retries at most");
+  } finally { globalThis.fetch = real; P._pace.sleep = sleep; }
+});

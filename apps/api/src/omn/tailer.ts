@@ -1,4 +1,8 @@
 import { config } from "../config.js";
+import { RateAcc, writeRates } from "./rate.js";
+import { AttackAcc, writeAttacks, alertAttacks } from "./attacks.js";
+import { WebAcc } from "../sec/web.js";
+import { PathAcc, IgnoreList } from "./failures.js";
 import { q, one, run, tx, retentionHooks } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import type { Transport, RemoteStream } from "../ssh/transport.js";
@@ -26,26 +30,119 @@ const KEEP_OK_PER_MIN = config.okSamplePerMin;
 const MAX_ENDPOINTS_PER_MIN = 300;
 
 // Apache combined (+ optional %D) / Nginx combined (+ optional $request_time); optional leading "vhost:port" (vhost_combined)
-const LINE = /^(?:(\S+) )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+)(?: "[^"]*" "[^"]*")?(.*)$/;
+const LINE = /^(?:(\S+) )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) (\S+)[^"]*" (\d{3}) (\S+)(?: "[^"]*" "([^"]*)")?(.*)$/;
 const MONTHS: Record<string, number> = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
-const SECRET_PARAMS = /([?&](?:access_token|token|key|apikey|api_key|password|auth)=)[^&\s]*/gi;
+const SECRET_PARAMS = /([?&](?:access_?token|refresh_?token|id_?token|token|key|api_?key|password|passwd|pwd|auth|otp|pin|secret|jwt|session_?id|signature)=)[^&\s]*/gi;
+/** the same names inside JSON sent in a URL (?data={"password":"…"}), plain or percent-encoded */
+const SECRET_JSON = /((?:%22|")(?:access_?token|refresh_?token|id_?token|token|api_?key|password|passwd|pwd|otp|pin|secret|jwt)(?:%22|")(?:\s|%20)*(?::|%3A)(?:\s|%20)*(?:%22|"))(?:(?!%22|").)*/gi;
 
-export const maskSecrets = (s: string) => s.replace(SECRET_PARAMS, "$1***");
+export const maskSecrets = (s: string) => s.replace(SECRET_PARAMS, "$1***").replace(SECRET_JSON, "$1***");
+/** Longest URL kept: what Apache itself accepts (LimitRequestLine, 8190 bytes), so no URL is ever cut. */
+export const MAX_PATH = 8190;
+export const keepPath = (path: string) => maskSecrets(path).slice(0, MAX_PATH);
 
-export interface AccessLine { vhost: string; ip: string; when: number; tzo: number; method: string; path: string; status: number; bytes: number; tail: string }
+export interface AccessLine { vhost: string; ip: string; when: number; tzo: number; method: string; path: string; status: number; bytes: number; tail: string;
+  /** the user agent (combined format); null when the log format has none */
+  ua?: string | null;
+  /** a 401 retried with success soon after (see AuthRetries): the status of that retry. Counted as a success, never listed. */
+  retried?: number }
 
 /** Parse one access-log line; null when the line is not in combined / vhost_combined format. */
 export function parseAccessLine(line: string): AccessLine | null {
   const m = line.match(LINE);
   if (!m) return null;
-  const [, vh, ip, ts, method, path, statusS, bytesS, rest] = m;
+  const [, vh, ip, ts, method, path, statusS, bytesS, ua, rest] = m;
   const t = ts.match(/^(\d{2})\/(\w{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})$/);
   let when = Date.now(), tzo = 0;
   if (t) {
     tzo = (+t[8] * 60 + +t[9]) * (t[7] === "+" ? 1 : -1);
     when = Date.UTC(+t[3], MONTHS[t[2]] ?? 0, +t[1], +t[4], +t[5], +t[6]) - tzo * 60000;
   }
-  return { vhost: (vh ?? "").replace(/:\d+$/, "").toLowerCase(), ip, when, tzo, method, path, status: Number(statusS), bytes: bytesS === "-" ? 0 : Number(bytesS), tail: rest };
+  return { vhost: (vh ?? "").replace(/:\d+$/, "").toLowerCase(), ip, when, tzo, method, path, status: Number(statusS), bytes: bytesS === "-" ? 0 : Number(bytesS), tail: rest, ua: ua ?? null };
+}
+
+/**
+ * 401 answers of a token being renewed: the app gets a 401, refreshes its token and calls the
+ * same endpoint again. Such a 401 is not a failed call. Every 401 therefore waits in memory before it is counted: a good answer
+ * to the same client (IP + browser) for the same method and endpoint within RETRY_WINDOW_MS marks it as retried (counted as a
+ * success, not listed anywhere); otherwise it is counted and listed as the failure it is. Nothing is looked up in the database,
+ * and other requests cost nothing while no 401 waits.
+ * An app may take longer to renew its token: how long is measured per API (`onGap`), and an accepted longer time is used for it.
+ */
+const RETRY_WINDOW_MS = 10_000;      // longest time between the 401 and the start of its retry
+const RETRY_HOLD_MS = 20_000;        // how long a 401 waits (a request is logged when it ends: the retry may take a while)
+const GAP_MS = 300_000;              // a success of the same call up to 5 minutes later is still measured
+const MAX_HELD = 5000;               // waiting 401s at most; past that (a 401 storm) they are counted as failed at once
+export class AuthRetries<T> {
+  private queue: { a: AccessLine; ctx: T; key: string; at: number; done: boolean; window: number }[] = [];
+  private byKey = new Map<string, AuthRetries<T>["queue"]>();
+  private late = new Map<string, { a: AccessLine; ctx: T }>();   // 401s counted as failed, still measured
+  /** `windowOf`: the time this API gives its apps to renew a token (default 10 s). `onGap`: null = a 401, else ms until its success. */
+  constructor(private release: (a: AccessLine, ctx: T) => void, private windowOf?: (a: AccessLine, ctx: T) => number, private onGap?: (a: AccessLine, ctx: T, gapMs: number | null) => void) {}
+
+  /** Take one request in log order (`at`: the clock used by `settle`). true = a 401 that waits: `release` gets it later. */
+  hold(a: AccessLine, ctx: T, at: number): boolean {
+    if (a.status === 401) {
+      if (this.queue.length >= MAX_HELD) return false;
+      const h = { a, ctx, key: this.keyOf(a), at, done: false, window: this.windowOf?.(a, ctx) ?? RETRY_WINDOW_MS };
+      this.onGap?.(a, ctx, null);
+      this.queue.push(h);
+      (this.byKey.get(h.key) ?? this.byKey.set(h.key, []).get(h.key)!).push(h);
+      return true;
+    }
+    if ((this.byKey.size || this.late.size) && (a.status < 300 || a.status === 304)) {
+      const key = this.keyOf(a), list = this.byKey.get(key), old = this.late.get(key);
+      if (old) { this.late.delete(key); const gap = a.when - old.a.when; if (gap >= 0 && gap <= GAP_MS) this.onGap?.(old.a, old.ctx, gap); }
+      if (list) {
+        const left = list.filter((h) => {
+          const gap = a.when - h.a.when;
+          if (gap < 0 || gap > h.window) return true;
+          h.done = true; h.a.retried = a.status;
+          this.onGap?.(h.a, h.ctx, gap);
+          this.release(h.a, h.ctx);
+          return false;
+        });
+        if (left.length) this.byKey.set(key, left); else this.byKey.delete(key);
+      }
+    }
+    return false;
+  }
+
+  /** Count the 401s that waited since `before` or earlier, or were made before `madeBefore` (ms), without a retry. */
+  settle(before: number, madeBefore = -Infinity) {
+    let n = 0;
+    for (; n < this.queue.length; n++) {
+      const h = this.queue[n];
+      if (h.done) continue;
+      if (h.at > before && h.a.when >= madeBefore) break;
+      h.done = true;
+      const left = (this.byKey.get(h.key) ?? []).filter((x) => x !== h);
+      if (left.length) this.byKey.set(h.key, left); else this.byKey.delete(h.key);
+      if (this.onGap) {
+        for (const [k, x] of this.late) { if (this.late.size < MAX_HELD && x.a.when > h.a.when - GAP_MS) break; this.late.delete(k); }
+        this.late.delete(h.key); this.late.set(h.key, { a: h.a, ctx: h.ctx });
+      }
+      this.release(h.a, h.ctx);
+    }
+    if (n) this.queue.splice(0, n);
+  }
+
+  /** the same call again: an API may put the operation in the query (?op=list), so the plain words of it count too —
+   *  not ids, times, tokens or data, which a retry may change */
+  private keyOf(a: AccessLine) {
+    const i = a.path.indexOf("?");
+    const words = i < 0 ? "" : a.path.slice(i + 1, i + 1000).split("&").filter((kv) => /^[\w.-]{1,40}=[A-Za-z_.-]{1,40}$/.test(kv)).join("&");
+    return `${a.ip}|${a.method}|${a.vhost}|${normalizeEndpoint(a.path)}|${words}|${a.ua ?? ""}`;
+  }
+}
+
+/** Count log lines read in log order: `count` gets every request, the 401s once it is known whether they were retried. */
+export function withRetries(count: (a: AccessLine) => void) {
+  const r = new AuthRetries<null>(count);
+  return {
+    add(a: AccessLine) { r.settle(a.when - RETRY_HOLD_MS); if (!r.hold(a, null, a.when)) count(a); },
+    end() { r.settle(Infinity); },
+  };
 }
 
 export function logFilesOf(s: { log_files?: LogFile[] | string | null; log_path: string }): LogFile[] {
@@ -91,7 +188,7 @@ interface Bucket {
 }
 interface Written { total: number; ok: number; e4: number; e5: number; empty: number; latSum: number; latN: number; hist: number[]; codes: Map<number, number>; eps: Map<string, EpB> }
 interface LogB { total: number; ok: number; e4: number; e5: number; keptFail: number; latMax?: number; latSum?: number; latN?: number }
-interface Req { sid: number; ts: number; status: number; method: string; path: string; endpoint: string; ip: string; vhost: string; ms: number | null; bytes: number; tzo: number; logId: number }
+interface Req { sid: number; ts: number; status: number; method: string; path: string; endpoint: string; ip: string; vhost: string; ms: number | null; bytes: number; tzo: number; logId: number; retried: boolean }
 interface Fail { logId: number; ts: number; status: number; method: string; path: string; vhost: string; ip: string; bytes: number; tzo: number }
 interface Compiled { svc: Svc; match: (path: string, vhost: string) => boolean }
 interface Sink { buckets: Map<string, Bucket>; reqs: Req[]; clients: Map<string, Cl> }
@@ -115,7 +212,7 @@ function countClient(map: Map<string, Cl>, sid: number, logId: number, a: Access
   }
   if (!c) { c = { total: 0, ok: 0, e4: 0, e5: 0, ft: 0, fok: 0, f4: 0, f5: 0, eps: new Set(), first: tsS, last: tsS }; map.set(key, c); }
   c.total++;
-  if (a.status >= 500) c.e5++; else if (a.status >= 400) c.e4++; else c.ok++;
+  if (a.status >= 500) c.e5++; else if (a.status >= 400 && !a.retried) c.e4++; else c.ok++;
   if (c.eps.size < MAX_PATHS_PER_CLIENT) c.eps.add(ep);
   c.first = Math.min(c.first, tsS); c.last = Math.max(c.last, tsS);
 }
@@ -132,10 +229,39 @@ function countGroup(map: Map<string, LogB>, logId: number, minute: number, a: Ac
   const g = map.get(key) ?? { total: 0, ok: 0, e4: 0, e5: 0, keptFail: 0, latMax: 0, latSum: 0, latN: 0 };
   map.set(key, g);
   g.total++;
-  if (a.status >= 500) g.e5++; else if (a.status >= 400) g.e4++; else g.ok++;
+  if (a.status >= 500) g.e5++; else if (a.status >= 400 && !a.retried) g.e4++; else g.ok++;
   // Apache %D: the response time in microseconds as the last field of the line
   const last = a.tail.trim().split(/\s+/).pop();
   if (last && /^\d+$/.test(last)) { const ms = Number(last) / 1000; g.latN = (g.latN ?? 0) + 1; g.latSum = (g.latSum ?? 0) + ms; g.latMax = Math.max(g.latMax ?? 0, ms); }
+}
+
+/** Calls per address and path group in an hour (access_group_ips): `${logId}|${hour}|${group}|${ip}`. */
+type GroupIp = { total: number; failed: number; last: number };
+const IPS_PER_GROUP = 300;
+const ipCounts = new WeakMap<Map<string, GroupIp>, Map<string, number>>();
+function countGroupIp(map: Map<string, GroupIp>, logId: number, a: AccessLine) {
+  if (!a.ip) return;
+  const hour = Math.floor(a.when / 3600000) * 3600, gk = `${logId}|${hour}|${endpointGroup(a.path)}`;
+  let key = `${gk}|${a.ip}`;
+  if (!map.has(key)) {
+    const counts = ipCounts.get(map) ?? ipCounts.set(map, new Map()).get(map)!, n = counts.get(gk) ?? 0;
+    if (n >= IPS_PER_GROUP) key = `${gk}|(other)`; else counts.set(gk, n + 1);
+  }
+  const c = map.get(key) ?? { total: 0, failed: 0, last: 0 };
+  map.set(key, c);
+  c.total++;
+  if (a.status >= 500 || (a.status >= 400 && !a.retried)) c.failed++;
+  c.last = Math.max(c.last, Math.floor(a.when / 1000));
+}
+function writeGroupIps(map: Map<string, GroupIp>, alive: (logId: number) => boolean) {
+  for (const [k, c] of map) {
+    const p = k.split("|"), logId = Number(p[0]), hour = Number(p[1]), ip = p[p.length - 1], grp = p.slice(2, -1).join("|");
+    if (!alive(logId)) continue;
+    run(`INSERT INTO access_group_ips(log_id, hour, grp, ip, total, failed, last_ts) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT(log_id, hour, grp, ip) DO UPDATE SET total=total+excluded.total, failed=failed+excluded.failed, last_ts=max(last_ts, excluded.last_ts)`,
+      [logId, hour, grp, ip, c.total, c.failed, c.last]);
+  }
+  map.clear();
 }
 
 /** Add one client map into another (re-read lines + live ones). */
@@ -180,11 +306,59 @@ class TailerManager {
   private buckets = new Map<string, Bucket>();   // `${svcId}|${minute}`
   private logBuckets = new Map<string, LogB>(); // `${logId}|${minute}|${vhost}`
   private logKept = new Map<string, number>();
-  private groupBuckets = new Map<string, LogB>(); // `${logId}|${minute}|${group}` — whole-log traffic by path group  // `${logId}|${minute}` → failed requests stored (server level)
+  private groupBuckets = new Map<string, LogB>(); // `${logId}|${minute}|${group}` — whole-log traffic by path group
+  private groupIps = new Map<string, GroupIp>();  // calls per address and path group since the last write  // `${logId}|${minute}` → failed requests stored (server level)
   private reqs: Req[] = [];
   private fails: Fail[] = [];
   private clients = new Map<string, Cl>();      // `${svcId or 0}|${logId}|${hour}|${ip}`
+  // rate-limit numbers per log, domain and minute (omn/rate.ts) and attacks per log, hour, IP and path (omn/attacks.ts).
+  // Made on first use, not when this module loads: those modules import this one, so either may load first.
+  private _rates?: RateAcc;
+  private _attacks?: AttackAcc;
+  private get rates() { return (this._rates ??= new RateAcc()); }
+  private get attacks() { return (this._attacks ??= new AttackAcc()); }
+  private _web?: WebAcc;
+  private get web() { return (this._web ??= new WebAcc()); }
+  /** what a web client does this hour that nobody normal does (src/sec/web.ts) */
+  webSuspects() { return this.web.suspects(); }
+  // normal behaviour of an app that was accepted (ai/behaviour.ts): how long it takes to renew a token (ms, per API), and
+  // answers that are part of the app (`${svcId}|${endpoint}|${status}`)
+  private renew = new Map<number, number>();
+  private expected = new Set<string>();
+  // failing calls per place (omn/failures.ts), and the places a person said to ignore
+  private _paths?: PathAcc;
+  private get paths() { return (this._paths ??= new PathAcc()); }
+  private _ignored?: IgnoreList;
+  private get ignored() { return (this._ignored ??= new IgnoreList()); }
+  loadIgnored() { this.ignored.load(); }
+  private gaps = new Map<string, { n: number; s10: number; s30: number; s60: number; s300: number }>();   // `${svcId}|${day}`
+  private get holdMs() { return Math.max(RETRY_HOLD_MS, Math.max(0, ...this.renew.values()) + 10_000); }
+  loadPatterns() {
+    this.ignored.load();
+    this.renew.clear(); this.expected.clear();
+    for (const p of q<{ service_id: number; kind: string; endpoint: string; status: number; window_s: number }>("SELECT service_id, kind, endpoint, status, window_s FROM app_patterns WHERE state='accepted'")) {
+      if (p.kind === "refresh") this.renew.set(p.service_id, Math.min(60, p.window_s) * 1000);
+      else this.expected.add(`${p.service_id}|${p.endpoint}|${p.status}`);
+    }
+  }
+  /** A call of an ignored place, in a log that is read back. */
+  private leftOut(logId: number, a: AccessLine) { return this.ignored.has(logId) && this.ignored.match(logId, a, normalizeEndpoint(a.path), false); }
+  /** An accepted normal answer of this API (e.g. 404 for a record that does not exist)? */
+  private isExpected(sid: number, a: AccessLine, ep: string) { return this.expected.size > 0 && a.status >= 400 && a.status < 500 && this.expected.has(`${sid}|${ep}|${a.status}`); }
+  private noteGap(services: Compiled[], a: AccessLine, gap: number | null) {
+    const day = Math.floor(a.when / 86400000) * 86400;
+    for (const { svc, match } of services) {
+      if (!match(a.path, a.vhost)) continue;
+      const k = `${svc.id}|${day}`, g = this.gaps.get(k) ?? { n: 0, s10: 0, s30: 0, s60: 0, s300: 0 };
+      this.gaps.set(k, g);
+      if (gap == null) g.n++; else if (gap <= 10_000) g.s10++; else if (gap <= 30_000) g.s30++; else if (gap <= 60_000) g.s60++; else g.s300++;
+    }
+  }
   private epIds = new Map<string, number>();    // `${svcId}|${endpoint}` → api_endpoints.id
+  private retries = new AuthRetries<{ services: Compiled[]; logId: number }>((a, c) => this.record(c.services, c.logId, a),
+    (a, c) => { let w = RETRY_WINDOW_MS; if (this.renew.size) for (const s of c.services) { const x = this.renew.get(s.svc.id) ?? 0; if (x > w && s.match(a.path, a.vhost)) w = x; } return w; },
+    (a, c, gap) => this.noteGap(c.services, a, gap));   // 401s waiting for their retry
+  private closedMin = Math.floor(Date.now() / 60000) * 60;   // minutes before this one are closed: written and judged
   private flushTimer: NodeJS.Timeout | null = null;
   private backfillRuns = new Map<number, Promise<void>>();   // the read-back queue of each API
   private generation = new Map<number, number>();            // bumped by purge()
@@ -206,6 +380,7 @@ class TailerManager {
   /** Make the running tails match the API settings: a tail per (server, access log) — one already running keeps running
    *  (its APIs updated), one no API needs any more is stopped, a missing one is started. `skip`: APIs the caller reads back itself. */
   private async sync(skip: Set<number> = new Set()) {
+    this.loadPatterns();
     const svcs = q<Svc>("SELECT * FROM omn_services WHERE enabled AND NOT deleting AND server_id IS NOT NULL AND server_id NOT IN (SELECT id FROM servers WHERE deleting)");
     // Once after start-up, before any tail runs, each API's stored data is checked: data that does not add up (left by an
     // older version, or a read-back cut short) is deleted and collected again from the API's whole log history.
@@ -266,6 +441,7 @@ class TailerManager {
   reload(resetIds: number[] = []) { return this.queue(() => this.doReload(resetIds)); }
 
   private async doReload(resetIds: number[]) {
+    this.retries.settle(Infinity);   // a 401 still waiting was logged before the new start of its tail: the read-back counts it
     await this.flush();
     // The tails of the APIs collected again start over: their start position is where the read-back of the history ends.
     // Every other tail keeps running — no restart, nothing new on the server.
@@ -365,15 +541,19 @@ class TailerManager {
         const logId = logSourceId(s.server_id, f.path);
         const size = await this.startSizeOf(`${s.server_id}|${f.path}`);
         prog.files++;
+        const lines = withRetries((a) => {
+          this.count(sink, s, a, logId);
+          if (sink.reqs.length >= COMMIT_REQS || sink.buckets.size >= COMMIT_MINUTES || sink.clients.size >= COMMIT_CLIENTS) commit();
+        });
         await readHistory(s.server_id, f.path, { size, maxAgeMin: config.retentionDays * 1440 + 60, grep }, (l) => {
           const a = parseAccessLine(l);
-          if (!a || a.when < cutoff || !match(a.path, a.vhost)) return;
+          if (!a || a.when < cutoff || !match(a.path, a.vhost) || this.leftOut(logId, a)) return;
           // the tail's start position unknown (not connected): the lines logged before the moment it started
           if (size == null && a.when >= before) return;
           prog.lines++;
-          this.count(sink, s, a, logId);
-          if (sink.reqs.length >= COMMIT_REQS || sink.buckets.size >= COMMIT_MINUTES || sink.clients.size >= COMMIT_CLIENTS) commit();
+          lines.add(a);
         }, stale);
+        lines.end();
       }
       if (stale()) return;
       commit();
@@ -410,27 +590,37 @@ class TailerManager {
       const needClients = !one("SELECT 1 AS x FROM client_stats WHERE service_id=0 AND log_id=$1 LIMIT 1", [logId]);
       const groupStored = new Set(q<{ b: number }>("SELECT DISTINCT bucket AS b FROM access_group_stats WHERE log_id=$1", [logId]).map((r) => Number(r.b)));
       const groups = new Map<string, LogB>();
+      const groupIps = one("SELECT 1 AS x FROM access_group_ips WHERE log_id=$1 LIMIT 1", [logId]) ? null : new Map<string, GroupIp>();
       const clients = new Map<string, Cl>();
-      await readBack(serverId, path, (l) => {
-        const a = parseAccessLine(l);
-        if (!a || a.when >= before) return;
+      const rates = one("SELECT 1 AS x FROM rate_stats WHERE log_id=$1 LIMIT 1", [logId]) ? null : new RateAcc();
+      const attacks = one("SELECT 1 AS x FROM attack_hits WHERE log_id=$1 LIMIT 1", [logId]) ? null : new AttackAcc();
+      const lines = withRetries((a) => {
+        if (this.leftOut(logId, a)) return;
         const minute = Math.floor(a.when / 60000) * 60;
         if (minute < liveFrom && !stored.has(minute)) {
           const k = `${minute}|${a.vhost}`;
           const t = traffic.get(k) ?? { total: 0, ok: 0, e4: 0, e5: 0, keptFail: 0 };
           traffic.set(k, t);
           t.total++;
-          if (a.status >= 500) t.e5++; else if (a.status >= 400) t.e4++; else t.ok++;
+          if (a.status >= 500) t.e5++; else if (a.status >= 400 && !a.retried) t.e4++; else t.ok++;
         }
         if (minute < liveFrom && !groupStored.has(minute)) countGroup(groups, logId, minute, a);
+        if (groupIps && minute < liveFrom) countGroupIp(groupIps, logId, a);
+        if (rates && minute < liveFrom) rates.add(logId, a);
+        if (attacks && minute < liveFrom) attacks.add(logId, a);
         if (needClients) countClient(clients, 0, logId, a, normalizeEndpoint(a.path));
-        if (a.status < 400 || !needFails) return;
+        if (a.status < 400 || a.retried || !needFails) return;
         const fm = Math.floor(a.when / 60000);
         const n = kept.get(fm) ?? 0;
         if (n >= KEEP_FAILED_PER_MIN) return;
         kept.set(fm, n + 1);
-        out.push({ logId, ts: Math.floor(a.when / 1000), status: a.status, method: a.method, path: maskSecrets(a.path).slice(0, 600), vhost: a.vhost, ip: a.ip, bytes: a.bytes, tzo: a.tzo });
+        out.push({ logId, ts: Math.floor(a.when / 1000), status: a.status, method: a.method, path: keepPath(a.path), vhost: a.vhost, ip: a.ip, bytes: a.bytes, tzo: a.tzo });
       });
+      await readBack(serverId, path, (l) => {
+        const a = parseAccessLine(l);
+        if (a && a.when < before) lines.add(a);
+      });
+      lines.end();
       this.fails.push(...out);
       mergeClients(this.clients, clients);
       tx(() => {
@@ -442,6 +632,8 @@ class TailerManager {
                  lat_max=max(COALESCE(lat_max, 0), COALESCE(excluded.lat_max, 0)), lat_sum=lat_sum+excluded.lat_sum, lat_n=lat_n+excluded.lat_n`,
             [logId, minute, grp, g.total, g.ok, g.e4, g.e5, g.latN ? Math.round(g.latMax ?? 0) : null, Math.round(g.latSum ?? 0), g.latN ?? 0]);
         }
+        if (attacks) writeAttacks(attacks.take());   // history: no alerts
+        if (groupIps) writeGroupIps(groupIps, () => true);
         for (const [k, t] of traffic) {
           const minute = Number(k.split("|")[0]), vhost = k.slice(k.indexOf("|") + 1);
           run(`INSERT INTO access_log_stats(log_id, bucket, vhost, total, ok, err_4xx, err_5xx) VALUES ($1,$2,$3,$4,$5,$6,$7)
@@ -450,6 +642,8 @@ class TailerManager {
         }
       });
       await this.flush();
+      // after the flush: the scanners are judged on the hourly client counts just written; never over a live minute
+      if (rates?.size) { const rows = rates.take(); tx(() => writeRates(rows, false)); }
     } finally { this.failureReads.delete(logId); }
   }
 
@@ -490,7 +684,8 @@ class TailerManager {
         again();
       });
       if (!one("SELECT 1 AS x FROM access_failures WHERE log_id=$1 LIMIT 1", [e.logId]) || !one("SELECT 1 AS x FROM client_stats WHERE service_id=0 AND log_id=$1 LIMIT 1", [e.logId])
-        || !one("SELECT 1 AS x FROM access_group_stats WHERE log_id=$1 LIMIT 1", [e.logId]))
+        || !one("SELECT 1 AS x FROM access_group_stats WHERE log_id=$1 LIMIT 1", [e.logId]) || !one("SELECT 1 AS x FROM rate_stats WHERE log_id=$1 LIMIT 1", [e.logId])
+        || !one("SELECT 1 AS x FROM access_group_ips WHERE log_id=$1 LIMIT 1", [e.logId]))
         void this.backfillFailures(serverId, path, e.logId, Date.now()).catch(() => undefined);
     } catch {
       again();
@@ -501,30 +696,53 @@ class TailerManager {
 
   private onLine(services: Compiled[], logId: number, line: string) {
     const a = parseAccessLine(line);
-    if (!a) return;
+    // a 401 waits a moment for its retry (see AuthRetries); every other request is counted at once
+    if (a && !this.retries.hold(a, { services, logId }, Date.now())) this.record(services, logId, a);
+  }
+
+  /** Count one request: for its whole log, and for the APIs it belongs to. */
+  private record(services: Compiled[], logId: number, a: AccessLine) {
+    // a place that is switched off on purpose: its failing calls count nowhere, only for the traffic and attack numbers
+    if (this.ignored.has(logId) && this.ignored.match(logId, a, normalizeEndpoint(a.path))) {
+      const quiet = { ...a, retried: a.status };
+      this.rates.add(logId, quiet);
+      this.web.add(logId, quiet, this.attacks.add(logId, a));
+      return;
+    }
+    const raw = a;
+    if (this.expected.size && a.status >= 400 && !a.retried) {
+      const ep = normalizeEndpoint(a.path);
+      if (services.some((s) => this.isExpected(s.svc.id, a, ep) && s.match(a.path, a.vhost))) a = { ...a, retried: a.status };
+    }
     const minute = Math.floor(a.when / 60000) * 60;   // unix seconds
     // whole-log traffic (server level, all virtual hosts)
     const lk = `${logId}|${minute}|${a.vhost}`;
     const lb = this.logBuckets.get(lk) ?? { total: 0, ok: 0, e4: 0, e5: 0, keptFail: 0 };
     this.logBuckets.set(lk, lb);
     lb.total++;
-    if (a.status >= 500) lb.e5++; else if (a.status >= 400) lb.e4++; else lb.ok++;
+    if (a.status >= 500) lb.e5++; else if (a.status >= 400 && !a.retried) lb.e4++; else lb.ok++;
     countGroup(this.groupBuckets, logId, minute, a);
+    countGroupIp(this.groupIps, logId, a);
+    this.rates.add(logId, a);
+    const attack = this.attacks.add(logId, a);
+    this.web.add(logId, a, attack);
+    if (!attack) this.paths.add(logId, a, normalizeEndpoint(a.path));
     // every failed request of the log (any site, any URL) for the web-server view — bounded per log per minute
-    if (a.status >= 400) {
+    if (a.status >= 400 && !a.retried) {
       const kk = `${logId}|${minute}`, kept = this.logKept.get(kk) ?? 0;
       if (kept < KEEP_FAILED_PER_MIN) {
         this.logKept.set(kk, kept + 1);
-        this.fails.push({ logId, ts: Math.floor(a.when / 1000), status: a.status, method: a.method, path: maskSecrets(a.path).slice(0, 600), vhost: a.vhost, ip: a.ip, bytes: a.bytes, tzo: a.tzo });
+        this.fails.push({ logId, ts: Math.floor(a.when / 1000), status: a.status, method: a.method, path: keepPath(a.path), vhost: a.vhost, ip: a.ip, bytes: a.bytes, tzo: a.tzo });
       }
     }
     // the APIs: only requests matching their endpoints / virtual host
     countClient(this.clients, 0, logId, a, normalizeEndpoint(a.path));
-    for (const { svc: s, match } of services) if (match(a.path, a.vhost)) this.count({ buckets: this.buckets, reqs: this.reqs, clients: this.clients }, s, a, logId);
+    for (const { svc: s, match } of services) if (match(a.path, a.vhost)) this.count({ buckets: this.buckets, reqs: this.reqs, clients: this.clients }, s, raw, logId);
   }
 
   /** Count one request for one API into a bucket set. */
   private count(sink: Sink, s: Svc, a: AccessLine, logId: number) {
+    if (!a.retried && this.expected.size && this.isExpected(s.id, a, normalizeEndpoint(a.path))) a = { ...a, retried: a.status };
     const minute = Math.floor(a.when / 60000) * 60;
     const lastNum = a.tail.trim().split(/\s+/).pop();
     let ms: number | null = null;
@@ -538,14 +756,15 @@ class TailerManager {
       b = newBucket(); sink.buckets.set(bk, b);
       // a line of a minute already closed and written (a slow request is logged when it ends): it adds to that minute,
       // but never raises an alert on its own
-      if (sink.buckets === this.buckets && minute < Math.floor(Date.now() / 60000) * 60) b.quiet = true;
+      if (sink.buckets === this.buckets && minute < this.closedMin) b.quiet = true;
     }
     b.total++;
-    b.codes.set(a.status, (b.codes.get(a.status) ?? 0) + 1);
+    const code = a.retried ?? a.status;   // the answer the client ended up with
+    b.codes.set(code, (b.codes.get(code) ?? 0) + 1);
     let failed = true;
     const empty = a.status === 200 && s.empty_200_bytes > 0 && a.bytes < s.empty_200_bytes;
     if (a.status >= 500) b.e5++;
-    else if (a.status >= 400) b.e4++;
+    else if (a.status >= 400 && !a.retried) b.e4++;
     else if (empty) b.empty++;
     else { b.ok++; failed = false; }
     if (ms !== null) {
@@ -557,15 +776,16 @@ class TailerManager {
     const e = b.eps.get(ep) ?? { total: 0, ok: 0, e4: 0, e5: 0, empty: 0, latSum: 0, latN: 0, max: 0 };
     b.eps.set(ep, e);
     e.total++;
-    if (a.status >= 500) e.e5++; else if (a.status >= 400) e.e4++; else if (empty) e.empty++; else e.ok++;
+    if (a.status >= 500) e.e5++; else if (a.status >= 400 && !a.retried) e.e4++; else if (empty) e.empty++; else e.ok++;
     if (ms !== null) { e.latSum += ms; e.latN++; e.max = Math.max(e.max, ms); }
 
     countClient(sink.clients, s.id, logId, a, ep);
-    const keep = failed ? b.keptFail < KEEP_FAILED_PER_MIN : b.keptOk < KEEP_OK_PER_MIN;
+    // a 401 retried with success is not worth a row: the retry that worked is the call
+    const keep = !a.retried && (failed ? b.keptFail < KEEP_FAILED_PER_MIN : b.keptOk < KEEP_OK_PER_MIN);
     if (keep) {
       if (failed) b.keptFail++; else b.keptOk++;
-      sink.reqs.push({ sid: s.id, ts: Math.floor(a.when / 1000), status: a.status, method: a.method.slice(0, 16), path: maskSecrets(a.path).slice(0, 600),
-        endpoint: ep, ip: a.ip, vhost: a.vhost, ms, bytes: a.bytes, tzo: a.tzo, logId });
+      sink.reqs.push({ sid: s.id, ts: Math.floor(a.when / 1000), status: a.status, method: a.method.slice(0, 16), path: keepPath(a.path),
+        endpoint: ep, ip: a.ip, vhost: a.vhost, ms, bytes: a.bytes, tzo: a.tzo, logId, retried: !!a.retried });
     }
   }
 
@@ -628,12 +848,15 @@ class TailerManager {
     const memo = (k: string, f: () => boolean) => { let v = seen.get(k); if (v === undefined) { v = f(); seen.set(k, v); } return v; };
     const logAlive = (id: number) => memo(`l${id}`, () => !!one("SELECT 1 AS x FROM log_sources l JOIN servers s ON s.id=l.server_id WHERE l.id=$1 AND NOT s.deleting", [id]));
     const svcAlive = (id: number) => memo(`s${id}`, () => !!one("SELECT 1 AS x FROM omn_services WHERE id=$1 AND NOT deleting", [id]));
-    const nowMin = Math.floor(Date.now() / 60000) * 60;
+    // a minute closes RETRY_HOLD_MS after its end, once the 401s of it that waited for a retry are counted
+    const nowMin = Math.floor((Date.now() - this.holdMs) / 60000) * 60;
+    this.retries.settle(Date.now() - this.holdMs, nowMin * 1000);
+    this.closedMin = Math.max(this.closedMin, nowMin);
     const svcInfo = new Map<number, Svc>();
     for (const t of this.tails.values()) for (const c of t.services) svcInfo.set(c.svc.id, c.svc);
     const closed: { svc: Svc; b: Bucket; p95: number | null; minute: number }[] = [];
     const live: unknown[] = [];
-    const reqs = this.reqs, fails = this.fails;
+    const reqs = this.reqs, fails = this.fails, attacks = this.attacks.take();
     this.reqs = [];
     this.fails = [];
 
@@ -671,14 +894,15 @@ class TailerManager {
           [logId, minute, grp, b.total, b.ok, b.e4, b.e5, b.latN ? Math.round(b.latMax ?? 0) : null, Math.round(b.latSum ?? 0), b.latN ?? 0]);
         if (minute < nowMin) this.groupBuckets.delete(k);
       }
+      writeGroupIps(this.groupIps, logAlive);
       for (const k of [...this.logKept.keys()]) if (Number(k.split("|")[1]) < nowMin - 120) this.logKept.delete(k);
       for (const r of reqs) {
         if (!svcAlive(r.sid)) continue;
         const epId = this.epId(r.sid, r.endpoint);
-        run(`INSERT OR IGNORE INTO api_requests(service_id, ts, seq, status, method, ep_id, path, client_ip, vhost, duration_ms, bytes, tzo, log_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        run(`INSERT OR IGNORE INTO api_requests(service_id, ts, seq, status, method, ep_id, path, client_ip, vhost, duration_ms, bytes, tzo, log_id, retried)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
           [r.sid, r.ts, (seq = (seq + 1) % 1_000_000_000), r.status, methodCode(r.method), epId, r.path === r.endpoint ? null : r.path, r.ip, r.vhost || null,
-           r.ms == null ? null : Math.round(r.ms), r.bytes, r.tzo, r.logId]);
+           r.ms == null ? null : Math.round(r.ms), r.bytes, r.tzo, r.logId, r.retried ? 1 : 0]);
       }
       const nowHour = Math.floor(Date.now() / 3600000) * 3600;
       for (const [k, c] of this.clients) {
@@ -693,12 +917,25 @@ class TailerManager {
         }
         if (hour < nowHour) this.clients.delete(k);
       }
+      // a minute is written once the next one is over too (late lines); scanners judged on the client counts above
+      writeRates(this.rates.take(nowMin - 60), true);
+      writeAttacks(attacks.filter((h) => logAlive(h.logId)));
+      this.web.write(logAlive);
+      this.paths.write(logAlive);
+      this.ignored.write();
+      for (const [k, g] of this.gaps) {
+        const [sid, day] = k.split("|").map(Number);
+        if (svcAlive(sid)) run(`INSERT INTO retry_gaps(service_id, day, n401, s10, s30, s60, s300) VALUES ($1,$2,$3,$4,$5,$6,$7)
+          ON CONFLICT(service_id, day) DO UPDATE SET n401=n401+excluded.n401, s10=s10+excluded.s10, s30=s30+excluded.s30, s60=s60+excluded.s60, s300=s300+excluded.s300`, [sid, day, g.n, g.s10, g.s30, g.s60, g.s300]);
+      }
+      this.gaps.clear();
       for (const f of fails) if (logAlive(f.logId))
         run(`INSERT OR IGNORE INTO access_failures(log_id, ts, seq, status, method, path, vhost, client_ip, bytes, tzo) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
           [f.logId, f.ts, (seq = (seq + 1) % 1_000_000_000), f.status, methodCode(f.method), f.path, f.vhost || null, f.ip, f.bytes, f.tzo]);
     });
 
     for (const l of live) hub.broadcast("api:stats", l);
+    await alertAttacks(attacks.filter((h) => logAlive(h.logId)), this.attacks.recent()).catch(() => { /* an alert failing never stops the counts */ });
     for (const { svc, b, p95, minute } of closed) {
       const failed = b.e4 + b.e5 + b.empty;
       const bucket = new Date(minute * 1000).toISOString().slice(11, 16) + " UTC";

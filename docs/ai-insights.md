@@ -25,10 +25,10 @@ with **Check all now** / **Check now** (admins). Four areas per server:
 
 | Area | Looks at |
 |---|---|
-| Security | ports open to the network and the process on each (a database port open to all networks is critical), host firewall, SSH root / password login, failed SSH logins in 24 h, pending security updates, reboot needed, certificate expiry (only the sites that are switched on: Apache / nginx `sites-enabled`, or `conf.d` on RHEL-type systems), extra root accounts — and **what is new since the previous scan**: a port newly open to the network, a new admin (sudo / wheel / uid 0), failed logins jumping 3× |
+| Security | ports open to the network and the process on each (a database port open to all networks is critical), host firewall, SSH root / password login, failed SSH logins in 24 h, pending security updates, reboot needed, certificate expiry (only the sites that are switched on: Apache / nginx `sites-enabled`, or `conf.d` on RHEL-type systems), extra root accounts — and **what is new since the previous scan**: a port newly open to the network, a new admin (sudo / wheel / uid 0), failed logins jumping 3× — and **attacks in the web-server logs** over 7 days (secret files, admin pages, `../` file reads, injection, unknown scripts; see the Web attacks page): how many, from how many IPs, the busiest IP, anything answered OK. The fix follows how the server's traffic arrives: blocking by the dashboard when it comes directly, or a Cloudflare rate rule when it comes through Cloudflare. That rule counts attack requests only, its number is worked out from this server's own visitors, and it leaves out any kind of request that real visitors also send — and **SSH on port 22**, with the steps to move it to a free port without locking anyone out |
 | Performance | CPU and memory **hour by hour**: the hours where the server is tight (CPU at 80% or memory at 90% for 5% of the time), the process using it then and any memory that grows day by day — with the options *optimise that process first* or *upscale* (the larger size and its price); restarts, stopped processes, failed systemd units; each API's errors and slowness, whether it fails when the server is loaded, and **where its failures concentrate**: one client IP, one endpoint, one value in the URL (an id in the path or a query parameter such as a map unit; parameters that look like secrets are never shown), or one hour |
-| Capacity | is the server larger than its load needs; growth headroom (requests growing for 30 days: when the busiest hour reaches 80% CPU); users a day and in the peak hour; disks (use, inodes, days until full), largest folders and files, old logs, swap; **log files over 100 MB that nothing rotates** (with a ready `/etc/logrotate.d` entry to check with `logrotate -d`), **log files over 100 MB that nothing has written for 30 days: to delete, not rotate** (with an `lsof` check first), PM2 logs without pm2-logrotate, rotated logs still over 1 GB |
-| Cost | the server's Azure VM cost (with its disks, network card and IP) and, from the VM's real size and the Azure list prices: **right-size** to the cheapest size that still fits the load — judged only on 30+ days of hourly history since the VM's last resize (kept 400 days): every month's busiest 5 minutes, memory's highest point, 6 months of growth and the data disks; never again within 30 days of a resize, and the same target while it still fits (smaller, AMD, newer generation, burstable B-series, memory or compute optimised — each priced), **the same size cheaper** (AMD / newer), **reserved 1 or 3 years** for a VM billed every day, **stopping a non-production VM** at its quiet 8 hours (also weekends, or spot), **Premium → Standard SSD** for lightly used disks; and, per VM that stopped or was deleted (even months ago), the disks / IP it left behind that are still billed (checked with Azure first: a disk, network card or IP attached to a running VM — in any resource group — is never a leftover; one Azure cannot confirm is marked *matched by name only*) — with the day its compute stopped, what they cost since, and a VM of the same name elsewhere (replaced) |
+| Capacity | is the server larger than its load needs; growth headroom (requests growing for 30 days: when the busiest hour reaches 80% CPU); users a day and in the peak hour; disks (use, inodes, days until full), **largest files and folders** (files over 100 MB, with their last use), **what grew** when a disk's use jumps (which file or folder, by how much, around which hour), **unused items to remove** — files not used for 30 days, folders not used for 90 days, processes with no CPU use and no requests for 7 days — and deleted files a process still holds open; database and container files are never suggested; old logs, swap; **log files over 100 MB that nothing rotates** (with a ready `/etc/logrotate.d` entry to check with `logrotate -d`), **log files over 100 MB that nothing has written for 30 days: to delete, not rotate** (with an `lsof` check first), PM2 logs without pm2-logrotate, rotated logs still over 1 GB |
+| Cost | the server's Azure VM cost (with its disks, network card and IP) and, from the VM's real size and the Azure list prices: **right-size** to the cheapest size that still fits the load — judged only on 30+ days of hourly history since the VM's last resize (kept 400 days): every month's busiest 5 minutes, memory's highest point, 6 months of growth and the data disks; never again within 30 days of a resize, and the same target while it still fits (smaller, AMD, newer generation, burstable B-series, memory or compute optimised — each priced), **the same size cheaper** (AMD / newer), **reserved 1 or 3 years** for a VM billed every day, **stopping a non-production VM** at its quiet 8 hours (also weekends, or spot), **Premium → Standard SSD** for lightly used disks; and, per VM that stopped or was deleted (even months ago), the disks / IP it left behind that are still billed (checked with Azure first, asked afresh on every run: one already deleted, or no longer on the latest days of the bill, is never listed; a disk, network card or IP attached to a running VM — in any resource group — is never a leftover; one Azure cannot confirm is marked *matched by name only*) — with the day its compute stopped, what they cost since, and a VM of the same name elsewhere (replaced) |
 
 How it works:
 - **Findings** come from rules over the dashboard's own numbers and a daily scan — no model. Each has its evidence, an
@@ -40,14 +40,14 @@ How it works:
 - **The daily scan** (`probe/omn-scan.sh`) is read-only and installs nothing: it runs at the lowest CPU and disk priority
   (nice 19, ionice idle), for at most 5 minutes. When the server's load is above 80% of its cores the heavy parts (folder
   sizes, file searches, logs, package cache) are skipped and the page says so. Commands:
-  `ss`, firewall status, `sshd -T`, the SSH log of the last 24 h, the package cache (`apt-get -s`, nothing downloaded),
+  `ss`, firewall status, `sshd -T`, the SSH log of the last 24 h, the package cache (`apt list`, nothing downloaded),
   certificate dates, `ps`, `top` (one 1-second sample), `ss` connection counts, `df`, `du` two levels deep on the usual folders,
-  `find` for files over 200 MB and for log files over 100 MB, matched against the logrotate configuration. It uses the
+  `find` for files over 100 MB and for folders unused for 90 days (at most 60 s), matched against the logrotate configuration. It uses the
   server's sudo setting; without sudo some security checks are missing (the page says so). It can be turned off per server.
-- **Advice**: the local model is asked once per area that has something to act on, with only that area's facts
-  (a few hundred tokens), and once for **Do first** across all servers. Each line must cite a fact; others are dropped.
-  An area whose facts did not change is not asked again. **Data sent** shows exactly what the model got. With a Qwen
-  model the prompt asks for a direct answer (no reasoning pass), which keeps a call to about 500 tokens and 2 seconds.
+- **Do first**: the local model is asked once, with up to 15 open findings of all servers and their own fixes (about
+  1,000 tokens). Each line must cite a finding; others are dropped. It is not asked again while the findings stay the
+  same. With a Qwen
+  model the prompt asks for a direct answer (no reasoning pass), which keeps it to a few seconds.
 - **Token limit**: Settings → *Tokens per month* (default 5,000,000). Above it findings still update; advice waits.
 - **Azure VM**: a server is matched to the VM with its name or host name; otherwise pick it in the server's **Settings**.
 - **VM sizes and prices**: each night, before the checks, the dashboard reads the size, region and disks of the VMs linked
@@ -70,17 +70,25 @@ the page you are on, and each page keeps its own conversation in the browser:
 | Alert history | open alerts, the most repeated alerts of 7 days, servers that went unreachable at the same time (grouped: the dashboard's own connection, not the servers) |
 | Any other page | every server's status, the top open findings, APIs by error rate, Azure month to date |
 
-Live checks are parts of the daily scan, picked from the question's words — never commands written by the model:
+The model reads the question and picks the checks it needs from this fixed list — it never writes a command. Without a
+model the question's words decide:
 
 | Question about | Runs |
 |---|---|
 | memory, RAM, swap, leak | memory by program, largest processes |
 | CPU, load, slow | a 1-second `top` sample, CPU per process |
-| disk, space, large files | `df`, largest folders, files over 200 MB |
+| disk, space, large files | `df`, largest folders, files over 100 MB, deleted files still open |
+| "what can be cleared" | the list of unused files and folders with **path, size and last use**, largest first: old logs, caches, files nobody used for 30 days, folders nobody used for 90 days, deleted files still held open, processes unused for a week. Each kind says how to clear it safely. Database and container files are left out; the dashboard deletes nothing |
+| attacks, blocked addresses | the Security page's list and the database and SSH state, as of the last 2 minutes |
 | log rotation, big logs | log files over 100 MB and what rotates them, old rotated logs |
 | network, connections, ports | connection counts by state and remote address, listening ports |
 | security, SSH, firewall, updates, certificates | the security part of the scan |
 | "find issues", "full scan", "health check" | the whole scan, which also refreshes the server's findings |
+
+**Corrections are remembered.** Tell it *"203.0.113.40 is our office"* or *"this server is only for tests"* and it keeps
+that for this server and uses it in later answers; the answer shows **Remembered** with **Undo**, and the list is in the
+chat. Tell it *"I deleted that disk"* and it looks again (Azure, or a new check of the server) instead of repeating the
+old finding. Only admins can do either.
 
 Each answer shows the checks it ran (expand **Live check …** to see exactly what was found), the model and the time.
 One server runs one scan at a time, each user can ask 20 questions in 10 minutes, and the answers count toward the

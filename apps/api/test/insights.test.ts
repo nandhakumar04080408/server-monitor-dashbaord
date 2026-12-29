@@ -16,7 +16,7 @@ const llm = createServer((req, res) => {
   req.on("end", () => {
     calls++;
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify({ model: "test-model", response: "Sure, here is my advice:\n- [P1] Move the batch job out of the busy hours — frees CPU at peak\n- Upgrade everything — made up, no fact", prompt_eval_count: 400, eval_count: 40 }));
+    res.end(JSON.stringify({ model: "test-model", response: "Sure, here is my advice:\n- [F1] Move the batch job out of the busy hours — frees CPU at peak\n- Upgrade everything — made up, no fact", prompt_eval_count: 400, eval_count: 40 }));
   });
 });
 await new Promise<void>((r) => llm.listen(0, "127.0.0.1", () => r()));
@@ -71,6 +71,20 @@ test("rules: findings with their evidence, no model needed", () => {
   for (const f of b.findings) for (const id of f.facts) assert.ok(b.facts[f.role].some((x) => x.id === id) || Object.values(b.facts).flat().some((x) => x.id === id), `${f.key} cites ${id}`);
 });
 
+test("an on-premises server never gets Azure steps; an Azure VM does", () => {
+  const text = (b: any) => JSON.stringify(b.findings) + JSON.stringify(b.facts);
+  run("INSERT INTO ai_server_config(server_id, scan, azure_vm, hosting) VALUES (1, 1, NULL, 'onprem') ON CONFLICT(server_id) DO UPDATE SET hosting='onprem'");
+  const onprem = buildServer(1, azureCtx(), parseScan(SCAN));
+  assert.ok(!/azure|\bnsg\b|network security group/i.test(text(onprem)), "no Azure wording for an on-premises server");
+  assert.match(JSON.stringify(onprem.findings.find((f) => f.key === "ssh-bruteforce")!.detail), /On the network firewall in front of the server: allow port 22 only/);
+  assert.match(JSON.stringify(onprem.findings.find((f) => f.key === "updates")!.detail), /snapshot of the VM on its hypervisor/);
+  assert.ok(onprem.facts.security.some((f) => f.text === "Hosting: on-premises"));
+  run("UPDATE ai_server_config SET hosting='azure' WHERE server_id=1");
+  const az = buildServer(1, azureCtx(), parseScan(SCAN));
+  assert.match(JSON.stringify(az.findings.find((f) => f.key === "ssh-bruteforce")!.detail), /Azure portal → the VM's network security group/);
+  run("DELETE FROM ai_server_config WHERE server_id=1");
+});
+
 test("Done / Ignore stick; a fixed problem is resolved; a done one still true opens again", () => {
   const f = (key: string) => ({ role: "security" as const, key, severity: "warning" as const, title: key, evidence: "e", action: "a", facts: [] });
   saveFindings(1, [f("a"), f("b"), f("c")], ["security"]);
@@ -82,6 +96,52 @@ test("Done / Ignore stick; a fixed problem is resolved; a done one still true op
   assert.deepEqual(st, { a: "ignored", b: "open", c: "resolved" });
 });
 
+test("an ignored finding never comes back by itself, also after a run that did not find it", () => {
+  const f = (key: string) => ({ role: "security" as const, key, severity: "warning" as const, title: key, evidence: "e", action: "a", facts: [] });
+  saveFindings(2, [f("x")], ["security"]);
+  run("UPDATE ai_findings SET status='ignored' WHERE server_id=2 AND key='x'");
+  saveFindings(2, [], ["security"]);          // a run where it is not true
+  saveFindings(2, [f("x")], ["security"]);    // true again on the next one
+  assert.equal(one<{ status: string }>("SELECT status FROM ai_findings WHERE server_id=2 AND key='x'")!.status, "ignored");
+});
+
+test("ignoring how a server is set up is learned: every server, also new ones; kept where opened again; one thing stays local", async () => {
+  const { setFindingStatus } = await import("../src/ai/choices.js");
+  run("INSERT INTO servers(id, name, host, username, auth_type) VALUES (7, 'db-7', 'db.example.com', 'monitor', 'key'), (8, 'app-8', 'app.example.com', 'monitor', 'key'), (9, 'new-9', 'new.example.com', 'monitor', 'key')");
+  const f = (key: string) => ({ role: "security" as const, key, severity: "critical" as const, title: key === "ssh-password" ? "SSH accepts passwords" : key, evidence: "e", action: "a", facts: [] });
+  for (const id of [7, 8]) saveFindings(id, [f("ssh-password"), f("api-4xx:5")], ["security"]);
+  const st = (sid: number, key = "ssh-password") => one<{ status: string; learned: string | null }>("SELECT status, learned FROM ai_findings WHERE server_id=$1 AND key=$2", [sid, key])!;
+  const id = (sid: number, key = "ssh-password") => one<{ id: number }>("SELECT id FROM ai_findings WHERE server_id=$1 AND key=$2", [sid, key])!.id;
+  assert.equal(setFindingStatus(id(7), "ignored", "ops").others, 1);
+  assert.deepEqual(st(8), { status: "ignored", learned: "db-7" });
+  saveFindings(9, [f("ssh-password")], ["security"]);
+  assert.deepEqual(st(9), { status: "ignored", learned: "db-7" }, "a server added later follows the choice");
+  setFindingStatus(id(7, "api-4xx:5"), "ignored", "ops");
+  assert.equal(st(8, "api-4xx:5").status, "open", "one API's failures are ignored only where they are");
+  // the model is told, and the advice for brute force no longer asks for keys only
+  const { choicesText } = await import("../src/ai/choices.js");
+  assert.match(choicesText()[0], /^SSH accepts passwords — kept as it is on purpose \(ignored on db-7 by ops\)/);
+  setFindingStatus(id(8), "open", "ops");
+  saveFindings(8, [f("ssh-password")], ["security"]);
+  assert.deepEqual(st(8), { status: "open", learned: "kept" }, "opened again on one server: kept there");
+  setFindingStatus(id(7), "open", "ops");
+  assert.deepEqual(st(9), { status: "open", learned: null }, "the choice taken back: the others open again");
+  assert.equal(choicesText().length, 0);
+  run("DELETE FROM ai_findings WHERE server_id IN (7,8,9)");
+});
+
+test("Do first drops the lines of findings no longer open; a removed server's findings are nowhere", async () => {
+  const { doFirst } = await import("../src/ai/insights.js");
+  const n = { text: "- [F1] web-1: do a — x\n- [F2] web-1: do b — y\n- [F3, F4] both — z", created_at: 1 };
+  assert.equal(doFirst(n, new Set([10, 40]), { F1: 10, F2: 20, F3: 30, F4: 40 })!.text, "- [F1] web-1: do a — x\n- [F3, F4] both — z");
+  assert.equal(doFirst(n, new Set(), { F1: 10, F2: 20, F3: 30, F4: 40 }), null);
+  assert.equal(doFirst(n, new Set(), {})!.text, n.text, "written before the ids were kept: as it is");
+  saveFindings(99, [{ role: "security", key: "firewall", severity: "warning", title: "No host firewall active", evidence: "e", action: "a", facts: [] }], ["security"]);
+  const { insightsView } = await import("../src/ai/insights.js");
+  assert.ok(!insightsView().cloud.some((x: any) => x.server_id === 99) && insightsView().overall.warning === insightsView().servers.reduce((a: number, s: any) => a + s.counts.warning, 0) + insightsView().cloud.filter((x: any) => x.status === "open" && x.severity === "warning").length);
+  run("DELETE FROM ai_findings WHERE server_id=99");
+});
+
 test("a note keeps only lines that cite a given fact", () => {
   const ids = new Set(["F1", "F2"]);
   assert.equal(cleanNote("Intro\n- [F1] do x — y\n- [F9] invented — z\n- no citation\n* [F2] do w — v", ids), "- [F1] do x — y\n- [F2] do w — v");
@@ -90,22 +150,19 @@ test("a note keeps only lines that cite a given fact", () => {
     "- [F1, F2] restrict both ports — safer\n- [F2] enable ufw after allowing ssh — blocks the rest");
 });
 
-test("a run asks the model once per role with something to act on, and not again while the facts are the same", async () => {
+test("a full run asks the model once what to do first, with the rules' own fixes, and not again while the findings are the same", async () => {
   run("DELETE FROM ai_findings");
   await runInsights({ serverId: 1 });
-  const first = calls;
-  assert.ok(first >= 1 && first <= 5, `calls ${first}`);
-  const perf = one<{ text: string; model: string }>("SELECT text, model FROM ai_notes WHERE server_id=1 AND role='performance'")!;
-  assert.equal(perf.model, "test-model");
-  assert.ok(!/made up/.test(perf.text), "uncited line dropped");
-  assert.match(perf.text, /^- \[P1\] Move the batch job/, "one call for all areas: each line goes to its own area");
-  assert.equal(one<{ text: string }>("SELECT text FROM ai_notes WHERE server_id=1 AND role='security'")!.text, "- No action needed.", "no scan, nothing to act on: no call");
-  assert.ok(one<{ n: number }>("SELECT tokens_in + tokens_out AS n FROM ai_usage")!.n >= 440);
-  await runInsights({ serverId: 1 });
-  assert.equal(calls, first, "unchanged facts: no new calls");
-  // the monthly limit stops new calls
+  assert.equal(calls, 0, "one server: rules only, no model");
+  await runInsights();
+  assert.equal(calls, 1);
+  const n = one<{ text: string; facts: string }>("SELECT text, facts FROM ai_notes WHERE server_id=0 AND role='overall'")!;
+  assert.match(n.text, /^- \[F1\] web-1: Move the batch job/); assert.ok(!/made up/.test(n.text), "uncited line dropped");
+  assert.match(n.facts, /Fix: /, "the model gets the fix of each finding");
+  await runInsights();
+  assert.equal(calls, 1, "unchanged findings: no new call");
   run("UPDATE ai_notes SET facts_hash='x'");
   run("INSERT INTO settings(key, json) VALUES ('ai_insights', '{\"monthlyTokens\": 10}') ON CONFLICT(key) DO UPDATE SET json=excluded.json");
-  await runInsights({ serverId: 1 });
-  assert.equal(calls, first, "over the monthly limit: no calls");
+  await runInsights();
+  assert.equal(calls, 1, "over the monthly limit: no calls");
 });

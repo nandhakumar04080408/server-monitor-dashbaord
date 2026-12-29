@@ -26,7 +26,7 @@ SEARCH=""; for d in /var/log /var/lib /var/www /var/backups /home /opt /srv /tmp
 
 if want info; then
   echo "@@INFO"
-  printf 'cores\t%s\nload1\t%s\n' "$cores" "$l1"
+  printf 'cores\t%s\nload1\t%s\nscan_v\t2\n' "$cores" "$l1"
   awk '/^MemTotal:/{print "mem_kb\t"$2} /^MemAvailable:/{print "mem_avail_kb\t"$2} /^SwapTotal:/{print "swap_kb\t"$2} /^SwapFree:/{print "swap_free_kb\t"$2}' /proc/meminfo
   printf 'uptime_s\t%s\n' "$(cut -d. -f1 /proc/uptime)"
   printf 'os\t%s\n' "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$(uname -s)}")"
@@ -73,7 +73,7 @@ fi
 if heavy auth; then  # failed SSH logins in the last 24 hours, and the addresses trying most
   echo "@@AUTH"
   {
-    if command -v journalctl >/dev/null 2>&1; then T 60 journalctl -q --no-pager --since "-24h" _COMM=sshd 2>/dev/null
+    if command -v journalctl >/dev/null 2>&1; then T 60 journalctl -q --no-pager --since "-24h" _COMM=sshd _COMM=sshd-session 2>/dev/null
     elif [ -r /var/log/auth.log ]; then T 60 tail -n 200000 /var/log/auth.log
     elif [ -r /var/log/secure ]; then T 60 tail -n 200000 /var/log/secure; fi
   } | grep -E 'Failed password|Invalid user|authentication failure' | grep -oE 'from [0-9a-fA-F.:]+' | awk '{print $2}' \
@@ -83,7 +83,8 @@ fi
 if heavy upd; then   # from the package cache only: nothing is downloaded
   echo "@@UPD"
   if command -v apt-get >/dev/null 2>&1; then
-    T 60 apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | awk '/^Inst /{n++; if (/-security/) s++} END{print "apt\t" n+0 "\t" s+0}'
+    # (apt list: about a tenth of the CPU time of a simulated upgrade)
+    T 60 apt list --upgradable 2>/dev/null | awk '/upgradable from/{n++; if (/-security/) s++} END{print "apt\t" n+0 "\t" s+0}'
   elif command -v dnf >/dev/null 2>&1; then
     printf 'dnf\t%s\t%s\n' "$(T 60 dnf -q -C check-update 2>/dev/null | grep -c '^[a-zA-Z0-9]')" "$(T 60 dnf -q -C updateinfo list --security 2>/dev/null | wc -l)"
   elif command -v yum >/dev/null 2>&1; then
@@ -139,16 +140,57 @@ if want df; then      # mount, type, size KB, used KB, inode use %
   done | head -20
 fi
 
-if heavy du; then     # size (KB) of the folders that usually grow, one level deep
+if heavy du; then     # size (KB) of the folders that usually grow, two levels deep, from 10 MB
   echo "@@DU"
   # shellcheck disable=SC2086
-  [ -n "$SEARCH" ] && T 120 du -x -k -d 1 $SEARCH 2>/dev/null | sort -rn | head -30 | awk '{print $1"\t"$2}'
+  DUO=$([ -n "$SEARCH" ] && { T 120 du -x -k -d 2 $SEARCH 2>/dev/null; [ $? -eq 124 ] && printf '99999999999\tCUT\n'; } | awk -F'\t' '$1 >= 10240' | sort -rn | head -151)
+  CUT=false; [[ "$DUO" == *CUT* ]] && CUT=true && DUO=$(printf '%s\n' "$DUO" | grep -v 'CUT$')
+  printf '%s\n' "$DUO" | awk 'NF'
+  # stopped by its time limit: the list is not complete
+  $CUT && printf '@@CUT\ndu\n'
 fi
 
-if heavy big; then    # files over 200 MB: size KB, modified (unix s), path
+# folders and files that running programs, web sites, services and scheduled jobs refer to (read here, never printed)
+refs() {
+  { ls -l /proc/[0-9]*/cwd /proc/[0-9]*/exe 2>/dev/null | sed -n 's/.* -> //p'
+    cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0=' '\n\n' | grep -a '^/'
+    grep -rhoE '/[A-Za-z0-9._/-]+' /etc/apache2/sites-enabled/ /etc/nginx/sites-enabled/ /etc/httpd/conf.d /etc/nginx/conf.d /etc/systemd/system \
+      /etc/crontab /etc/cron.d /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron /etc/fstab /etc/exports /etc/samba/smb.conf 2>/dev/null
+    find /etc/apache2/sites-enabled /etc/nginx/sites-enabled -type l -exec cat {} + 2>/dev/null | grep -oE '/[A-Za-z0-9._/-]+'; } \
+    | sed 's:/*$::' | awk '{print} /\/[^\/]+\.[A-Za-z0-9]+$/ {sub(/\/[^\/]+$/, ""); print}' | sort -u \
+    | grep -avE '^$|^/(home|opt|srv|root|tmp|usr|var|etc|bin|lib|proc|sys|dev|var/www|var/log|var/lib|usr/bin|usr/lib|usr/local|usr/local/bin)$|^/home/[^/]+$'
+}
+if want big || want idle; then REFS=$(refs); fi
+
+if heavy big; then    # files over 100 MB, largest first: size KB, modified and last read (unix s), use (1 = open now, 2 = in a folder a running program or site uses, 0 = neither), path
   echo "@@BIG"
   # shellcheck disable=SC2086
-  [ -n "$SEARCH" ] && T 90 find $SEARCH -xdev -type f -size +200M -printf '%k\t%T@\t%p\n' 2>/dev/null | sort -rn | head -20 | awk -F'\t' '{split($2,a,"."); print $1"\t"a[1]"\t"$3}'
+  [ -n "$SEARCH" ] && { T 90 find $SEARCH -xdev -type f -size +100M -printf '%k\t%T@\t%A@\t%p\n' 2>/dev/null; [ $? -eq 124 ] && printf '99999999999\tCUT\n'; } | sort -rn | head -101 \
+    | awk -F'\t' '
+        FILENAME == ARGV[1] {open[$0] = 1; next}
+        FILENAME == ARGV[2] {ref[$0] = 1; next}
+        $2 == "CUT" {cut = 1; next}
+        {split($2, a, "."); split($3, b, "."); use = 0
+         if ($4 in open) use = 1; else {d = $4; while (sub(/\/[^\/]+$/, "", d) && d != "") if (d in ref) {use = 2; break}}
+         print $1 "\t" a[1] "\t" b[1] "\t" use "\t" $4}
+        END {if (cut) print "@@CUT\nbig"}' <(T 20 find /proc/[0-9]*/fd -lname '/*' -printf '%l\n' 2>/dev/null | sort -u) <(printf '%s\n' "$REFS") -
+fi
+
+if heavy open; then   # deleted files a program still holds open (their space is not freed), over 100 MB: size KB, program, path
+  echo "@@OPEN"
+  T 20 find /proc/[0-9]*/fd -lname '/* (deleted)' ! -lname '/dev/*' ! -lname '/memfd:*' ! -lname '/SYSV*' -printf '%p\t%l\n' 2>/dev/null | head -300 | while IFS=$'\t' read -r fd to; do
+    s=$(stat -L -c '%b %d:%i' "$fd" 2>/dev/null) || continue
+    [ "${s%% *}" -ge 204800 ] || continue
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    printf '%s\t%s\t%s\t%s\n' "${s#* }" "$((${s%% *} / 2))" "$(cat "/proc/$pid/comm" 2>/dev/null)" "${to% (deleted)}"
+  done | sort -u -t$'\t' -k1,1 | cut -f2- | sort -rn | head -20
+fi
+
+if heavy cache; then  # caches and system journals that can be emptied safely, from 50 MB: size KB, kind, path
+  echo "@@CACHE"
+  cz() { [ -d "$2" ] || return; s=$(T 10 du -xsk "$2" 2>/dev/null | cut -f1); [ "${s:-0}" -ge 51200 ] && printf '%s\t%s\t%s\n' "$s" "$1" "$2"; }
+  cz journal /var/log/journal; cz apt /var/cache/apt/archives; cz dnf /var/cache/dnf; cz yum /var/cache/yum; cz snap /var/lib/snapd/cache
+  for h in /root /home/*; do cz npm "$h/.npm/_cacache"; cz pip "$h/.cache/pip"; cz yarn "$h/.cache/yarn"; cz playwright "$h/.cache/ms-playwright"; done
 fi
 
 if heavy oldlogs; then  # rotated / compressed logs under /var/log: count and total KB
@@ -171,5 +213,22 @@ if heavy rotate; then   # log files over 100 MB: size KB, modified (unix s), rot
       if [ "$by" = none ] && [[ "$f" == */.pm2/logs/* ]] && [ -d "${f%/logs/*}/modules/pm2-logrotate" ]; then by=pm2-logrotate; fi
       printf '%s\t%s\t%s\t%s\n' "$kb" "${mt%.*}" "$by" "$f"
     done
+fi
+# folders over 200 MB of apps, sites and users where no file was changed or read for 90 days, and that no running
+# program, web site, service or scheduled job refers to: size KB, newest change (unix s), path
+if [ -n "${DUO:-}" ] && want idle; then   # last, for at most a minute: it is the least urgent
+  echo "@@IDLE"
+  n=0; t0=$SECONDS
+  while IFS=$'\t' read -r kb d; do
+    [ "${kb:-0}" -ge 204800 ] || continue
+    [[ "$d" =~ ^/(home/[^/]+|opt|srv|var/www)/[^/]+$ ]] || continue
+    [ $n -lt 40 ] && [ $((SECONDS - t0)) -lt 60 ] || break; n=$((n + 1))
+    # in use: something refers to it or to a file in it, or runs from a folder above it
+    printf '%s\n' "$REFS" | awk -v d="$d" '$0 != "" && ($0 == d || index($0, d "/") == 1 || index(d, $0 "/") == 1) {f=1; exit} END{exit !f}' && continue
+    hit=$(T 15 find "$d" -xdev -type f \( -mtime -90 -o -atime -90 \) -print -quit 2>/dev/null) || continue
+    [ -z "$hit" ] || continue
+    newest=$(T 15 find "$d" -xdev -type f -printf '%T@\n' 2>/dev/null | sort -rn | head -1)
+    [ -n "$newest" ] && printf '%s\t%s\t%s\n' "$kb" "${newest%.*}" "$d"
+  done <<< "$DUO"
 fi
 echo "@@END"

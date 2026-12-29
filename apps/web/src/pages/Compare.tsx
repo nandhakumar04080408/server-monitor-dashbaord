@@ -27,7 +27,7 @@ export default function ComparePage() {
   const { data: procs = [] } = useQuery<Proc[]>({ queryKey: ["processes", procSrv, "map"], queryFn: () => api(`/api/servers/${procSrv}/processes`), enabled: !!procSrv });
   const [procId, setProcId] = useState<number | null>(null);
   const pid = procId ?? svc?.process_id ?? null;
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(true);
   const [endpoint, setEndpoint] = useState("");
   const [failOnly, setFailOnly] = useState(false);
   const [search, setSearch] = useState("");
@@ -69,7 +69,7 @@ export default function ComparePage() {
             <input className="input w-56 py-1.5" placeholder="Endpoint (e.g. /routing/route)" value={endpoint} onChange={(e) => setEndpoint(e.target.value)} />
             <label className="inline-flex items-center gap-1.5 text-xs text-muted">Failures only <Toggle checked={failOnly} onChange={setFailOnly} /></label>
             <IntervalInput value={sec} onChange={setSec} />
-            <button className="btn" onClick={() => setPaused(!paused)}>{paused ? <><Play size={14} />Resume</> : <><Pause size={14} />Pause</>}</button>
+            <button className="btn" onClick={() => setPaused(!paused)}>{paused ? <><Play size={14} />Play</> : <><Pause size={14} />Pause</>}</button>
           </div>
         </div>
       </div>

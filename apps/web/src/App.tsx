@@ -2,13 +2,14 @@ import { useEffect, useState, lazy, Suspense, Fragment } from "react";
 import { Routes, Route, NavLink, Navigate, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient, useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
-import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Cloud, Sun, Moon, Menu, Wifi, WifiOff, Sparkles } from "lucide-react";
+import { LayoutDashboard, Server, Activity, BellRing, SlidersHorizontal, Smartphone, Settings, LogOut, Cloud, Sun, Moon, Menu, Wifi, WifiOff, Sparkles, ShieldAlert, ShieldCheck } from "lucide-react";
 import { tokenStore, currentUser, api } from "./lib/api";
 import { confirmDialog } from "./lib/confirm";
 import { connectLive, disconnectLive, useConnectionStatus, onAlertToast } from "./lib/live";
 import type { Alert, Product } from "./lib/types";
 import { useActiveAlerts, AlertDetail, alertTarget } from "./components/alerts";
 import { AiChatPane } from "./components/AiChatPane";
+import { onAsk } from "./lib/ask";
 import { Severity, STATUS_META, ConfirmHost } from "./components/ui";
 import Login from "./pages/Login";
 import Overview, { useOmnSummary, omnStatus, SERVICE_ICONS } from "./pages/Overview";
@@ -20,6 +21,9 @@ const ProcessDetail = lazy(() => import("./pages/ProcessDetail"));
 const ServicesPage = lazy(() => import("./pages/Services"));
 const ServiceDetail = lazy(() => import("./pages/ServiceDetail"));
 const ComparePage = lazy(() => import("./pages/Compare"));
+const RateLimitsPage = lazy(() => import("./pages/RateLimits"));
+const AttacksPage = lazy(() => import("./pages/Attacks"));
+const SecurityPage = lazy(() => import("./pages/Security"));
 const AlertsPage = lazy(() => import("./pages/AlertsPage"));
 const RulesPage = lazy(() => import("./pages/Rules"));
 const NotificationsPage = lazy(() => import("./pages/Notifications"));
@@ -31,6 +35,8 @@ const NAV = [
   { to: "/", label: "Overview", Icon: LayoutDashboard, end: true },
   { to: "/servers", label: "Servers & groups", Icon: Server },
   { to: "/api-viz", label: "API Visualization", Icon: Activity },
+  { to: "/security", label: "Security", Icon: ShieldCheck },
+  { to: "/attacks", label: "Web attacks", Icon: ShieldAlert },
   { to: "/cloud-cost", label: "Cloud cost", Icon: Cloud },
   { to: "/ai-insights", label: "AI insights", Icon: Sparkles },
   { to: "/alerts", label: "Alert history", Icon: BellRing },
@@ -56,6 +62,7 @@ function Shell() {
   // the AI chat on the right: open by default on wide screens, then as the user left it
   const [pane, setPaneState] = useState(() => { const v = localStorage.getItem("sm_chat_open"); return v == null ? window.innerWidth > 1280 : v === "1"; });
   const setPane = (v: boolean) => { setPaneState(v); localStorage.setItem("sm_chat_open", v ? "1" : "0"); };
+  useEffect(() => onAsk((path) => { if (path) navigate(path); setPane(true); }), []); // eslint-disable-line
   const [nav, setNav] = useState(false);
   const [dark, setDark] = useState(document.documentElement.classList.contains("dark"));
   const connectionStatus = useConnectionStatus();
@@ -160,6 +167,9 @@ function Shell() {
                 <Route path="/servers/:id" element={<ServerDetail />} />
                 <Route path="/servers/:id/processes/:processId" element={<ProcessDetail />} />
                 <Route path="/api-viz" element={<ServicesPage />} />
+                <Route path="/api-viz/rate-limits" element={<RateLimitsPage />} />
+                <Route path="/security" element={<SecurityPage />} />
+                <Route path="/attacks" element={<AttacksPage />} />
                 <Route path="/api-viz/:id" element={<ServiceDetail />} />
                 <Route path="/api-viz/:id/compare" element={<ComparePage />} />
                 <Route path="/services" element={<Navigate to="/api-viz" replace />} />

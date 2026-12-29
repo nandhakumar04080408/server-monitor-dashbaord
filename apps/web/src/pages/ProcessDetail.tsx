@@ -22,7 +22,7 @@ const RANGES = [
 
 export default function ProcessDetail() {
   const { id, processId } = useParams();
-  const [sp] = useSearchParams();
+  const [sp, setSp] = useSearchParams();
   const serverId = Number(id);
   const procId = Number(processId);
   const alertId = Number(sp.get("alertId") || 0);
@@ -33,11 +33,15 @@ export default function ProcessDetail() {
     enabled: alertId > 0,
   });
   const initRange = (["1h", "6h", "24h", "3d", "7d"].includes(sp.get("range") ?? "") ? sp.get("range") : "6h") as Range;
-  const [range, setRange] = useState<Range>(initRange);
-  const [paused, setPaused] = useState(false);
+  const [range, setRangeState] = useState<Range>(initRange);
+  // the range is kept in the address too: back / reload keep what was chosen
+  const setRange = (r: Range) => { setRangeState(r); const n = new URLSearchParams(sp); n.set("range", r); setSp(n, { replace: true }); };
+  const [paused, setPaused] = useState(true);
   const [logTab, setLogTab] = useState<"live" | "search">("live");
   const [filter, setFilter] = useState("");
-  const [picked, setPicked] = useState<{ from: number; to: number; label: string; status?: string } | null>(null);
+  /** `range`: the list is the whole chosen period (the failed card, or the link from the server page) and follows it when
+   *  the period changes; without it, a point or stretch picked on a graph, which stays as picked. */
+  const [picked, setPicked] = useState<{ from: number; to: number; label: string; status?: string; range?: Range } | null>(null);
   const logBoxRef = useRef<HTMLPreElement | null>(null);
   const scrollStateRef = useRef<{ atBottom: boolean; scrollTop: number }>({ atBottom: true, scrollTop: 0 });
 
@@ -50,11 +54,14 @@ export default function ProcessDetail() {
   });
   const procFail = useMemo(() => (failedSum?.by_process ?? []).find((r: any) => r.process_id === procId), [failedSum, procId]);
 
+  // the failed requests of the whole period: opened from the link, and moved along when another period is chosen
+  // (only when the period changes, not on each refresh: the list would start again from its first page)
+  const sumRange: Range | null = failedSum?.range ?? null;
   useEffect(() => {
-    if (sp.get("filter") === "failed" && failedSum?.from && failedSum?.to && !picked) {
-      setPicked({ from: failedSum.from, to: failedSum.to, label: `Failed API requests (${range})`, status: "failed" });
-    }
-  }, [sp, failedSum?.from, failedSum?.to]); // eslint-disable-line
+    if (!failedSum?.from || !failedSum?.to || sumRange !== range) return;
+    if ((sp.get("filter") === "failed" && !picked) || (picked?.range && picked.range !== range))
+      setPicked({ from: failedSum.from, to: failedSum.to, label: `Failed API requests (${range})`, status: picked?.status ?? "failed", range });
+  }, [range, sumRange, failedSum?.from]); // eslint-disable-line
 
   const pickPoint = (t: number, binMs: number, label: string, status = "all") => {
     const half = Math.max(30000, binMs || 60000);
@@ -73,7 +80,7 @@ export default function ProcessDetail() {
   const { data: procs = [], isLoading: loadingProc } = useQuery<Proc[]>({
     queryKey: ["processes", serverId],
     queryFn: () => api(`/api/servers/${serverId}/processes`),
-    refetchInterval: 10000,
+    refetchInterval: 15_000,
     enabled: serverId > 0,
   });
   const proc = procs.find((p) => p.id === procId);
@@ -192,7 +199,7 @@ export default function ProcessDetail() {
           onClick={() => {
             const from = failedSum?.from ?? metrics?.from ?? Date.now() - 6 * 3600_000;
             const to = failedSum?.to ?? metrics?.to ?? Date.now();
-            setPicked({ from, to, label: `Failed API requests (${range})`, status: "failed" });
+            setPicked({ from, to, label: `Failed API requests (${range})`, status: "failed", range });
           }}
           className={`card p-3.5 text-left transition-colors hover:border-accent/60 cursor-pointer ${(procFail?.failed ?? 0) > 0 ? "border-crit/40" : ""}`}
         >
@@ -268,7 +275,7 @@ export default function ProcessDetail() {
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-semibold">{picked.label}</span>
             <span className="text-xs text-muted">
-              {dateTime(picked.from)} → {dateTime(picked.to)} · click any row for full request &amp; response
+              {dateTime(picked.from)} → {dateTime(picked.to)}
             </span>
             <button className="ml-auto btn text-xs px-2 py-1 inline-flex items-center gap-1" onClick={() => setPicked(null)}>
               <X size={12} /> Close
@@ -319,7 +326,7 @@ export default function ProcessDetail() {
                   />
                 </div>
                 <button className="btn text-xs py-1 px-2.5 inline-flex items-center gap-1" onClick={() => setPaused((p) => !p)}>
-                  {paused ? <><Play size={12} /> Resume</> : <><Pause size={12} /> Pause</>}
+                  {paused ? <><Play size={12} /> Play</> : <><Pause size={12} /> Pause</>}
                 </button>
                 <button className="btn text-xs py-1 px-2.5 inline-flex items-center gap-1" disabled={!visibleLines.length} onClick={downloadLogs}>
                   <Download size={12} /> Download
@@ -340,7 +347,7 @@ export default function ProcessDetail() {
               }}
               className="h-[460px] overflow-auto rounded-lg bg-panel2/70 border border-line p-3 text-xs font-mono leading-relaxed whitespace-pre-wrap break-all"
             >
-              {visibleLines.length ? visibleLines.map((l) => l.text).join("\n") : "Waiting for log lines…"}
+              {visibleLines.length ? visibleLines.map((l) => l.text).join("\n") : paused ? "Paused. Press Play to watch live." : "Waiting for log lines…"}
             </pre>
           </>
         ) : (

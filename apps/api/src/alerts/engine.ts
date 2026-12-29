@@ -192,7 +192,7 @@ export async function processEvent(
   // the exact command and folder it last ran with (recorded while it was running)
   let launch: { cmd?: string; cwd?: string; user?: string } | null = null;
   try { const l = one<{ lj: string | null }>("SELECT launch AS lj FROM processes WHERE id=$1", [p.id])?.lj; launch = l ? JSON.parse(l) : null; } catch { launch = null; }
-  const launchText = launch?.cmd ? ` It was last started with \`${launch.cmd}\`${launch.cwd ? ` in ${launch.cwd}` : ""}${launch.user ? ` as ${launch.user}` : ""}.` : "";
+  const launchText = launch?.cmd ? ` It was last started with \`${launch.cmd}\`${launch.cwd ? ` in ${launch.cwd}` : ""}${launch.user ? ` as ${launch.user}` : ""}.` : launch?.cwd ? ` It ran in ${launch.cwd}.` : "";
   const snap = launch ? { ...(snap0 as object), launch } : snap0;
   for (const rule of rs) {
     const what = KIND_LABEL[p.kind] ?? p.kind;

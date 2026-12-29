@@ -105,3 +105,57 @@ test("hist_add / hist_p95 SQL functions", () => {
   assert.deepEqual(h.slice(0, 3), [1, 3, 3]);
   assert.ok(one<any>("SELECT hist_p95('[0,0,0,10]', 9) AS p")!.p <= 10);
 });
+
+test("a 401 whose client got a good answer from the same endpoint within 10 s is a success, never listed", async () => {
+  const { authFailures } = await import("../src/omn/analytics.js");
+  const R = 9;
+  run("INSERT INTO omn_services(id, name, log_path, path_regex) VALUES ($1, 'orders', '/var/log/y.log', '^/orders')", [R]);
+  const list = [{ svc: { ...svc, id: R, path_regex: "^/orders" }, match: (p: string) => p.startsWith("/orders") }];
+  const at = (Math.floor(Date.now() / 60000) * 60 - 240) * 1000;
+  const send = (sec: number, ip: string, status: number, url = "/orders/list", method = "GET", ua = "app") =>
+    T.onLine(list, LOG, `${ip} - - [${stamp(at + sec * 1000)}] "${method} ${url} HTTP/1.1" ${status} 100 "-" "${ua}" 1000`);
+  send(1, "192.0.2.1", 401); send(1, "192.0.2.1", 401, "/orders/7"); send(2, "192.0.2.1", 200); send(2, "192.0.2.1", 200, "/orders/8");   // token renewed, both called again
+  send(3, "192.0.2.2", 401); send(4, "192.0.2.2", 200, "/orders/list", "OPTIONS");        // only the browser's preflight
+  send(3, "192.0.2.3", 401); send(5, "192.0.2.3", 401); send(20, "192.0.2.3", 200);        // refused twice; fine only 15 s later
+  send(10, "192.0.2.8", 401); send(18, "192.0.2.8", 200);                                   // token renewed 8 s later
+  send(6, "192.0.2.4", 401, "/orders/list", "GET", "a"); send(7, "192.0.2.4", 200, "/orders/list", "GET", "b");   // another user behind the same address
+  send(8, "192.0.2.7", 401, "/orders/api?op=save&t=1"); send(9, "192.0.2.7", 200, "/orders/api?op=list&t=2");     // another operation
+  send(50, "192.0.2.5", 401, "/orders/pay", "POST"); send(51, "192.0.2.6", 401, "/orders/pay", "POST");
+  await T.flush();   // the waiting 401s of a closed minute are counted with it
+  const m = at / 1000, s = one<any>("SELECT total, ok, err_4xx FROM api_stats WHERE service_id=$1 AND bucket=$2", [R, m]);
+  assert.deepEqual({ ...s }, { total: 17, ok: 10, err_4xx: 7 });
+  assert.equal(one<any>("SELECT n FROM api_status_counts WHERE service_id=$1 AND status=401", [R]).n, 7);
+  assert.equal(one<any>("SELECT count(*) AS n FROM api_requests WHERE service_id=$1 AND status=401 AND retried", [R]).n, 0, "a retried 401 is not listed");
+  assert.equal(one<any>("SELECT count(*) AS n FROM api_requests WHERE service_id=$1 AND status=401", [R]).n, 7, "every failed 401 is"); 
+  assert.equal(one<any>("SELECT sum(err_4xx) AS n FROM client_stats WHERE service_id=$1", [R]).n, 7);
+  assert.equal(T.incomplete(R), null, "the start-up check accepts it");
+  const who = authFailures([R], m, m + 60).rows;
+  const of = (e: string) => who.find((x) => x.endpoint === e)!;
+  assert.equal(of("/orders/list").who, "some"); assert.equal(of("/orders/list").clients, 3); assert.equal(of("/orders/list").callers, 5);
+  assert.equal(of("/orders/pay").who, "all");
+  assert.deepEqual(of("/orders/list").ips.map((x) => x.ip).sort(), ["192.0.2.2", "192.0.2.3", "192.0.2.4"]);
+  const byIp = authFailures([R], m, m + 60).ips;
+  assert.deepEqual(byIp[0], { ip: "192.0.2.3", n: 2, endpoints: 1, last: (m + 5) * 1000 }, "most 401s first");
+  assert.ok(!byIp.some((x) => x.ip === "192.0.2.1" || x.ip === "192.0.2.8"), "retried ones are not among them");
+  assert.equal(T.retries.queue.length, 0); assert.equal(T.retries.byKey.size, 0);
+});
+
+test("a 401 of the running minute waits for its retry before it is counted", async () => {
+  const list = [{ svc: { ...svc, id: 9, path_regex: "^/orders" }, match: (p: string) => p.startsWith("/orders") }];
+  const before = one<any>("SELECT coalesce(sum(err_4xx),0) AS n FROM api_stats WHERE service_id=9").n;
+  T.onLine(list, LOG, `192.0.2.9 - - [${stamp(Date.now())}] "GET /orders/list HTTP/1.1" 401 100 "-" "app" 1000`);
+  await T.flush();
+  assert.equal(T.retries.queue.length, 1);
+  T.onLine(list, LOG, `192.0.2.9 - - [${stamp(Date.now() + 1000)}] "GET /orders/list HTTP/1.1" 200 100 "-" "app" 1000`);
+  await T.flush();
+  assert.equal(one<any>("SELECT coalesce(sum(err_4xx),0) AS n FROM api_stats WHERE service_id=9").n, before);
+});
+
+test("a long URL is kept whole, its secrets masked", async () => {
+  const url = `/search/api?op=trace&data={%22otp%22:%2212%22,"name":"n","password":"p w"}${"x".repeat(3000)}end&token=abc`.replace(" ", "+");
+  const a = parseAccessLine(`10.0.0.9 - - [${stamp(past * 1000)}] "GET ${url} HTTP/1.1" 500 1 "-" "t" 1`)!;
+  T.count({ buckets: T.buckets, reqs: T.reqs, clients: T.clients }, svc, a, LOG);
+  await T.flush();
+  assert.ok(one<any>("SELECT path FROM api_requests WHERE service_id=$1 ORDER BY length(path) DESC LIMIT 1", [SID]).path.endsWith("xend&token=***"));
+  assert.ok(one<any>("SELECT path FROM api_requests WHERE service_id=$1 ORDER BY length(path) DESC LIMIT 1", [SID]).path.includes('data={%22otp%22:%22***%22,"name":"n","password":"***"}xxx'));
+});
