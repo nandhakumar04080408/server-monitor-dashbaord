@@ -105,10 +105,6 @@ export function checksOf(scan: ScanData | null, rootApps: string[]): Check[] {
         "In a quiet hour: stop the root copy (sudo pm2 delete <name> / the root tmux session), check the site, then sudo pm2 save."], verify: "The server page shows the app under the user's PM2." } });
 
   // ---- system ----
-  if (read && h.autoupd) add({ key: "harden-autoupd", label: "Security updates install by themselves", state: h.autoupd === "yes" ? "ok" : "fix", value: h.autoupd === "yes" ? "on" : "off", severity: "info",
-    title: "Security updates are not installed automatically", action: "unattended-upgrades installs security fixes every day; other updates stay manual.",
-    detail: { steps: ["sudo apt install unattended-upgrades, then sudo dpkg-reconfigure -plow unattended-upgrades (answer Yes). RHEL: sudo dnf install dnf-automatic, then sudo systemctl enable --now dnf-automatic-install.timer."],
-      verify: "The next scan shows automatic updates on." } });
   if (read && h.backup_jobs != null) add({ key: "harden-backups", label: "Backups scheduled", state: Number(h.backup_jobs) > 0 ? "ok" : "fix", value: Number(h.backup_jobs) > 0 ? `${h.backup_jobs} scheduled job(s) mention a backup` : "no backup job found on this server", severity: "info",
     title: "No backup job found on this server", action: "Back up the databases and configs every day to another place, and test a restore once (skip this if backups run elsewhere).",
     detail: { steps: ["A daily cron job: the database dump (mysqldump / pg_dump / mongodump) and /etc, /var/www and the apps' .env files, to storage that is not this server.", "Restore one backup on a test machine once."],

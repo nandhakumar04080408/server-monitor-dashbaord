@@ -134,11 +134,6 @@ if want harden; then  # the hardening checklist: settings only (key, value), nev
   # default policy of the firewall for traffic coming in (needs root)
   if command -v ufw >/dev/null 2>&1; then d=$(T 10 ufw status verbose 2>/dev/null | sed -n 's/^Default: \([a-z]*\) (incoming).*/\1/p'); [ -n "$d" ] && printf 'fw_default\tufw %s\n' "$d"; fi
   command -v iptables >/dev/null 2>&1 && { d=$(T 10 iptables -S INPUT 2>/dev/null | awk '$1=="-P"{print $3}'); [ -n "$d" ] && printf 'fw_default\tiptables %s\n' "$d"; }
-  # automatic security updates
-  if [ -r /etc/apt/apt.conf.d/20auto-upgrades ]; then grep -qE 'Unattended-Upgrade[^0-9]*"1"' /etc/apt/apt.conf.d/20auto-upgrades && printf 'autoupd\tyes\n' || printf 'autoupd\tno\n'
-  elif command -v apt-get >/dev/null 2>&1; then printf 'autoupd\tno\n'
-  elif command -v systemctl >/dev/null 2>&1 && systemctl is-enabled dnf-automatic.timer >/dev/null 2>&1; then printf 'autoupd\tyes\n'
-  elif command -v dnf >/dev/null 2>&1; then printf 'autoupd\tno\n'; fi
   # scheduled backups on this server (database dumps, rsync, borg, restic, ...): how many jobs mention one
   printf 'backup_jobs\t%s\n' "$(cat /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/* 2>/dev/null | grep -vE '^[[:space:]]*#' \
     | grep -ciE 'mysqldump|pg_dump|pg_basebackup|mongodump|rsync|borg|restic|duplicity|rclone|tar .*(backup|bak)|backup')"

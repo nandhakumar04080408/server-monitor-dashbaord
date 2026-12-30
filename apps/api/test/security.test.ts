@@ -98,7 +98,7 @@ test("switched on: blocked on the attacked port only, for an hour; the alert say
   assert.equal(cmds.length, 1, "not blocked twice");
   const b = B.activeBlock(1, "203.0.113.5")!;
   await B.unblock(b.id, "sam");
-  assert.match(cmds[1], /delete element inet omn_guard b4/);
+  assert.match(cmds[1], /delete element inet attack_guard b4/);
   assert.ok(!B.activeBlock(1, "203.0.113.5"));
   assert.equal(B.blockSeconds(1, "203.0.113.5"), 86400, "the next one lasts a day");
 });

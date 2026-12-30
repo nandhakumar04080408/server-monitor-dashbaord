@@ -1,8 +1,8 @@
 // Blocking an address on a server: only the ports it attacks, only for a limited time, in a table of the dashboard's own.
-//   - nftables: table "inet omn_guard" with address + port sets whose entries expire in the kernel. The server's own
+//   - nftables: table "inet attack_guard" with address + port sets whose entries expire in the kernel. The server's own
 //     firewall rules (ufw, firewalld, iptables, Docker) are not read, changed or reloaded; no program is restarted.
-//   - without nft: an iptables chain OMN_GUARD whose rules carry their own end time (-m time --datestop).
-// A reboot clears both. Nothing is installed.
+//   - without nft: an iptables chain ATTACK_GUARD whose rules carry their own end time (-m time --datestop).
+// A reboot clears both. Nothing is installed. (Blocks made before the rename sit in omn_guard / OMN_GUARD: unblock lifts those too.)
 import { q, one, run, nowS } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import { inList, isIp, protectedIp, normalRequests, threat, setState, type ThreatKind } from "./store.js";
@@ -23,25 +23,25 @@ export function blockCommand(ip: string, ports: number[], seconds: number, now =
   if (!P.length) throw new Error("no port to block");
   const s = Math.max(60, Math.min(30 * 86400, Math.round(seconds)));
   const stop = new Date((now + s) * 1000).toISOString().slice(0, 19);
-  const table = ["table inet omn_guard {", "  set b4 { type ipv4_addr . inet_service; flags timeout; }", "  set b6 { type ipv6_addr . inet_service; flags timeout; }",
+  const table = ["table inet attack_guard {", "  set b4 { type ipv4_addr . inet_service; flags timeout; }", "  set b6 { type ipv6_addr . inet_service; flags timeout; }",
     "  chain pre { type filter hook prerouting priority -300; policy accept; ip saddr . tcp dport @b4 drop; ip6 saddr . tcp dport @b6 drop; }", "}"].join("\\n");
-  const nft = P.map((p) => `nft delete element inet omn_guard ${set} '{ ${ip} . ${p} }' 2>/dev/null; nft add element inet omn_guard ${set} '{ ${ip} . ${p} timeout ${s}s }' || exit 1`).join("\n  ");
+  const nft = P.map((p) => `nft delete element inet attack_guard ${set} '{ ${ip} . ${p} }' 2>/dev/null; nft add element inet attack_guard ${set} '{ ${ip} . ${p} timeout ${s}s }' || exit 1`).join("\n  ");
   const ipt = v6 ? "ip6tables" : "iptables";
   return [`if command -v nft >/dev/null 2>&1; then`,
-    `  nft list table inet omn_guard >/dev/null 2>&1 || printf '${table}\\n' | nft -f - || exit 1`,
+    `  nft list table inet attack_guard >/dev/null 2>&1 || printf '${table}\\n' | nft -f - || exit 1`,
     `  ${nft}`, `  echo nft`,
     `elif command -v ${ipt} >/dev/null 2>&1; then`,
-    `  ${ipt} -n -L OMN_GUARD >/dev/null 2>&1 || ${ipt} -N OMN_GUARD || exit 1`,
-    `  ${ipt} -C INPUT -j OMN_GUARD 2>/dev/null || ${ipt} -I INPUT 1 -j OMN_GUARD || exit 1`,
-    `  ${ipt} -A OMN_GUARD -s ${ip} -p tcp -m multiport --dports ${P.join(",")} -m time --datestop ${stop} -j DROP || exit 1`, `  echo iptables`,
+    `  ${ipt} -n -L ATTACK_GUARD >/dev/null 2>&1 || ${ipt} -N ATTACK_GUARD || exit 1`,
+    `  ${ipt} -C INPUT -j ATTACK_GUARD 2>/dev/null || ${ipt} -I INPUT 1 -j ATTACK_GUARD || exit 1`,
+    `  ${ipt} -A ATTACK_GUARD -s ${ip} -p tcp -m multiport --dports ${P.join(",")} -m time --datestop ${stop} -j DROP || exit 1`, `  echo iptables`,
     `else echo 'no nft or iptables on this server' >&2; exit 1; fi`].join("\n");
 }
 /** The command that ends the blocks of `ip` on `ports`. */
 export function unblockCommand(ip: string, ports: number[]): string {
   if (!isIp(ip)) throw new Error("not an IP address");
   const v6 = ip.includes(":"), set = v6 ? "b6" : "b4", ipt = v6 ? "ip6tables" : "iptables";
-  return [...portList(ports).map((p) => `nft delete element inet omn_guard ${set} '{ ${ip} . ${p} }' 2>/dev/null`),
-    `${ipt} -S OMN_GUARD 2>/dev/null | grep -F -- '-s ${ip}/' | sed 's/^-A/-D/' | while read -r r; do ${ipt} $r; done`, "true"].join("\n");
+  return [...["attack_guard", "omn_guard"].flatMap((t) => portList(ports).map((p) => `nft delete element inet ${t} ${set} '{ ${ip} . ${p} }' 2>/dev/null`)),
+    ...["ATTACK_GUARD", "OMN_GUARD"].map((c) => `${ipt} -S ${c} 2>/dev/null | grep -F -- '-s ${ip}/' | sed 's/^-A/-D/' | while read -r r; do ${ipt} $r; done`), "true"].join("\n");
 }
 
 /** The address the dashboard itself reaches a server from (as the server sees it): read once an hour per server. */

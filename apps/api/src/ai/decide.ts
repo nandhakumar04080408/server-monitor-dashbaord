@@ -485,8 +485,8 @@ export function standardDetail(key: string, quiet: string, hosting: Hosting = "u
       "sudo sshd -t, then sudo systemctl reload ssh.", keep], verify: "The next scan shows password login off." };
     case "ssh-bruteforce": return { steps: [W.allowOnly(22, "your office / VPN addresses"), keep,
       "Security page → switch on automatic blocking for this server: an address that keeps guessing is blocked on the SSH port only, for an hour, longer when it comes back."], verify: "The next scan's failed logins drop." };
-    case "updates": return { steps: [W.snapshot, `At a quiet hour (${quiet}): sudo apt-get update && sudo apt-get upgrade (security only: sudo unattended-upgrade).`,
-      "If a reboot is required, see the reboot steps; check every process came back.", "To keep up: enable unattended security upgrades."], verify: "The next scan shows no pending security updates." };
+    case "updates": return { steps: [W.snapshot, `At a quiet hour (${quiet}): sudo apt-get update && sudo apt-get upgrade.`,
+      "If a reboot is required, see the reboot steps; check every process came back."], verify: "The next scan shows no pending security updates." };
     case "reboot": return { steps: ["Check everything starts on boot: pm2 save after pm2 startup; systemctl is-enabled for the services.", `Reboot at a quiet hour (${quiet}): sudo reboot.`,
       "Check on the server page that every process came back."], verify: "The next scan no longer finds /var/run/reboot-required." };
     case "cert": return { steps: ["sudo certbot renew --dry-run (or get the new certificate from the provider).", "sudo certbot renew.", "sudo nginx -t && sudo systemctl reload nginx (or apache2ctl configtest && reload)."],

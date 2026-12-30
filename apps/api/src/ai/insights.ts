@@ -344,7 +344,7 @@ export function buildServer(serverId: number, az: AzureCtx, lastScan: ScanData |
     if (scan.upd) {
       const uid = fact("security", `Pending package updates: ${scan.upd.total}, of them security: ${scan.upd.security}${scan.info.reboot_required ? "; a reboot is required" : ""}`);
       if (scan.upd.security > 0) find({ role: "security", key: "updates", severity: scan.upd.security >= 20 ? "critical" : "warning", title: `${scan.upd.security} security update(s) not installed`,
-        evidence: `${scan.upd.total} updates pending (${scan.upd.mgr})`, action: "Install the security updates in a quiet hour (or enable unattended security upgrades).", facts: [uid] });
+        evidence: `${scan.upd.total} updates pending (${scan.upd.mgr})`, action: "Install the security updates by hand in a quiet hour.", facts: [uid] });
       if (scan.info.reboot_required) find({ role: "security", key: "reboot", severity: "info", title: "Reboot required", evidence: "/var/run/reboot-required exists",
         action: "Reboot in a quiet hour so the installed kernel / library fixes take effect.", facts: [uid] });
     }

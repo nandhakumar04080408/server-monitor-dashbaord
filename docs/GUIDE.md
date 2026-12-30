@@ -231,7 +231,7 @@ attacks. The model's word alone never blocks anyone.
   a **Block** button.
 - **What a block is:** that address, only on the ports it attacks, for 1 hour; 1 day the second time and 7 days after
   that (within 30 days). It ends by itself on the server, even when the dashboard is down, and a reboot clears it. It
-  sits in a table of its own (nftables `omn_guard`, or the iptables chain `OMN_GUARD`): your own firewall rules are not
+  sits in a table of its own (nftables `attack_guard`, or the iptables chain `ATTACK_GUARD`): your own firewall rules are not
   touched and no program is restarted. It needs sudo and nftables or iptables on the server.
 - **Never blocked:** private addresses, Cloudflare, the monitored servers, the address the dashboard connects from,
   addresses someone logged in from over SSH or to this dashboard in the last 30 days, and your **Never block** list
@@ -340,7 +340,6 @@ Two tabs:
   | No folder listings | no Options Indexes |
   | No secret files in the folders a site serves | no .env, keys, .sql dumps, .git config in the DocumentRoots |
   | Apps do not run as root | no running PM2 app or tmux pane of root |
-  | Security updates install by themselves | unattended-upgrades (dnf-automatic) is on |
   | Backups scheduled | a scheduled job runs a dump / rsync / borg / restic … (skip it if backups run elsewhere) |
 
   Each one not in place is a finding with its exact steps (**How** in the checklist). The web checks show "not
