@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Play, Loader2, Settings2, ChevronDown, ChevronRight, Check, EyeOff, RotateCcw, ShieldCheck, Gauge, HardDrive, Wallet, Cloud } from "lucide-react";
+import { Play, Loader2, Settings2, ChevronDown, ChevronRight, Check, EyeOff, RotateCcw, ShieldCheck, Gauge, HardDrive, Wallet, Cloud, CheckCircle2, XCircle, HelpCircle, MinusCircle } from "lucide-react";
 import { api } from "../lib/api";
 import { ago } from "../lib/format";
 import { Modal, Spinner, Empty, Field, Toggle, Segmented } from "../components/ui";
@@ -164,6 +164,7 @@ function ServerRow({ s, open, onToggle, admin, running, currency, onSettings }: 
           {list.length ? <div className="rounded-lg border border-line divide-y divide-line">{list.map((f) => <FindingRow key={f.id} f={f} currency={currency} />)}</div>
             : <div className="text-sm text-muted px-1">{showClosed ? "Nothing marked done or ignored." : "Nothing to fix here."}</div>}
           {role === "capacity" && s.scan && <Storage serverId={s.id} scannedAt={s.scan.ts} />}
+          {role === "security" && s.scan && <Hardening serverId={s.id} scannedAt={s.scan.ts} />}
           {closed > 0 && <button className="text-xs text-accent hover:underline" onClick={() => setShowClosed(!showClosed)}>{showClosed ? "Show open" : `Done & ignored (${closed})`}</button>}
         </div>)}
     </div>
@@ -173,7 +174,7 @@ function ServerRow({ s, open, onToggle, admin, running, currency, onSettings }: 
 function FindingRow({ f, currency, expanded }: { f: Finding; currency: string; expanded?: boolean }) {
   const qc = useQueryClient();
   const set = useMutation({ mutationFn: (status: Finding["status"]) => api(`/api/ai/findings/${f.id}`, { method: "PUT", confirm: false, body: { status } }),
-    onSuccess: () => { for (const k of ["ai-insights", "ai-top"]) qc.invalidateQueries({ queryKey: [k] }); } });
+    onSuccess: () => { for (const k of ["ai-insights", "ai-top", "ai-hardening"]) qc.invalidateQueries({ queryKey: [k] }); } });
   const [open, setOpen] = useState(!!expanded);
   const [all, setAll] = useState(false);
   const d = f.detail, has = !!d && !!(d.why?.length || d.options?.length || d.steps?.length || d.verify || d.hours?.length);
@@ -198,6 +199,46 @@ function FindingRow({ f, currency, expanded }: { f: Finding; currency: string; e
           <button className="btn text-xs px-2" title={f.key.includes(":") ? "Ignore: not shown again on any page" : "Ignore: kept as it is on every server, also new ones, and never suggested again"} disabled={set.isPending} onClick={() => set.mutate("ignored")}><EyeOff size={13} /></button>
         </> : <button className="btn text-xs px-2" title="Open again" disabled={set.isPending} onClick={() => set.mutate("open")}><RotateCcw size={13} /></button>}
       </div>
+    </div>
+  );
+}
+
+interface HCheck { key: string; label: string; state: "ok" | "fix" | "unknown" | "na"; value: string; severity: Severity; action: string | null; steps: string[];
+  finding: { id: number; status: "open" | "done" | "ignored" | "resolved"; learned: string | null } | null }
+const H_ICON = { ok: [CheckCircle2, "text-good"], fix: [XCircle, "text-warn"], unknown: [HelpCircle, "text-muted"], na: [MinusCircle, "text-muted"] } as const;
+
+/** The server's hardening checklist: each measure, in place or not, with its value and how to put it in place. */
+function Hardening({ serverId, scannedAt }: { serverId: number; scannedAt: number }) {
+  const [open, setOpen] = useState(false), [fix, setFix] = useState<string | null>(null);
+  const { data } = useQuery<{ checks: HCheck[] }>({ queryKey: ["ai-hardening", serverId, scannedAt], queryFn: () => api(`/api/ai/hardening/${serverId}`) });
+  const checks = data?.checks ?? [];
+  if (!checks.length) return null;
+  const ignored = (c: HCheck) => c.state === "fix" && c.finding?.status === "ignored";
+  const done = checks.filter((c) => c.state === "ok").length, todo = checks.filter((c) => c.state === "fix" && !ignored(c)).length;
+  const known = checks.filter((c) => c.state === "ok" || c.state === "fix").length;
+  return (
+    <div className="rounded-lg border border-line">
+      <button type="button" className="w-full px-3 py-2 flex items-center gap-2 text-sm text-left hover:bg-panel2/50" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown size={14} className="text-muted" /> : <ChevronRight size={14} className="text-muted" />}
+        <span className="font-medium">Hardening checklist</span>
+        <span className={clsx("text-xs", todo ? "text-warn" : "text-good")}>{done} of {known} in place{todo ? ` · ${todo} to do` : ""}</span>
+      </button>
+      {open && <div className="border-t border-line divide-y divide-line">{checks.map((c) => {
+        const [Icon, tone] = ignored(c) ? [MinusCircle, "text-muted"] as const : H_ICON[c.state];
+        return (
+          <div key={c.key} className="px-3 py-2 text-sm flex gap-2.5">
+            <Icon size={15} className={clsx("shrink-0 mt-0.5", c.state === "fix" && !ignored(c) && c.severity === "critical" ? "text-crit" : tone)} />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline gap-x-2"><span>{c.label}</span>
+                {ignored(c) && <span className="text-xs text-muted">ignored{c.finding?.learned && c.finding.learned !== "kept" ? ` like on ${c.finding.learned}` : ""}</span>}</div>
+              <div className="text-xs text-muted break-words">{c.value}</div>
+              {c.state === "fix" && !ignored(c) && c.action && <div className="text-xs mt-0.5">{c.action}</div>}
+              {c.state === "fix" && !ignored(c) && c.steps.length > 0 && <button className="mt-1 inline-flex items-center gap-1 text-xs text-accent hover:underline" onClick={() => setFix(fix === c.key ? null : c.key)}>
+                {fix === c.key ? <ChevronDown size={12} /> : <ChevronRight size={12} />}How</button>}
+              {fix === c.key && <ol className="mt-1 list-decimal pl-5 text-xs space-y-0.5">{c.steps.map((x, i) => <li key={i} className="break-words whitespace-pre-wrap">{x}</li>)}</ol>}
+            </div>
+          </div>);
+      })}</div>}
     </div>
   );
 }

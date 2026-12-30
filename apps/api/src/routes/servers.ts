@@ -21,7 +21,7 @@ import { windowOf, fillSeries, barBin, lineBin, type Window } from "./range.js";
 import { windowSummary, statusCodes, endpointTable, authFailures } from "../omn/analytics.js";
 import { parseApacheProxyRoutes, PROXY_GREP } from "../omn/proxy.js";
 import { shQuote } from "../ssh/transport.js";
-import { TEXT_ROW_LIMIT, statusText, zoneOf, textTable, sendText, alertsSql, alertLines, bodyNote, bodyHeader, type AlertRow } from "./textReport.js";
+import { TEXT_ROW_LIMIT, newestFirst, cutLine, statusText, zoneOf, textTable, sendText, alertsSql, alertLines, bodyNote, bodyHeader, type AlertRow } from "./textReport.js";
 import { payloadSql, parsePayload, payloadOf, bodyCaptureIds } from "../omn/payloads.js";
 export { rangeOf } from "./range.js";
 
@@ -423,23 +423,31 @@ export async function serverRoutes(app: FastifyInstance) {
       JOIN api_requests r ON r.service_id = o.id AND r.ts >= $2 AND r.ts <= $3
       LEFT JOIN api_endpoints e ON e.id = r.ep_id
       WHERE o.server_id = $1 AND NOT o.deleting AND ${cond}
-      ORDER BY r.ts, r.seq LIMIT ${TEXT_ROW_LIMIT + 1}`, [id, w.from, w.to]);
+      ORDER BY r.ts DESC, r.seq DESC LIMIT ${TEXT_ROW_LIMIT + 1}`, [id, w.from, w.to]);
     const c = one<{ failed: number; e4: number; e5: number; empty: number; apis: number }>(`
       SELECT COALESCE(sum(a.err_4xx + a.err_5xx + a.empty_200), 0) AS failed, COALESCE(sum(a.err_4xx), 0) AS e4, COALESCE(sum(a.err_5xx), 0) AS e5,
         COALESCE(sum(a.empty_200), 0) AS empty, count(DISTINCT o.id) AS apis
       FROM omn_services o LEFT JOIN api_stats a ON a.service_id = o.id AND a.bucket >= $2 AND a.bucket <= $3
       WHERE o.server_id = $1 AND NOT o.deleting`, [id, w.from, w.to])!;
     const alerts = q<AlertRow>(alertsSql("a.service_id IN (SELECT id FROM omn_services WHERE server_id = $3 AND NOT deleting)"), [w.from, w.to, id]);
-    const shown = rows.slice(0, TEXT_ROW_LIMIT);
+    const { shown, cut } = newestFirst(rows, (r) => (r.path?.length ?? 0) + (r.payload?.length ?? 0));
     const counted = st === "4xx" ? c.e4 : st === "5xx" ? c.e5 : c.failed;
+    // in short, before the list: which API answered what, and the clients and paths failing most (of the stored requests)
+    const top = (col: string, lim: number) => q<{ k: string | null; n: number }>(`SELECT ${col} AS k, count(*) AS n
+      FROM omn_services o JOIN api_requests r ON r.service_id = o.id AND r.ts >= $2 AND r.ts <= $3 LEFT JOIN api_endpoints e ON e.id = r.ep_id
+      WHERE o.server_id = $1 AND NOT o.deleting AND ${cond} GROUP BY 1 ORDER BY n DESC LIMIT ${lim}`, [id, w.from, w.to]);
+    const inShort = (title: string, l: { k: string | null; n: number }[]) => l.length ? [title, ...l.map((x) => `  ${String(x.n).padStart(8)}  ${x.k ?? "-"}`)] : [];
     const body = textTable([
       `Failed API requests — ${srv.name} (${srv.host})`,
       `Period: ${z.at(w.from * 1000)} → ${z.at(w.to * 1000)} (${z.zone})`,
       `Showing: ${st === "failed" ? "all failed requests (4xx, 5xx and empty 200 answers)" : `${st} only`}`,
       `APIs logged on this server: ${c.apis} · failed requests counted: ${c.failed} (4xx ${c.e4}, 5xx ${c.e5}${c.empty ? `, empty 200 ${c.empty}` : ""}) · listed below: ${shown.length}`,
       bodyHeader(cap.size > 0),
-      shown.length < counted ? `The dashboard keeps up to ${config.failedSamplePerMin} failed requests per API per minute: in busier minutes the rest are counted above but not listed.` : null,
-      rows.length > TEXT_ROW_LIMIT ? `Only the first ${TEXT_ROW_LIMIT} are listed: choose a shorter period for the rest.` : null,
+      !cut && shown.length < counted ? `The dashboard keeps up to ${config.failedSamplePerMin} failed requests per API per minute: in busier minutes the rest are counted above but not listed.` : null,
+      cut ? cutLine(z, shown) : null,
+      "", ...inShort("By API and answer:", top(`o.name || ' · ' || r.status`, 30)),
+      ...inShort("Clients failing most:", top("r.client_ip", 10)),
+      ...inShort("Paths failing most:", top("COALESCE(e.endpoint, r.path)", 10)),
       "", ...alertLines(z, alerts),
     ], [`TIME (${z.zone})`, "APACHE ANSWERED", "METHOD", "API", "TIME TAKEN", "BYTES", "CLIENT IP", "REQUEST"],
     shown.map((r) => [z.at(r.ts), r.status === 200 ? "200 OK (empty)" : statusText(r.status), r.method, r.api, r.ms != null ? `${r.ms} ms` : null, r.bytes, r.ip, `${r.vhost ?? ""}${r.path ?? ""}`]),
@@ -729,9 +737,9 @@ export async function serverRoutes(app: FastifyInstance) {
         ${cap.size ? payloadSql() : "NULL"} AS payload
       FROM api_requests r LEFT JOIN api_endpoints e ON e.id = r.ep_id JOIN omn_services o ON o.id = r.service_id
       WHERE r.service_id IN (${svcs.map((s) => s.id).join(",")}) AND r.ts >= $1 AND r.ts < $2 AND NOT r.retried ${PROC_STATUS[st].cond}
-      ORDER BY r.ts, r.seq LIMIT ${TEXT_ROW_LIMIT + 1}`, [from, to]) : [];
+      ORDER BY r.ts DESC, r.seq DESC LIMIT ${TEXT_ROW_LIMIT + 1}`, [from, to]) : [];
     const alerts = q<AlertRow>(alertsSql("a.process_id = $3 OR a.service_id IN (SELECT id FROM omn_services WHERE process_id = $3)"), [from, to, id]);
-    const shown = rows.slice(0, TEXT_ROW_LIMIT);
+    const { shown, cut } = newestFirst(rows, (r) => (r.path?.length ?? 0) + (r.payload?.length ?? 0));
 
     // the process sample nearest each request, as on screen: the last one at / before it (within 90 s), else the first one after it;
     // past the raw retention, the 5-minute average around it
@@ -761,7 +769,7 @@ export async function serverRoutes(app: FastifyInstance) {
       `The dashboard keeps up to ${config.failedSamplePerMin} failed and ${config.okSamplePerMin} successful requests per API per minute: in busier minutes not every request is listed.`,
       "Process CPU / memory: the sample nearest each request. Responses: only their status, size and time are logged, never the response body.",
       bodyHeader(cap.size > 0),
-      rows.length > TEXT_ROW_LIMIT ? `Only the first ${TEXT_ROW_LIMIT} are listed: choose a shorter period for the rest.` : null,
+      cut ? cutLine(z, shown) : null,
       "", ...alertLines(z, alerts),
     ], [`TIME (${z.zone})`, "API", "METHOD", "APACHE ANSWERED", "TIME TAKEN", "BYTES", "PROCESS CPU", "PROCESS MEMORY", "CLIENT IP", "REQUEST"],
     shown.map((r) => { const m = proc(r.ts); return [z.at(r.ts), r.api, r.method, statusText(r.status), r.ms != null ? `${r.ms} ms` : null, r.bytes, m.cpu, m.mem, r.ip, `${r.vhost ?? ""}${r.path ?? ""}`]; }),

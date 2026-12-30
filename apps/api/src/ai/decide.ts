@@ -15,6 +15,7 @@ import { normalizeEndpoint } from "../omn/endpoint.js";
 import { maskSecrets } from "../omn/tailer.js";
 import { parseSize, candidates, vmPrice, diskPrice, monthly, resInfo, diskTierAs, type VmInfo, type DiskInfo } from "../cloud/prices.js";
 import type { ScanData } from "./scan.js";
+import { dbAccess, limited } from "../sec/dbaccess.js";
 import { sizingHistory, resizedAt, SIZING_MIN_DAYS, type History } from "./history.js";
 import type { Item } from "./storage.js";
 import type { Finding, Role } from "./insights.js";
@@ -421,8 +422,10 @@ export function securityChanges(serverId: number, scan: ScanData | null, find: F
   if (!prev?.ports || prev.skipped) return;
   const when = new Date(Number(prevRow.ts)).toISOString().slice(0, 10);
   const was = new Set(prev.ports.filter((p) => !p.local).map((p) => `${p.proto}/${p.port}`));
+  const access = dbAccess(serverId);
   for (const p of scan.ports.filter((x) => !x.local && !was.has(`${x.proto}/${x.port}`))) {
     if (prev.ports.length === 0) break;   // the previous scan could not list ports
+    if (limited(access.get(p.port))) continue;   // a database shared on purpose with listed addresses / a private network
     find({ role: "security", key: `new-port:${p.port}`, severity: "warning", title: `New: port ${p.port}/${p.proto} opened to the network${p.proc ? ` (${p.proc})` : ""}`,
       evidence: `not listening on all networks in the scan of ${when}`, action: `Check it is meant to be public; otherwise bind it to 127.0.0.1 or block it in ${W.fw}.`,
       detail: { options: [{ option: `It must be public: allow it only from the addresses that need it (${W.fw})`, effort: "low", risk: "low" },

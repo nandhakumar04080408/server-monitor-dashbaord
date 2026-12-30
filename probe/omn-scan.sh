@@ -65,9 +65,83 @@ if want fw; then
   if command -v iptables >/dev/null 2>&1; then printf 'iptables_rules\t%s\n' "$(T 10 iptables -S 2>/dev/null | grep -c '^-A')"; fi
 fi
 
+if want dbconf; then  # who may reach a database that listens on the network: key (port or database), source, line
+  echo "@@DBCONF"
+  DBP='^(3306|33060|5432|5433|6432|6379|27017|27018|1433|1521|9042|9200|5984|11211|8123|7687)$'
+  pre() { tr '\t' ' ' | sed -E 's/^[[:space:]]+//' | cut -c1-300 | head -${3:-20} | sed "s|^|$1\t$2\t|"; }
+  for p in $(T 10 ss -H -ltn 2>/dev/null | awk '{a=$4; p=a; sub(/.*:/, "", p); h=a; sub(/:[0-9]+$/, "", h); if (h !~ /^(127\.|\[::1\]$|::1$|\[::ffff:127\.)/) print p}' | sort -u | grep -E "$DBP"); do
+    # the firewall's rules for that port (reading them needs root; without it nothing is printed)
+    command -v ufw >/dev/null 2>&1 && T 10 ufw status 2>/dev/null | grep -E "(^|[ ,])$p(/tcp)?([ ,]|$)" | pre "$p" ufw
+    command -v iptables >/dev/null 2>&1 && T 10 iptables -S 2>/dev/null | grep -E -- "--dports? ([0-9,:]*[,:])?$p([,:]|[[:space:]]|$)" | pre "$p" iptables
+    command -v nft >/dev/null 2>&1 && T 10 nft list ruleset 2>/dev/null | grep -E "dport (\{[^}]*\b$p\b[^}]*\}|$p\b)" | pre "$p" nft
+    command -v firewall-cmd >/dev/null 2>&1 && T 10 firewall-cmd --list-all 2>/dev/null | grep -E "($p/tcp|rule .*port=\"$p\")" | pre "$p" firewalld
+  done
+  # each database's own setting of who may connect (password values are never printed)
+  grep -RhiE '^[[:space:]]*(bind[-_]address|skip[-_]networking)\b' /etc/mysql /etc/my.cnf /etc/my.cnf.d 2>/dev/null | pre MySQL my.cnf
+  for f in /etc/postgresql/*/*/postgresql.conf /var/lib/pgsql/data/postgresql.conf /var/lib/pgsql/*/data/postgresql.conf; do
+    [ -r "$f" ] && grep -hE '^[[:space:]]*listen_addresses' "$f" | pre PostgreSQL postgresql.conf
+    h="${f%/*}/pg_hba.conf"; [ -r "$h" ] && grep -hE '^[[:space:]]*host' "$h" | pre PostgreSQL pg_hba.conf 40
+  done
+  grep -hE '^[[:space:]]*(bind|protected-mode|requirepass)\b' /etc/redis/*.conf /etc/redis.conf 2>/dev/null | sed -E 's/^([[:space:]]*requirepass).*/\1 (set)/' | pre Redis redis.conf
+  grep -hE '^[[:space:]]*(bindIp|bindIpAll|authorization)[[:space:]]*:' /etc/mongod.conf 2>/dev/null | pre MongoDB mongod.conf
+fi
+
 if want sshd; then
   echo "@@SSHD"
-  T 10 sshd -T 2>/dev/null | grep -Ei '^(permitrootlogin|passwordauthentication|pubkeyauthentication|port|maxauthtries|permitemptypasswords|x11forwarding) ' | awk '{print $1 "\t" $2}'
+  T 10 sshd -T 2>/dev/null | grep -Ei '^(permitrootlogin|passwordauthentication|pubkeyauthentication|port|maxauthtries|permitemptypasswords|x11forwarding|logingracetime|allowusers|allowgroups) ' \
+    | awk '{k=$1; $1=""; sub(/^ /, ""); print k "\t" $0}'
+fi
+
+if want harden; then  # the hardening checklist: settings only (key, value), never a file's content
+  echo "@@HARDEN"
+  # Apache: the files it loads, in its own order (the last value set wins)
+  ac=""
+  for f in /etc/apache2/apache2.conf /etc/apache2/conf-enabled/*.conf /etc/apache2/sites-enabled/* /etc/httpd/conf/httpd.conf /etc/httpd/conf.d/*.conf; do [ -r "$f" ] && ac="$ac $f"; done
+  if [ -n "$ac" ]; then
+    printf 'apache\tyes\n'
+    # shellcheck disable=SC2086
+    for k in ServerTokens ServerSignature TraceEnable; do
+      v=$(grep -hiE "^[[:space:]]*$k[[:space:]]" $ac 2>/dev/null | tail -1 | awk '{print $2}')
+      printf 'apache_%s\t%s\n' "$(echo "$k" | tr 'A-Z' 'a-z')" "${v:-default}"
+    done
+    # folder listings switched on (Options with Indexes, not -Indexes): the files that do it
+    # shellcheck disable=SC2086
+    printf 'apache_indexes\t%s\n' "$(grep -liE '^[[:space:]]*Options[[:space:]](.*[[:space:]])?\+?Indexes([[:space:]]|$)' $ac 2>/dev/null | grep -v '^$' | head -5 | tr '\n' ' ')"
+    # a rule that keeps hidden files (.env, .git) from being served (the stock rule covers .ht* only)
+    # shellcheck disable=SC2086
+    grep -hE '(RedirectMatch|RewriteRule|LocationMatch|FilesMatch|DirectoryMatch)[^#]*(\^|/|\))\\\.([^a-zA-Z0-9_]|$)' $ac 2>/dev/null | grep -q . \
+      && printf 'apache_dotfiles\tyes\n' || printf 'apache_dotfiles\tno\n'
+    # the whole disk refused outside the site folders (<Directory /> ... Require all denied): what stops ../ tricks reaching /etc
+    # shellcheck disable=SC2086
+    awk 'tolower($0) ~ /^[[:space:]]*<directory[[:space:]]+\/>/ {d=1; next} d && tolower($0) ~ /<\/directory>/ {d=0} d && tolower($0) ~ /require[[:space:]]+all[[:space:]]+denied|deny[[:space:]]+from[[:space:]]+all/ {f=1} END {exit !f}' $ac 2>/dev/null \
+      && printf 'apache_rootdeny\tyes\n' || printf 'apache_rootdeny\tno\n'
+    # the folders it serves, for the secrets check below
+    # shellcheck disable=SC2086
+    ROOTS=$(grep -hiE '^[[:space:]]*DocumentRoot[[:space:]]' $ac 2>/dev/null | awk '{gsub(/"/, "", $2); print $2}' | sort -u | head -20)
+    # ModSecurity: loaded, its mode, and whether the OWASP Core Rule Set is in
+    ms=no; { ls /etc/apache2/mods-enabled/security2.load /etc/httpd/conf.modules.d/*security* >/dev/null 2>&1; } && ms=yes
+    printf 'modsec\t%s\n' "$ms"
+    if [ "$ms" = yes ]; then
+      printf 'modsec_engine\t%s\n' "$(grep -hiE '^[[:space:]]*SecRuleEngine[[:space:]]' /etc/modsecurity/*.conf /etc/httpd/modsecurity.d/*.conf /etc/apache2/mods-enabled/security2.conf $ac 2>/dev/null | tail -1 | awk '{print $2}')"
+      grep -RqiE 'crs-setup\.conf|coreruleset|owasp-modsecurity-crs|modsecurity-crs' /etc/apache2/mods-enabled/security2.conf /etc/modsecurity /etc/httpd/conf.d /etc/httpd/modsecurity.d 2>/dev/null \
+        && printf 'modsec_crs\tyes\n' || printf 'modsec_crs\tno\n'
+    fi
+  else printf 'apache\tno\n'; fi
+  # secret files inside the folders a web server serves (names only)
+  for d in ${ROOTS:-} /var/www/html; do
+    [ -d "$d" ] && T 15 find "$d" -maxdepth 4 -xdev -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name 'id_rsa*' -o -name '*.sql' -o -name '*.sql.gz' -o -name '.git-credentials' -o -name '.htpasswd' -o -path '*/.git/config' \) 2>/dev/null
+  done | sort -u | head -15 | sed 's/^/webroot_secret\t/'
+  # default policy of the firewall for traffic coming in (needs root)
+  if command -v ufw >/dev/null 2>&1; then d=$(T 10 ufw status verbose 2>/dev/null | sed -n 's/^Default: \([a-z]*\) (incoming).*/\1/p'); [ -n "$d" ] && printf 'fw_default\tufw %s\n' "$d"; fi
+  command -v iptables >/dev/null 2>&1 && { d=$(T 10 iptables -S INPUT 2>/dev/null | awk '$1=="-P"{print $3}'); [ -n "$d" ] && printf 'fw_default\tiptables %s\n' "$d"; }
+  # automatic security updates
+  if [ -r /etc/apt/apt.conf.d/20auto-upgrades ]; then grep -qE 'Unattended-Upgrade[^0-9]*"1"' /etc/apt/apt.conf.d/20auto-upgrades && printf 'autoupd\tyes\n' || printf 'autoupd\tno\n'
+  elif command -v apt-get >/dev/null 2>&1; then printf 'autoupd\tno\n'
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-enabled dnf-automatic.timer >/dev/null 2>&1; then printf 'autoupd\tyes\n'
+  elif command -v dnf >/dev/null 2>&1; then printf 'autoupd\tno\n'; fi
+  # scheduled backups on this server (database dumps, rsync, borg, restic, ...): how many jobs mention one
+  printf 'backup_jobs\t%s\n' "$(cat /etc/crontab /etc/cron.d/* /var/spool/cron/crontabs/* /var/spool/cron/* 2>/dev/null | grep -vE '^[[:space:]]*#' \
+    | grep -ciE 'mysqldump|pg_dump|pg_basebackup|mongodump|rsync|borg|restic|duplicity|rclone|tar .*(backup|bak)|backup')"
 fi
 
 if heavy auth; then  # failed SSH logins in the last 24 hours, and the addresses trying most

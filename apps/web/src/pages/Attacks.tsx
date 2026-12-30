@@ -19,8 +19,8 @@ interface View {
   ok: Ok[];
   sites: { site: string; server: string; requests: number; ips: number; paths: number; ok: number; last: number }[];
   ips: { ip: string; requests: number; kinds: Kind[]; paths: number; codes: [number, number][]; sites: string[]; servers: string[]; first: number; last: number; ok: number; ua: string | null;
-    items: { path: string; status: number; hits: number; kind: Kind }[] }[];
-  paths: { path: string; kind: Kind; requests: number; ips: number; codes: [number, number][]; sites: string[]; servers: string[]; last: number }[];
+    items: { path: string; status: number; hits: number; kind: Kind; served?: boolean }[] }[];
+  paths: { path: string; kind: Kind; requests: number; ips: number; codes: [number, number][]; sites: string[]; servers: string[]; last: number; served: boolean }[];
   servers: { id: number; name: string }[];
 }
 const RANK: Record<string, number> = { ok: 0, watch: 1, ended: 2, cloudflare: 3, suggested: 4, blocked: 5 };
@@ -82,9 +82,8 @@ export default function AttacksPage() {
       </div>
       {isLoading ? <Spinner /> : !data?.totals.requests ? <div className="card"><Empty icon={ShieldCheck} title="No attacks seen" /></div> : <>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <Tile label="Answered 200" value={exposed.length + harmless.length} bad={exposed.length > 0} onClick={goOk}
-            sub={!exposed.length && !harmless.length ? "every attack was refused"
-              : [exposed.length && `${num(exposed.length)} may have served something`, harmless.length && `${num(harmless.length)} got the normal page`].filter(Boolean).join(" · ")} />
+          <Tile label="Answered 200" value={exposed.length} bad={exposed.length > 0} onClick={goOk}
+            sub={exposed.length ? "may have served what was asked for" : harmless.length ? `none · ${num(harmless.length)} got the site's default page` : "every attack was refused"} />
           <Tile label="Attack requests" value={data.totals.requests} onClick={() => go("paths")} sub={`${num(data.paths.length)} different paths`} />
           <Tile label="Attacker IPs" value={data.totals.ips} onClick={() => go("ips")} sub="what each one asked for" />
           <Tile label="Sites attacked" value={data.totals.sites} onClick={() => go("sites")} sub={`on ${num(new Set(data.sites.map((s) => s.server)).size)} server(s)`} />
@@ -96,7 +95,7 @@ export default function AttacksPage() {
             <div className="card">
               <button className="w-full px-4 py-2.5 flex flex-wrap items-center gap-2 text-sm text-left" onClick={() => setShowHarmless(!showHarmless)}>
                 {showHarmless ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<ShieldCheck size={14} className="text-good" />
-                <span>Answered 200 with the normal page: <b>{num(harmless.length)}</b> path{harmless.length > 1 ? "s" : ""}, {num(harmlessReq)} request{harmlessReq > 1 ? "s" : ""}</span>
+                <span>Got the site's default page, not counted as answered: <b>{num(harmless.length)}</b> path{harmless.length > 1 ? "s" : ""}, {num(harmlessReq)} request{harmlessReq > 1 ? "s" : ""}</span>
                 <span className="text-muted">· nothing served</span>
               </button>
               {showHarmless && <OkList rows={harmless} harmless />}
@@ -137,14 +136,15 @@ function Chip({ on, onClick, title, children }: { on: boolean; onClick: () => vo
   return <button onClick={onClick} title={title} className={clsx("rounded-full border px-2 py-0.5", on ? "border-accent bg-accent/15 text-ink" : "border-line text-muted hover:text-ink")}>{children}</button>;
 }
 
-function Codes({ codes }: { codes: [number, number][] }) {
+/** `served`: a 2xx here may have served what was asked for; else a 2xx was the site's default page (not shown as a risk) */
+function Codes({ codes, served }: { codes: [number, number][]; served: boolean }) {
   return <span className="whitespace-nowrap">{codes.slice(0, 3).map(([c, n], i) => (
-    <span key={c}>{i > 0 && " · "}<span className={c < 300 ? "text-crit font-semibold" : c < 400 ? "" : "text-muted"}>{c}</span>{n > 1 && <span className="text-muted"> ×{num(n)}</span>}</span>
+    <span key={c}>{i > 0 && " · "}<span className={c < 300 ? (served ? "text-crit font-semibold" : "") : c < 400 ? "" : "text-muted"} title={c < 300 && !served ? "the site's default page, nothing else served" : undefined}>{c}</span>{n > 1 && <span className="text-muted"> ×{num(n)}</span>}</span>
   ))}{codes.length > 3 && <span className="text-muted"> …</span>}</span>;
 }
 
 /** Why a 200 to an attack served nothing: the access log keeps an answer's size, not its content, so the size is the evidence. */
-const why = (o: Ok) => o.why === "normal" ? `${size(o.bytes)}, the same size as this page's usual answer: the attack text in the URL was ignored.`
+const why = (o: Ok) => o.why === "normal" ? `${size(o.bytes)}, the size of this page's usual answer or of the site's home page: the site ignored the attack text or sent it on to its home page.`
   : o.why === "catchall" ? `${size(o.bytes)}, the same size as the answer to ${num(o.sameAs)} other attack path${o.sameAs > 1 ? "s" : ""}: the page this site shows for any unknown URL.`
   : "";
 
@@ -217,7 +217,7 @@ function IpTable({ rows, verdicts }: { rows: View["ips"]; verdicts: Map<string, 
                   <td className="td text-right tabular-nums">{num(v.requests)}</td>
                   <td className="td text-xs">{v.kinds.map((k) => KIND[k][0]).join(", ")}</td>
                   <td className="td text-right tabular-nums">{num(v.paths)}</td>
-                  <td className="td text-xs"><Codes codes={v.codes} /></td>
+                  <td className="td text-xs"><Codes codes={v.codes} served={v.ok > 0} /></td>
                   <td className="td text-xs max-w-[18rem]"><div className="flex flex-wrap items-center gap-1">{v.servers.map((s) => <Srv key={s} name={s} />)}
                     <span className="truncate" title={v.sites.join(", ")}>{v.sites.map((s, i) => <Fragment key={s}>{i > 0 && ", "}<Site site={s} /></Fragment>)}</span></div></td>
                   <td className="td text-right text-xs text-muted whitespace-nowrap">{dateTime(v.last)}</td>
@@ -250,11 +250,11 @@ function IpRequests({ v }: { v: View["ips"][number] }) {
       {shown.map((it, j) => {
         const i = (page - 1) * IP_PS + j, full = open === i, text = readable(it.path);
         return (
-          <div key={i} className={clsx("rounded-lg border bg-panel px-3 py-2 cursor-pointer", it.status < 300 ? "border-crit/50" : "border-line hover:border-accent/40")} onClick={() => setOpen(full ? null : i)}>
+          <div key={i} className={clsx("rounded-lg border bg-panel px-3 py-2 cursor-pointer", it.served ? "border-crit/50" : "border-line hover:border-accent/40")} onClick={() => setOpen(full ? null : i)}>
             <div className="flex flex-wrap items-center gap-2 text-xs mb-1">
               <span className="text-muted tabular-nums">#{num(i + 1)}</span>
               <span className="rounded-full border border-line px-2 py-px">{KIND[it.kind][0]}</span>
-              <span className={clsx("font-semibold", it.status < 300 ? "text-crit" : "text-muted")}>{it.status}</span>
+              <span className={clsx("font-semibold", it.served ? "text-crit" : "text-muted")} title={it.status < 300 && !it.served ? "the site's default page, nothing else served" : undefined}>{it.status}</span>
               {it.hits > 1 && <span className="text-muted">× {num(it.hits)}</span>}
               <span className="ml-auto text-muted">{full ? "less" : "full URL"}</span>
             </div>
@@ -289,7 +289,7 @@ function PathTable({ rows }: { rows: View["paths"] }) {
                 <td className="td text-xs whitespace-nowrap">{KIND[p.kind][0]}</td>
                 <td className="td text-right tabular-nums">{num(p.requests)}</td>
                 <td className="td text-right tabular-nums">{num(p.ips)}</td>
-                <td className="td text-xs"><Codes codes={p.codes} /></td>
+                <td className="td text-xs"><Codes codes={p.codes} served={p.served} /></td>
                 <td className="td"><div className="flex flex-wrap gap-1" title={p.sites.join(", ")}>{p.servers.slice(0, 4).map((s) => <Srv key={s} name={s} />)}
                   {p.servers.length > 4 && <span className="text-xs text-muted">+{p.servers.length - 4}</span>}</div></td>
                 <td className="td text-right text-xs text-muted whitespace-nowrap">{dateTime(p.last)}</td>

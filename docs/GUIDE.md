@@ -83,7 +83,10 @@ tools on the server before saving. Changes take effect at once, with no restart.
   or dismiss that alert, or switch **Monitor** off while the process is down, and it raises nothing more while it stays
   down; a removed one also leaves the list. As soon as it runs again it is monitored again by itself, and its next
   crash, stop or restart is alerted as before. Switching Monitor off on a running process keeps it off.
-- **APIs on this server** and their failures; **Download** saves the failed requests and alerts of a period as text.
+- **APIs on this server** and their failures; **Download .txt** saves at once what is on screen: the failed requests of
+  the period picked on the page (and, on a process, the status tab), with a short summary (per API and answer, the
+  clients and paths failing most) and the alerts of the period. A very long period is cut at about 64 MB or 200,000
+  requests: the newest are kept and the file says from when, so a longer period never misses its last days.
 - **Web server traffic (all sites):** every access log of the server, by path group (`/neapi/v1/`, `/otp-route/` …).
   Click a path group to see every address that called it in the period (calls, failed, last call; all calls counted,
   not a sample) and its failed calls; **Its failed calls** narrows them to one address.
@@ -239,7 +242,19 @@ attacks. The model's word alone never blocks anyone.
   lifted and that are quiet now; **Block** blocks one again, and one that comes back is handled as a new attack),
   Judged normal (with the reason; you can overrule it),
   **SSH and databases** (per server: the SSH port, failed logins, who tries most, which databases can be reached and who
-  is connected) and Block history.
+  is connected, and **Check now**: reads SSH and the databases again at once, then runs the server's full check — AI
+  insights and its hardening checklist — in the background) and Block history. Lists that span several servers have a checkbox per server (with its count) to see
+  only those.
+- **Which database:** a port is taken for a database by the program listening on it (mysqld, postgres, java for
+  Elasticsearch …); by the port number alone only when the program cannot be read (no sudo) or runs in a container. A
+  port on localhost counts as local also when Java lists it as `::ffff:127.0.0.1`.
+- **Databases shared on purpose:** a database listening on the network is not counted as open when the server's own
+  configuration says who may connect: the firewall's rules for its port (ufw, iptables, nft, firewalld), the address it
+  is bound to, pg_hba.conf, Redis protected mode. The daily scan reads those lines (read-only; password values are never
+  read out), the rules and the local model read them, and the result shows as "shared with 203.0.113.7", "private
+  network only" or "closed to other machines", with the reason. A connection from an address it is shared with raises
+  nothing; one from any other address is still an alarm. AI insights do not ask to close such a port. A server with a
+  database on the network is checked within a day of the update, without waiting for the nightly scan.
 
 One alert rule, **Security threat**: one alert per server and kind of attack, kept up to date while it goes on and closed
 after six quiet hours. A login after guessing stays open until someone has looked at it.
@@ -250,16 +265,17 @@ Requests only scanners and attackers make, read from the same access logs: **sec
 **path tricks** (`../`, `/etc/passwd`, encoded variants), **code injection** in the URL, and **script probes** (`.php`
 on a site that serves none). Over 24 h / 3 days / 7 days, for all servers or one. Every row shows its server, as a tag.
 - **Tiles**: each one opens what it counts: Answered 200 the lists below, Attack requests the paths, Attacker IPs the
-  IPs, Sites attacked the sites. **Answered 200** counts every attack path answered 2xx; its line says how many may
-  have served something and how many got the normal page.
+  IPs, Sites attacked the sites. **Answered 200** counts only attack paths answered 2xx that may have served what was
+  asked for; a 2xx that was the site's default page is not counted (its line says how many there were), and in the IP
+  and path lists such a 200 is not red.
 - **Answered 200: may have served what was asked for** (red): 2xx answers with no evidence that nothing was served.
   Click one for the reply the attacker got — kept when the server's ModSecurity audit log is set to keep replies to
   attacks ([request bodies](request-bodies.md), section 3), its secret values masked. Without that, Apache logs only
   the status and size.
-- **Answered 200 with the normal page** (folded): the size shows nothing was served —
-  the same size as the page's usual answer (the attack sat in a parameter the page ignores, e.g. `/?file=../.env`
-  answered with the home page), or the same size as other attack paths (the page a site shows for any unknown URL).
-  Each row says which.
+- **Got the site's default page** (folded): the size shows nothing was served — about the same size (within 2%) as
+  the page's usual answer (the attack sat in a parameter the page ignores, e.g. `/?file=../.env`), as the site's home
+  page (a rewrite or redirect sent it there), or as the answer to other attack paths (the page a site shows for any
+  unknown URL). Each row says which.
 - **IPs**: each attacker IP, its requests, what it looked for, the answers it got, where (server, site), its user
   agent and what the Security page decided about it; click for every path. Addresses judged normal are folded away.
 - **Paths**: each path asked for, by how many IPs, the answers and the servers.
@@ -309,6 +325,27 @@ Two tabs:
   **Unused large files** leave out what belongs to installed software, package managers and caches (`/usr`, `.cache`,
   `node_modules`, apt / pip caches: these are under Caches with their own clean command). Many files in one folder are one
   line (`/srv/dumps/ (17 files)`), and each line says why: an archive or backup copy, and since when nothing opened it.
+  **Hardening checklist** (Security area of each server): the measures that keep a server safe whatever attack comes
+  next, each with its value, read by the daily scan (settings only, never a file's content):
+  | Check | In place when |
+  |---|---|
+  | Firewall refuses what is not allowed | the default for incoming traffic is deny / drop |
+  | SSH: few tries per connection | MaxAuthTries ≤ 3 and LoginGraceTime ≤ 60 s |
+  | SSH: only named accounts may log in | AllowUsers or AllowGroups is set |
+  | SSH: no root login | PermitRootLogin is not yes |
+  | ModSecurity with the OWASP rules, blocking | the module is loaded, SecRuleEngine On, the Core Rule Set loaded |
+  | Hidden files never served (.env, .git) | a rule refuses every hidden file (the stock rule covers .ht* only) |
+  | Nothing served outside the site folders (path tricks) | `<Directory />` has Require all denied: a `../` that leaves a site's folder reaches nothing |
+  | Apache hides its version, no TRACE | ServerTokens Prod, ServerSignature Off, TraceEnable Off |
+  | No folder listings | no Options Indexes |
+  | No secret files in the folders a site serves | no .env, keys, .sql dumps, .git config in the DocumentRoots |
+  | Apps do not run as root | no running PM2 app or tmux pane of root |
+  | Security updates install by themselves | unattended-upgrades (dnf-automatic) is on |
+  | Backups scheduled | a scheduled job runs a dump / rsync / borg / restic … (skip it if backups run elsewhere) |
+
+  Each one not in place is a finding with its exact steps (**How** in the checklist). The web checks show "not
+  applicable" without Apache; a check the scan could not read (no sudo) shows as unknown instead of guessed. Ignore
+  works as above: e.g. AllowUsers ignored once is ignored on every server. Nothing here asks for SSH keys.
 - **Reports & questions:** the scheduled reports, plus **Write analysis** for any period and a box to ask a question
   about a period. **Data sent** shows exactly what the model received. Reports download as Markdown.
 

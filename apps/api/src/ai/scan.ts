@@ -40,10 +40,16 @@ export interface ScanData {
   oldLogs: { count: number; kb: number } | null;
   /** caches and journals that can be emptied safely */
   cache?: { kb: number; kind: string; path: string }[];
+  /** who may reach a database listening on the network: firewall rules per port (key = port) and the database's own
+   *  settings (key = MySQL, PostgreSQL, Redis, MongoDB); `src` = ufw, iptables, nft, firewalld or the config file */
+  dbconf?: { key: string; src: string; line: string }[];
+  /** the hardening checklist's settings (ai/hardening.ts): key → value; `secrets` = secret files inside served folders */
+  harden?: Record<string, string>; secrets?: string[];
 }
 
 const num = (s: string | undefined) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
-const isLocalAddr = (a: string) => /^(127\.|\[?::1\]?|localhost)/.test(a) || /%lo$/.test(a);
+// loopback, also as Java lists it (::ffff:127.0.0.1) and with the interface (%lo)
+const isLocalAddr = (a: string) => /^(127\.|::1$|::ffff:127\.|localhost)/i.test(a.replace(/^\[|\]$/g, "").replace(/%lo$/, "")) || /%lo$/.test(a);
 
 /** Parse the scan's output (sections "@@NAME", tab-separated lines). */
 export function parseScan(out: string): ScanData {
@@ -79,7 +85,7 @@ export function parseScan(out: string): ScanData {
         break;
       }
       case "FW": d.fw[f[0]] = (f[1] ?? "").trim(); break;
-      case "SSHD": d.sshd[f[0].toLowerCase()] = (f[1] ?? "").toLowerCase(); break;
+      case "SSHD": d.sshd[f[0].toLowerCase()] = /^allow(users|groups)$/i.test(f[0]) ? (f[1] ?? "") : (f[1] ?? "").toLowerCase(); break;
       case "AUTH":
         d.auth ??= { total: 0, ips: [] };
         if (f[0] === "total") d.auth.total = num(f[1]); else if (f[0] === "ip") d.auth.ips.push([f[1], num(f[2])]);
@@ -99,6 +105,11 @@ export function parseScan(out: string): ScanData {
       case "OPEN": (d.open ??= []).push({ kb: num(f[0]), proc: f[1] ?? "", path: f[2] ?? "" }); break;
       case "CACHE": (d.cache ??= []).push({ kb: num(f[0]), kind: f[1] ?? "", path: f[2] ?? "" }); break;
       case "OLDLOGS": d.oldLogs = { count: num(f[0]), kb: num(f[1]) }; break;
+      case "HARDEN":
+        if (f[0] === "webroot_secret") (d.secrets ??= []).push((f[1] ?? "").slice(0, 300));
+        else { d.harden ??= {}; d.harden[f[0]] = d.harden[f[0]] ? `${d.harden[f[0]]}; ${(f[1] ?? "").trim()}` : (f[1] ?? "").trim(); }
+        break;
+      case "DBCONF": if (f.length >= 3) (d.dbconf ??= []).push({ key: f[0], src: f[1], line: f.slice(2).join(" ").slice(0, 300) }); break;
     }
   }
   // stopped as a whole by its time limit: what it did not get to is missing, not empty
@@ -146,6 +157,8 @@ export async function scanServer(serverId: number): Promise<ScanData> {
   try {
     const data = parseScan(await runScanScript(serverId, null));
     run("INSERT INTO ai_scans(server_id, ok, data, ms) VALUES ($1, 1, $2, $3)", [serverId, JSON.stringify(data), Date.now() - t0]);
+    // who may reach each database on the network, read from the configs (sec/dbaccess.ts)
+    await import("../sec/dbaccess.js").then((m) => m.judgeDbAccess(serverId, data)).catch((e) => console.error("db access", e));
     return data;
   } catch (e: any) {
     run("INSERT INTO ai_scans(server_id, ok, error, ms) VALUES ($1, 0, $2, $3)", [serverId, String(e?.message ?? e).slice(0, 500), Date.now() - t0]);

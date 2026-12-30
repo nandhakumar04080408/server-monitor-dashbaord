@@ -4,7 +4,7 @@ import { Fragment, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { Ban, ChevronDown, ChevronRight, Database, KeyRound, Plus, ShieldAlert, ShieldCheck, UserCheck, X } from "lucide-react";
+import { Ban, ChevronDown, ChevronRight, Database, KeyRound, Plus, RefreshCw, ShieldAlert, ShieldCheck, UserCheck, X } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
 import { isCancelled } from "../lib/confirm";
 import { ago, dateTime, num } from "../lib/format";
@@ -17,7 +17,9 @@ interface Threat { id: number; server_id: number; server: string; kind: string; 
   verdict: string | null; verdict_by: string | null; verdict_why: string | null; first: number; last: number }
 interface Block { id: number; server_id: number; server: string; ip: string; ports: string; reason: string; by_user: string; from: number; until: number; removed: number | null; removed_by: string | null; error: string | null; active: boolean }
 interface Srv { id: number; name: string; at: number | null; error: string | null; sshPorts: number[]; ssh: { ips: number; tries: number; top: { ip: string; tries: number; users: string[] }[] } | null;
-  db: { port: number; name: string; addr: string; local: boolean; outside: string[] }[]; via: string | null }
+  db: { port: number; name: string; addr: string; local: boolean; outside: string[]; access?: { reach: "anyone" | "listed" | "private" | "closed" | "unknown"; allowed: string[]; why: string; by: "config" | "model" } }[]; via: string | null }
+/** shared on purpose: only listed addresses, a private network, or nobody from outside (read from the server's own config) */
+const kept = (d: Srv["db"][number]) => !!d.access && ["listed", "private", "closed"].includes(d.access.reach);
 interface View { settings: { auto: boolean; servers: Record<string, boolean>; allow: string[] }; threats: Threat[]; blocks: Block[]; servers: Srv[] }
 interface Req { path: string; method?: string; body: unknown; confirm?: string | false }
 type Act = (r: Req) => void;
@@ -25,6 +27,22 @@ type Tab = "open" | "blocked" | "ended" | "normal" | "servers" | "history";
 const PS = 15;
 /** A certain attacker whose block ran out (or was lifted): still an attacker, not judged normal. */
 const ended = (t: Threat) => t.state === "watch" && t.verdict === "malicious";
+/** Tick servers to see only their rows (none ticked: all). Shown when the list spans more than one server. */
+function useServerChecks<T extends { server_id: number; server: string }>(rows: T[]) {
+  const [only, setOnly] = useState<number[]>([]);
+  const count = new Map<number, { name: string; n: number }>();
+  for (const r of rows) { const c = count.get(r.server_id) ?? count.set(r.server_id, { name: r.server, n: 0 }).get(r.server_id)!; c.n++; }
+  const live = only.filter((id) => count.has(id));
+  const list = [...count].sort((a, b) => b[1].n - a[1].n);
+  const ui = list.length > 1 ? (
+    <div className="px-4 pb-2 flex flex-wrap gap-1.5 text-xs">{list.map(([id, c]) => (
+      <label key={id} className={clsx("inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 cursor-pointer", live.includes(id) ? "border-accent bg-accent/15" : "border-line text-muted hover:text-ink")}>
+        <input type="checkbox" className="accent-[rgb(var(--accent))]" checked={live.includes(id)} onChange={(e) => setOnly(e.target.checked ? [...live, id] : live.filter((x) => x !== id))} />
+        {c.name} <span className="tabular-nums">{num(c.n)}</span></label>))}
+      {live.length > 0 && <button className="text-accent hover:underline" onClick={() => setOnly([])}>All servers</button>}
+    </div>) : null;
+  return { rows: live.length ? rows.filter((r) => live.includes(r.server_id)) : rows, ui, key: live.join(",") };
+}
 const Tag = ({ name }: { name: string }) => <span className="inline-block rounded bg-panel2 border border-line px-1.5 text-[11px] font-medium whitespace-nowrap">{name}</span>;
 
 export default function SecurityPage() {
@@ -36,7 +54,7 @@ export default function SecurityPage() {
   const { data, isLoading, error } = useQuery<View>({ queryKey: ["security"], queryFn: () => api("/api/security"), refetchInterval: 30_000 });
   const act = useMutation({
     mutationFn: (r: Req) => api(r.path, { method: r.method ?? "POST", body: r.body, confirm: r.confirm ?? false }),
-    onSettled: () => { for (const k of ["security", "ai-top", "alerts"]) qc.invalidateQueries({ queryKey: [k] }); },
+    onSettled: () => { for (const k of ["security", "ai-top", "alerts", "ai-insights", "ai-hardening"]) qc.invalidateQueries({ queryKey: [k] }); },
   });
   if (isLoading) return <Spinner />;
   if (error || !data) return <div className="card p-4 text-sm text-crit">{String((error as any)?.message ?? "No data")}</div>;
@@ -44,7 +62,7 @@ export default function SecurityPage() {
   const threats = data.threats.filter((t) => here(t.server_id)), blocks = data.blocks.filter((b) => here(b.server_id)), servers = data.servers.filter((s) => here(s.id));
   const open = threats.filter((t) => (t.state === "suggested" || t.state === "cloudflare") && t.last > day), normal = threats.filter((t) => t.state === "ok" || (t.state === "watch" && !ended(t))), over = threats.filter(ended);
   const active = blocks.filter((b) => b.active), tries = servers.reduce((a, s) => a + (s.ssh?.tries ?? 0), 0);
-  const exposed = servers.flatMap((s) => s.db.filter((d) => !d.local)), connected = exposed.filter((d) => d.outside.length).length;
+  const exposed = servers.flatMap((s) => s.db.filter((d) => !d.local && !kept(d))), connected = servers.flatMap((s) => s.db).filter((d) => d.outside.length).length;
   return (
     <div className="space-y-4 min-w-0">
       <div className="flex flex-wrap items-center gap-3">
@@ -65,7 +83,7 @@ export default function SecurityPage() {
         {tab === "open" ? <Threats key={`o${server}`} rows={open} admin={admin} act={act.mutate} busy={act.isPending} empty="No attackers right now" />
           : tab === "ended" ? <Threats key={`e${server}`} rows={over} admin={admin} act={act.mutate} busy={act.isPending} empty="No block has ended" />
           : tab === "normal" ? <Threats key={`n${server}`} rows={normal} admin={admin} act={act.mutate} busy={act.isPending} empty="Nothing judged yet" />
-          : tab === "servers" ? <Servers key={`s${server}`} rows={servers} />
+          : tab === "servers" ? <Servers key={`s${server}`} rows={servers} admin={admin} act={act.mutate} busy={act.isPending} />
           : <Blocks key={tab + server} rows={tab === "blocked" ? active : blocks} admin={admin} act={act.mutate} busy={act.isPending} />}
       </div>
     </div>
@@ -127,14 +145,15 @@ function AutoBlock({ v, picked, admin, busy, save }: { v: View; picked: number[]
 const STATE: Record<State, [string, string]> = { suggested: ["Not blocked", "text-crit"], blocked: ["Blocked", "text-good"], cloudflare: ["Through Cloudflare", "text-warn"], ok: ["Normal", "text-muted"], watch: ["Watched", "text-muted"] };
 const judge = (t: Threat) => (!t.verdict_by ? "" : t.verdict_by === "rule" ? "certain" : t.verdict_by === "model" ? "judged by AI" : `decided by ${t.verdict_by}`);
 
-function Threats({ rows, admin, act, busy, empty }: { rows: Threat[]; admin: boolean; act: Act; busy: boolean; empty: string }) {
+function Threats({ rows: all, admin, act, busy, empty }: { rows: Threat[]; admin: boolean; act: Act; busy: boolean; empty: string }) {
   const [page, setPage] = useState(1), [open, setOpen] = useState<number | null>(null);
-  if (!rows.length) return <Empty icon={ShieldCheck} title={empty} />;
-  const shown = [...rows].sort((a, b) => b.hits - a.hits).slice((page - 1) * PS, page * PS);
+  const pick = useServerChecks(all), rows = pick.rows, pg = Math.min(page, Math.max(1, Math.ceil(rows.length / PS)));
+  if (!all.length) return <Empty icon={ShieldCheck} title={empty} />;
+  const shown = [...rows].sort((a, b) => b.hits - a.hits).slice((pg - 1) * PS, pg * PS);
   const say = (t: Threat, verdict: "legitimate" | "malicious") => act({ path: `/api/security/threats/${t.id}/verdict`, body: { verdict },
     confirm: verdict === "legitimate" ? `${t.ip} is yours? It is not shown as an attacker on ${t.server} any more.` : `Treat ${t.ip} as an attacker on ${t.server}?` });
   return (
-    <div>
+    <div>{pick.ui}
       <div className="overflow-x-auto"><table className="w-full text-sm">
         <thead><tr className="text-xs text-muted"><th className="th w-6" /><th className="th text-left">Address</th><th className="th text-left">Server</th><th className="th text-left">What it does</th>
           <th className="th text-right">Times</th><th className="th text-left">State</th><th className="th text-right">Last</th>{admin && <th className="th" />}</tr></thead>
@@ -162,20 +181,21 @@ function Threats({ rows, admin, act, busy, empty }: { rows: Threat[]; admin: boo
             </td></tr>}
           </Fragment>))}</tbody>
       </table></div>
-      <Pager page={page} pageSize={PS} total={rows.length} onPage={setPage} noun="addresses" />
+      <Pager page={pg} pageSize={PS} total={rows.length} onPage={setPage} noun="addresses" />
     </div>
   );
 }
 
-function Blocks({ rows, admin, act, busy }: { rows: Block[]; admin: boolean; act: Act; busy: boolean }) {
+function Blocks({ rows: all, admin, act, busy }: { rows: Block[]; admin: boolean; act: Act; busy: boolean }) {
   const [page, setPage] = useState(1);
-  if (!rows.length) return <Empty icon={Ban} title="Nothing blocked" />;
+  const pick = useServerChecks(all), rows = pick.rows, pg = Math.min(page, Math.max(1, Math.ceil(rows.length / PS)));
+  if (!all.length) return <Empty icon={Ban} title="Nothing blocked" />;
   return (
-    <div>
+    <div>{pick.ui}
       <div className="overflow-x-auto"><table className="w-full text-sm">
         <thead><tr className="text-xs text-muted"><th className="th text-left">Address</th><th className="th text-left">Server</th><th className="th text-left">Why</th><th className="th text-left">Ports</th><th className="th text-left">By</th>
           <th className="th text-right">From</th><th className="th text-right">Until</th>{admin && <th className="th" />}</tr></thead>
-        <tbody>{rows.slice((page - 1) * PS, page * PS).map((b) => (
+        <tbody>{rows.slice((pg - 1) * PS, pg * PS).map((b) => (
           <tr key={b.id}>
             <td className="td font-mono text-xs">{b.ip}</td><td className="td"><Tag name={b.server} /></td>
             <td className="td text-xs [overflow-wrap:anywhere]">{b.reason}{b.error && <div className="text-crit">Failed: {b.error}</div>}</td>
@@ -185,19 +205,19 @@ function Blocks({ rows, admin, act, busy }: { rows: Block[]; admin: boolean; act
             {admin && <td className="td text-right">{b.active && <button className="btn text-xs px-2" disabled={busy} onClick={() => act({ path: `/api/security/blocks/${b.id}/unblock`, body: {}, confirm: `Unblock ${b.ip} on ${b.server}?` })}>Unblock</button>}</td>}
           </tr>))}</tbody>
       </table></div>
-      <Pager page={page} pageSize={PS} total={rows.length} onPage={setPage} noun="blocks" />
+      <Pager page={pg} pageSize={PS} total={rows.length} onPage={setPage} noun="blocks" />
     </div>
   );
 }
 
 const VIA: Record<string, string> = { direct: "directly", cloudflare: "through Cloudflare", both: "both ways" };
-function Servers({ rows }: { rows: Srv[] }) {
+function Servers({ rows, admin, act, busy }: { rows: Srv[]; admin: boolean; act: Act; busy: boolean }) {
   const [page, setPage] = useState(1);
   const sorted = [...rows].sort((a, b) => (b.ssh?.tries ?? 0) - (a.ssh?.tries ?? 0));
   return (
     <div><div className="overflow-x-auto"><table className="w-full text-sm">
       <thead><tr className="text-xs text-muted"><th className="th text-left">Server</th><th className="th text-left">SSH</th><th className="th text-left">Most tries from</th><th className="th text-left">Databases</th>
-        <th className="th text-left">Web traffic arrives</th><th className="th text-right">Checked</th></tr></thead>
+        <th className="th text-left">Web traffic arrives</th><th className="th text-right">Checked</th>{admin && <th className="th" />}</tr></thead>
       <tbody>{sorted.slice((page - 1) * PS, page * PS).map((s) => (
         <tr key={s.id}>
           <td className="td align-top"><Link to={`/servers/${s.id}`}><Tag name={s.name} /></Link></td>
@@ -206,10 +226,20 @@ function Servers({ rows }: { rows: Srv[] }) {
             <div className={s.ssh.tries ? "" : "text-muted"}>{num(s.ssh.tries)} failed login{s.ssh.tries === 1 ? "" : "s"}, {num(s.ssh.ips)} address{s.ssh.ips === 1 ? "" : "es"}</div></> : "—"}</td>
           <td className="td text-xs font-mono align-top">{s.ssh?.top.slice(0, 3).map((t) => <div key={t.ip}>{t.ip} <span className="text-muted">×{num(t.tries)}</span></div>)}</td>
           <td className="td text-xs align-top">{s.db.length ? s.db.map((d) => (
-            <div key={d.port} className="flex items-center gap-1"><Database size={12} className={clsx("shrink-0", d.outside.length ? "text-crit" : d.local ? "text-good" : "text-warn")} />{d.name} {d.port} · {d.local ? "this server only"
-              : d.outside.length ? <span className="text-crit">connected from {d.outside.slice(0, 3).join(", ")}</span> : "open to the network"}</div>)) : <span className="text-muted">none seen</span>}</td>
+            <div key={d.port} className="flex items-start gap-1"><Database size={12} className={clsx("shrink-0 mt-0.5", d.outside.length ? "text-crit" : d.local || kept(d) ? "text-good" : "text-warn")} />
+              <span>{d.name} {d.port} · {d.local ? "this server only"
+                : d.outside.length ? <span className="text-crit">connected from {d.outside.slice(0, 3).join(", ")}</span>
+                : d.access?.reach === "listed" ? <span title={d.access.why}>shared with {d.access.allowed.slice(0, 3).join(", ")}{d.access.allowed.length > 3 && ` +${d.access.allowed.length - 3}`}</span>
+                : d.access?.reach === "private" ? <span title={d.access.why}>private network only</span>
+                : d.access?.reach === "closed" ? <span title={d.access.why}>closed to other machines</span>
+                : "open to the network"}
+                {d.access && d.access.reach !== "unknown" && !d.local && <div className="text-muted">{d.access.why}</div>}</span></div>)) : <span className="text-muted">none seen</span>}</td>
           <td className="td text-xs align-top">{s.via ? VIA[s.via] : "—"}</td>
           <td className="td text-right text-xs text-muted whitespace-nowrap align-top">{s.error ? <span className="text-crit" title={s.error}>failed</span> : s.at ? ago(s.at) : "not yet"}</td>
+          {admin && <td className="td text-right align-top"><button className="btn text-xs px-2 whitespace-nowrap" disabled={busy}
+            title="Read SSH, the databases and who they are shared with now; then the full check (AI insights and the hardening checklist) runs in the background"
+            onClick={() => act({ path: `/api/security/servers/${s.id}/check`, body: {}, confirm: `Check ${s.name} now? Read-only; the full check takes a few minutes.` })}>
+            <RefreshCw size={13} />Check now</button></td>}
         </tr>))}</tbody>
     </table></div>
     <Pager page={page} pageSize={PS} total={sorted.length} onPage={setPage} noun="servers" /></div>

@@ -2,6 +2,7 @@
 // everything). A first short model call reads the question and picks what to look at from fixed lists (ai/plan.ts: which
 // read-only checks on which servers, which stored numbers, whether the user corrects something); the dashboard gathers
 // exactly that, and the model answers from it. The model never writes a command.
+import { accessText } from "../sec/dbaccess.js";
 import { q, one, run, nowS } from "../db/index.js";
 import { manager } from "../monitor/manager.js";
 import { maskSecrets } from "../omn/tailer.js";
@@ -274,7 +275,7 @@ export function attackText(serverId?: number): string {
     const g = guardState(id);
     if (!g) { if (serverId) L.push("The security watch has not looked at this server yet (it starts a minute after the dashboard)."); continue; }
     if (!serverId && !g.ssh.tries && !g.db.some((d) => !d.local)) continue;
-    L.push(`${name.get(id)}: SSH on port ${g.sshPorts.join(", ")}, ${g.ssh.tries} failed logins from ${g.ssh.ips} addresses in 24 h${g.db.length ? `; databases: ${g.db.map((d) => `${d.name} ${d.port} ${d.local ? "localhost only" : `listens on ${d.addr}${d.outside.length ? `, connected from the internet: ${d.outside.slice(0, 5).join(", ")}` : ", no outside connection now"}`}`).join("; ")}` : ""}`);
+    L.push(`${name.get(id)}: SSH on port ${g.sshPorts.join(", ")}, ${g.ssh.tries} failed logins from ${g.ssh.ips} addresses in 24 h${g.db.length ? `; databases: ${g.db.map((d) => `${d.name} ${d.port} ${d.local ? "localhost only" : `listens on ${d.addr}${d.access && d.access.reach !== "unknown" ? `, ${accessText({ ...d.access, port: d.port, name: d.name, at: 0 })}` : ""}${d.outside.length ? `, connected from addresses it is not shared with: ${d.outside.slice(0, 5).join(", ")}` : ", no unexpected outside connection now"}`}`).join("; ")}` : ""}`);
   }
   const judged = q<{ ip: string; why: string | null; note: string | null; server_id: number }>(`SELECT ip, verdict_why AS why, note, server_id FROM sec_threats WHERE state='ok' AND last_s > $1${serverId ? " AND server_id=$2" : ""} ORDER BY last_s DESC LIMIT 6`, serverId ? [nowS() - DAY, serverId] : [nowS() - DAY]);
   if (judged.length) L.push(`Looked at and judged normal: ${judged.map((j) => `${j.ip} (${j.note ?? j.why ?? "marked as ours"})`).join("; ")}`);

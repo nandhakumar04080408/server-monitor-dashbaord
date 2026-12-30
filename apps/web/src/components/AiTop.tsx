@@ -113,7 +113,7 @@ function Row({ i, currency, here }: { i: TopItem; currency: string; here?: numbe
   const qc = useQueryClient(), admin = isAdmin(), { pathname } = useLocation();
   const act = useMutation({
     mutationFn: (r: Parameters<Act>[0]) => api(r.path, { method: r.method ?? "POST", body: r.body, confirm: r.confirm ?? false }),
-    onSettled: () => { for (const k of ["failures", "ai-top", "ai-insights", "security", "alerts", "processes", "overview"]) qc.invalidateQueries({ queryKey: [k] }); },
+    onSettled: () => { for (const k of ["failures", "ai-top", "ai-insights", "ai-hardening", "security", "alerts", "processes", "overview"]) qc.invalidateQueries({ queryKey: [k] }); },
   });
   const one = i.threats?.length === 1 && i.threats[0].state !== "blocked" ? i.threats[0] : null;
   const d = i.detail, items = d?.items ?? [];

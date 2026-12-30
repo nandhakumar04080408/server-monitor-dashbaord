@@ -9,12 +9,19 @@ import { tailers } from "../omn/tailer.js";
 import { handle, settle, type ActOpts } from "./act.js";
 import { isIp, protectedIp, remember, threats, type ThreatIn } from "./store.js";
 import { webThreats } from "./web.js";
+import { allowedFrom, dbAccess, refreshDbAccess, type DbAccess } from "./dbaccess.js";
 
 export const DB_PORTS: Record<number, string> = {
   3306: "MySQL", 33060: "MySQL X", 5432: "PostgreSQL", 5433: "PostgreSQL", 6432: "PgBouncer", 6379: "Redis", 27017: "MongoDB", 27018: "MongoDB", 1433: "SQL Server", 1521: "Oracle",
   9042: "Cassandra", 9200: "Elasticsearch", 5984: "CouchDB", 11211: "Memcached", 8123: "ClickHouse", 7687: "Neo4j",
 };
-const DB_PROC: [RegExp, string][] = [[/^(mysqld|mariadbd)$/, "MySQL"], [/^(postgres|postmaster)$/, "PostgreSQL"], [/^(redis|valkey)-server$/, "Redis"], [/^mongod$/, "MongoDB"], [/^clickhouse/, "ClickHouse"]];
+const DB_PROC: [RegExp, string][] = [[/^(mysqld|mariadbd)$/, "MySQL"], [/^(postgres|postmaster)$/, "PostgreSQL"], [/^(redis|valkey)-server$/, "Redis"], [/^mongod$/, "MongoDB"], [/^clickhouse/, "ClickHouse"],
+  [/^pgbouncer$/, "PgBouncer"], [/^memcached$/, "Memcached"], [/^sqlservr$/, "SQL Server"], [/^(tnslsnr|oracle)/, "Oracle"], [/^beam\.smp$/, "CouchDB"]];
+/** programs that may run a database on its usual port: Java (Elasticsearch, OpenSearch, Cassandra, Neo4j) and the ones a
+ *  container's port is published through */
+const MAY_BE_DB = /^(java|docker-proxy|rootlessport|conmon|containerd|podman|slirp4netns|pasta)/;
+/** IPv4 loopback written the IPv6 way (Java lists a localhost-only port as ::ffff:127.0.0.1) */
+export const isLoopback = (addr: string) => /^(127\.|::1$|::ffff:127\.|localhost$)/i.test(addr.replace(/^\[|\]$/g, "").replace(/%.*$/, ""));
 const DB_LOGS = ["/var/log/mysql/error.log", "/var/log/mysqld.log", "/var/log/mariadb/mariadb.log", "/var/log/mongodb/mongod.log"];
 const DB_LOG_LINES = "Access denied for user|password authentication failed|no pg_hba.conf entry|connection received: host=|Authentication failed|Failed to authenticate";
 const SSH_LINES = "Failed (password|keyboard)|Invalid user |Accepted |Connection closed by (authenticating|invalid) user |message repeated";
@@ -117,15 +124,20 @@ export function parseListen(line: string): Listen | null {
   const m = line.trim().match(/^LISTEN\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+(?:\s+users:\(\("([^"]+)")?/);
   if (!m) return null;
   const addr = m[1].replace(/^\[|\]$/g, "").replace(/%.*$/, "");
-  return { port: Number(m[2]), addr, proc: m[3] ?? "", local: /^127\.|^::1$/.test(addr) };
+  return { port: Number(m[2]), addr, proc: m[3] ?? "", local: isLoopback(addr) };
 }
-export const dbName = (l: { port: number; proc: string }) => DB_PROC.find(([re]) => re.test(l.proc))?.[1] ?? DB_PORTS[l.port] ?? null;
+/** The database behind a listening port: by its program when that is known; by the port only when the program is not
+ *  known (no sudo) or may be one (Java, a container). Another program on a database's usual port is not that database. */
+export const dbName = (l: { port: number; proc: string }) => DB_PROC.find(([re]) => re.test(l.proc))?.[1]
+  ?? (DB_PORTS[l.port] && (!l.proc || MAY_BE_DB.test(l.proc)) ? DB_PORTS[l.port] : null);
 
 // ---------------- state per server ----------------
 export interface GuardState {
   at: number; error: string | null;
   sshPorts: number[]; ssh: { ips: number; tries: number; top: { ip: string; tries: number; users: string[] }[] };
-  db: { port: number; name: string; addr: string; local: boolean; outside: string[] }[];
+  db: { port: number; name: string; addr: string; local: boolean; outside: string[];
+    /** who may reach it, from the server's own config (dbaccess.ts); outside = connections it does not allow */
+    access?: Pick<DbAccess, "reach" | "allowed" | "why" | "by"> }[];
   /** web connections seen open: from Cloudflare, from visitors directly */
   web: { cloudflare: number; direct: number };
 }
@@ -178,6 +190,9 @@ export async function watchServer(serverId: number, now = nowS()) {
     if (!r.stdout.includes("@@LISTEN")) throw new Error((r.stderr || "no answer").trim().split("\n").pop()!.slice(0, 200));
     await digest(serverId, r.stdout, agent.row.port, now);
     m.fails = 0;
+    // a database on the network: who it is shared with, read from the configs once a day (not in this 2-minute look)
+    const open = m.state?.db.filter((d) => !d.local).map((d) => d.port) ?? [];
+    if (open.length) void refreshDbAccess(serverId, open).catch(() => undefined);
   } catch (e: any) {
     m.fails++;
     if (m.state) m.state = { ...m.state, error: String(e?.message ?? e).slice(0, 200) };
@@ -218,12 +233,12 @@ export async function digest(serverId: number, out: string, sshPort: number, now
   }
 
   // ---- databases ----
-  const byPort = new Map<number, GuardState["db"][number]>();
+  const byPort = new Map<number, GuardState["db"][number]>(), access = dbAccess(serverId);
   for (const l of listens) {
     const name = dbName(l);
     if (!name) continue;
-    const d = byPort.get(l.port);
-    if (!d) byPort.set(l.port, { port: l.port, name, addr: l.addr, local: l.local, outside: [] });
+    const d = byPort.get(l.port), a = access.get(l.port);
+    if (!d) byPort.set(l.port, { port: l.port, name, addr: l.addr, local: l.local, outside: [], ...(a ? { access: { reach: a.reach, allowed: a.allowed, why: a.why, by: a.by } } : {}) });
     else if (d.local && !l.local) { d.local = false; d.addr = l.addr; }
   }
   for (const line of sec.get("PEERS") ?? []) {
@@ -236,7 +251,8 @@ export async function digest(serverId: number, out: string, sshPort: number, now
       continue;
     }
     const d = byPort.get(port);
-    if (!d || ownAddress(ip)) continue;
+    // one of your servers, or an address the database is shared with on purpose (its firewall / pg_hba.conf)
+    if (!d || ownAddress(ip) || allowedFrom(access.get(port), ip)) continue;
     d.outside.push(ip);
     const k = `${port}|${ip}`;
     if (now - (m.seenDb.get(k) ?? 0) < 3600) continue;

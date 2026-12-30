@@ -5,7 +5,10 @@ import { z } from "zod";
 import { q, nowS } from "../db/index.js";
 import { blockThreat, unblock, type Block } from "../sec/block.js";
 import { decide } from "../sec/act.js";
-import { guardState } from "../sec/guard.js";
+import { guardState, watchServer } from "../sec/guard.js";
+import { refreshDbAccess } from "../sec/dbaccess.js";
+import { runInsights, state as insightsState } from "../ai/insights.js";
+import { scanning } from "../ai/scan.js";
 import { arrival } from "../sec/findings.js";
 import { guardSettings, saveGuardSettings, isAllowEntry, threats, KIND_TEXT } from "../sec/store.js";
 import { decidePattern, patterns } from "../ai/behaviour.js";
@@ -32,6 +35,20 @@ export async function securityRoutes(app: FastifyInstance) {
   });
 
   const idOf = (req: any) => Number(req.params.id);
+  /** Check one server now: SSH tries, databases and who they are shared with (read-only), then its full check in the
+   *  background (scan, findings, hardening checklist), as AI insights → Check now. */
+  app.post<{ Params: { id: string } }>("/api/security/servers/:id/check", { preHandler: app.adminOnly }, async (req, reply) => {
+    const id = Number(req.params.id);
+    if (scanning(id)) return reply.code(409).send({ error: "A check is already running on this server" });
+    try {
+      await watchServer(id);
+      await refreshDbAccess(id, [], true);
+      await watchServer(id);   // read again, now with who each database is shared with
+    } catch (e: any) { return reply.code(409).send({ error: String(e?.message ?? e).slice(0, 300) }); }
+    const full = !insightsState.running;
+    if (full) void runInsights({ serverId: id, force: true }).catch((e) => app.log.error(e));
+    return { ok: true, full };
+  });
   app.post("/api/security/threats/:id/block", { preHandler: app.adminOnly }, async (req, reply) => {
     try { await blockThreat(idOf(req), who(req)); return { ok: true }; } catch (e: any) { return reply.code(409).send({ error: String(e?.message ?? e) }); }
   });

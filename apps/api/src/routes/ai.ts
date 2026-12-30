@@ -2,6 +2,8 @@
 // Everyone signed in reads reports and asks the local model; Claude (paid, and the data leaves the network) and the
 // settings are for admins.
 import { setFindingStatus } from "../ai/choices.js";
+import { latestScan } from "../ai/scan.js";
+import { checksOf, rootAppsOf } from "../ai/hardening.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { q, one, run } from "../db/index.js";
@@ -142,6 +144,18 @@ export async function aiRoutes(app: FastifyInstance) {
 
   // ---------------- insights: findings per server (rules) + the local model's notes ----------------
   app.get("/api/ai/insights", async () => insightsView());
+  /** A server's hardening checklist from its newest scan; each check that is not met carries its finding (status, id). */
+  app.get<{ Params: { id: string } }>("/api/ai/hardening/:id", async (req) => {
+    const id = Number(req.params.id), sc = latestScan(id);
+    const checks = checksOf(sc?.data ?? null, rootAppsOf(id));
+    const fs = q<{ id: number; key: string; status: string; learned: string | null }>("SELECT id, key, status, learned FROM ai_findings WHERE server_id=$1 AND (key IN (SELECT value FROM json_each($2)) OR key LIKE 'webroot-secret:%')",
+      [id, JSON.stringify(checks.map((c) => c.key))]);
+    return { at: sc?.ts ?? null, checks: checks.map((c) => {
+      const f = c.key === "webroot-secret" ? fs.find((x) => x.key.startsWith("webroot-secret:") && x.status !== "resolved") : fs.find((x) => x.key === c.key && x.status !== "resolved");
+      return { key: c.key, label: c.label, state: c.state, value: c.value, severity: c.severity, action: c.action ?? null, steps: c.detail?.steps ?? [],
+        finding: f ? { id: f.id, status: f.status, learned: f.learned } : null };
+    }) };
+  });
 
   /** Run now: one server (scan + findings + notes) or all of them. */
   app.post("/api/ai/insights/run", { preHandler: app.adminOnly }, async (req, reply) => {

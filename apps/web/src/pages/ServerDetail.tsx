@@ -5,7 +5,7 @@ import clsx from "clsx";
 import { ArrowLeft, Pencil, RefreshCw, Trash2, BellPlus, FileText, LineChart, ChevronDown, ChevronRight, Boxes, TerminalSquare, Cog, BellRing, ShieldCheck, ShieldOff, Search, X, Download, Eye, EyeOff, Activity, LineChart as LineChartIcon, MessageCircleQuestion } from "lucide-react";
 import { api, isAdmin } from "../lib/api";
 import { askAi } from "../lib/ask";
-import { DownloadDialog } from "../components/DownloadDialog";
+import { DownloadButton } from "../components/DownloadDialog";
 import { useServerLive } from "../lib/live";
 import type { Server, Proc, Rule, Alert } from "../lib/types";
 import { privilegeLabel } from "../lib/types";
@@ -65,7 +65,6 @@ export default function ServerDetail() {
   const failedBox = useRef<HTMLDivElement>(null), loc = useLocation();
   // opened with ?failed=1 ("Needs you now"): the failed calls, in view
   useEffect(() => { if (sp.get("failed") && s) { setShowFailed(true); setTimeout(() => failedBox.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 100); } }, [loc.key, !!s]); // eslint-disable-line
-  const [dl, setDl] = useState(false);
   const { data: failedSum } = useQuery<any>({
     queryKey: ["server-failed-summary", id, range],
     queryFn: () => api(`/api/servers/${id}/failed-summary?range=${range}`),
@@ -208,13 +207,8 @@ export default function ServerDetail() {
           <div className="flex items-center justify-between">
             <div className="text-sm font-semibold">Failed API requests</div>
             <div className="flex items-center gap-2">
-              <button className="btn text-xs px-2 py-1" onClick={() => setDl(true)} title="Save this server's failed API requests and the alerts of the period as a text file">
-                <Download size={12} /> Download .txt</button>
-              {dl && <DownloadDialog title="Download failed API requests" path={`/api/servers/${id}/failed-requests.txt`}
-                shown={failedSum?.from && failedSum?.to ? { from: failedSum.from, to: failedSum.to } : undefined}
-                statuses={[{ id: "failed", label: "All failed" }, { id: "4xx", label: "4xx" }, { id: "5xx", label: "5xx" }]}
-                what="Each failed request of the APIs logged on this server, with its time, API, method, URL, Apache's answer, time taken, size and client IP, plus the alerts raised for those APIs in the period."
-                onClose={() => setDl(false)} />}
+              <DownloadButton path={`/api/servers/${id}/failed-requests.txt`} query={{ range }}
+                title={`Save this server's failed API requests of the last ${range} and the alerts of the period as a text file`} />
               <button className="btn text-xs px-2 py-1" onClick={() => setShowFailed(false)}><X size={12} /> Close</button>
             </div>
           </div>

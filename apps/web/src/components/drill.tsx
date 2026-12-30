@@ -9,7 +9,7 @@ import { Modal, Segmented, Spinner, Empty } from "./ui";
 import { Pager } from "./Pager";
 import { dateTime, ms, num } from "../lib/format";
 import { AppLogAt, Payload, RequestResponse, StatusCode, Unauthorized } from "./clients";
-import { DownloadDialog } from "./DownloadDialog";
+import { DownloadButton } from "./DownloadDialog";
 
 const RED = "#dc3c3d", ORANGE = "#f18a59", GREY = "#9c9c9c", GREEN = "#0aac23";
 export const statusColor = (s: number) => (s >= 500 ? RED : s >= 400 ? ORANGE : s >= 300 ? GREY : GREEN);
@@ -290,7 +290,6 @@ export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }
   const [status, setStatus] = useState(initialStatus);
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState<string | null>(null);
-  const [dl, setDl] = useState(false);
   const p = new URLSearchParams({ from: String(from), to: String(to), page: String(page), pageSize: "10" });
   if (status !== "all") p.set("status", status);
   const { data, isLoading } = useQuery<any>({ queryKey: ["proc-requests", processId, p.toString()], queryFn: () => api(`/api/processes/${processId}/requests?${p}`), placeholderData: keepPreviousData });
@@ -298,12 +297,9 @@ export function ProcRequestsTable({ processId, from, to, initialStatus = "all" }
     <div>
       <div className="flex flex-wrap items-center gap-2">
         <Segmented value={status} onChange={(v) => { setStatus(v); setPage(1); }} options={STATUS_TABS} />
-        <button className="btn text-xs px-2 py-1 ml-auto" onClick={() => setDl(true)} title="Save these requests, their details and the alerts of the period as a text file">
-          <Download size={12} /> Download .txt</button>
+        <span className="ml-auto"><DownloadButton path={`/api/processes/${processId}/requests.txt`} query={{ from, to, status }}
+          title="Save the requests shown (this period and this tab) and the alerts of the period as a text file" /></span>
       </div>
-      {dl && <DownloadDialog title="Download API requests" path={`/api/processes/${processId}/requests.txt`} shown={{ from, to }} statuses={STATUS_TABS} status={status}
-        what="Each request with its time, API, method, URL, Apache's answer, time taken, size, client IP and the process CPU and memory at that moment, plus the alerts raised for this process and its APIs in the period."
-        onClose={() => setDl(false)} />}
       {isLoading ? <Spinner /> : (
         <div className="overflow-x-auto mt-2"><table className="w-full text-xs">
           <thead><tr>{["", "Time", "API", "Method", "Request", "Apache answered", "Time taken", "Process CPU", "Process memory"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>

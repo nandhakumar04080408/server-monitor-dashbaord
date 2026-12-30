@@ -2,6 +2,24 @@ import type { FastifyReply } from "fastify";
 
 /** Most downloads list at most this many requests: a longer period is cut, and the file says so. */
 export const TEXT_ROW_LIMIT = 200_000;
+/** A request list stops at about this size (bodies included), so a file still opens in an editor. */
+export const TEXT_BYTE_LIMIT = 64 * 1024 * 1024;
+
+/** Rows read newest first (ORDER BY ts DESC LIMIT TEXT_ROW_LIMIT + 1): the newest that fit the limits, in time order.
+ *  A longer period never loses its last days: what is cut is the oldest part. */
+export function newestFirst<T extends { ts: number }>(desc: T[], size: (r: T) => number): { shown: T[]; cut: boolean } {
+  const out: T[] = [];
+  let bytes = 0;
+  for (const r of desc) {
+    const n = size(r) + 120;
+    if (out.length >= TEXT_ROW_LIMIT || (out.length && bytes + n > TEXT_BYTE_LIMIT)) return { shown: out.reverse(), cut: true };
+    bytes += n; out.push(r);
+  }
+  return { shown: out.reverse(), cut: false };
+}
+/** The header line for a list cut by newestFirst. */
+export const cutLine = (z: ReturnType<typeof zoneOf>, shown: { ts: number }[]) =>
+  `Listed: the newest ${shown.length} requests, from ${shown.length ? z.at(shown[0].ts) : "-"}. Older ones of the period are counted above but not listed (the file would be too large): pick a shorter period on the page for them.`;
 
 const HTTP_TEXT: Record<number, string> = {
   200: "OK", 201: "Created", 204: "No Content", 206: "Partial Content", 301: "Moved Permanently", 302: "Found", 304: "Not Modified",

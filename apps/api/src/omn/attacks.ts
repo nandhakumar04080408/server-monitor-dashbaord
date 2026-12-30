@@ -58,6 +58,7 @@ export interface Hit { logId: number; hour: number; vhost: string; ip: string; p
 export interface Minute { logId: number; minute: number; n: number; ips: Map<string, number>; paths: Map<string, number> }
 const MAX_HELD = 20000;   // rows held between two writes; a flood beyond this is not listed
 const MAX_NORMAL = 5000;  // pages per log whose normal answer size is remembered
+/** two answer sizes of the same page (a date, a token or a nonce in it changes a few bytes) */
 const near = (a: number, b: number) => Math.abs(a - b) <= Math.max(64, b * 0.02);
 
 /** The attacks of one or more logs: add lines, take the rows to write. */
@@ -83,8 +84,10 @@ export class AttackAcc {
     if (mm.ips.has(a.ip) || mm.ips.size < 50) mm.ips.set(a.ip, (mm.ips.get(a.ip) ?? 0) + 1);
     if (mm.paths.has(page) || mm.paths.size < 50) mm.paths.set(page, (mm.paths.get(page) ?? 0) + 1);
     // answered with the page's usual content: the attack was in a parameter the page ignores
-    const usual = this.normalSize.get(logId)?.get(page);
-    const normal = a.status >= 200 && a.status < 300 && usual != null && near(a.bytes, usual) && !attackKind(page) && !ext;
+    const usual = this.normalSize.get(logId)?.get(page), home = this.normalSize.get(logId)?.get("/");
+    const normal = a.status >= 200 && a.status < 300 && ((usual != null && near(a.bytes, usual) && !attackKind(page) && !ext)
+      // sent on to the site's home page (a rewrite or a single-page app): the home page was served, not the file asked for
+      || (home != null && home >= 512 && near(a.bytes, home)));
     const hour = Math.floor(a.when / 3600000) * 3600, path = keepPath(a.path).slice(0, 1000);
     const k = `${logId}|${hour}|${a.vhost}|${a.ip}|${a.status}|${path}`;
     const h = this.hits.get(k);
@@ -115,11 +118,12 @@ export function writeAttacks(hits: Hit[]) {
 const domainList = (v: unknown): string[] => { try { const a = JSON.parse(String(v || "[]")); return Array.isArray(a) ? a.map(String).filter(Boolean) : []; } catch { return []; } };
 const ok = (status: number) => status >= 200 && status < 300;
 const sizeText = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB` : b >= 1024 ? `${Math.round(b / 1024)} KB` : `${b} bytes`);
-/** An answer of the same size to two other attack paths of the log in the last 7 days: the site's own default page
- *  (a single-page app answers every unknown path with it), not the file asked for. */
+/** An answer of (about) the same size to two other attack paths of the log in the last 7 days: the site's own default page
+ *  (a rewrite, a redirect to the home page, a single-page app answering every unknown path), not the file asked for. */
 export function defaultPage(logId: number, path: string, bytes: number, now = Date.now() / 1000): boolean {
+  const d = Math.max(64, bytes * 0.02);
   return Number(one<{ n: number }>(`SELECT count(DISTINCT path) AS n FROM attack_hits WHERE log_id=$1 AND hour >= $2 AND status BETWEEN 200 AND 299
-    AND bytes=$3 AND path<>$4`, [logId, Math.floor(now / 3600) * 3600 - 7 * 86400, bytes, path])?.n ?? 0) >= 2;
+    AND bytes BETWEEN $3 AND $4 AND path<>$5`, [logId, Math.floor(now / 3600) * 3600 - 7 * 86400, bytes - d, bytes + d, path])?.n ?? 0) >= 2;
 }
 
 /** server-minutes already reported: `${serverId}|${minute}` */
@@ -185,8 +189,9 @@ export interface AttackView {
   /** per server and site: the attacks it got */
   sites: { site: string; server: string; requests: number; ips: number; paths: number; ok: number; last: number }[];
   ips: { ip: string; requests: number; kinds: AttackKind[]; paths: number; codes: [number, number][]; sites: string[]; servers: string[]; first: number; last: number; ok: number; ua: string | null;
-    items: { path: string; status: number; hits: number; kind: AttackKind }[] }[];
-  paths: { path: string; kind: AttackKind; requests: number; ips: number; codes: [number, number][]; sites: string[]; servers: string[]; last: number }[];
+    /** `served`: a 2xx that may have served what was asked for (not the site's default page) */
+    items: { path: string; status: number; hits: number; kind: AttackKind; served?: boolean }[] }[];
+  paths: { path: string; kind: AttackKind; requests: number; ips: number; codes: [number, number][]; sites: string[]; servers: string[]; last: number; served: boolean }[];
   servers: { id: number; name: string }[];
 }
 const addCode = (m: Map<number, number>, c: number, n: number) => m.set(c, (m.get(c) ?? 0) + n);
@@ -239,15 +244,18 @@ export function attackView(from: number, to: number, serverId?: number): AttackV
       o.hits += r.hits; o.normal &&= !!r.normal; o.bytes = Math.max(o.bytes, r.bytes); o.ipSet.add(r.ip); o.last = Math.max(o.last, r.last_s);
     }
   }
-  // the site's default page: the same size answered to three or more attack paths of one log
-  const sameSize = new Map<string, Set<string>>();
-  for (const o of oks.values()) { const k = `${o.logId}|${o.bytes}`; (sameSize.get(k) ?? sameSize.set(k, new Set()).get(k)!).add(o.path); }
-  const same = (o: OkA) => (sameSize.get(`${o.logId}|${o.bytes}`)?.size ?? 1) - 1;
+  // the site's default page: (about) the same size answered to three or more attack paths of one log
+  const perLog = new Map<number, OkA[]>();
+  for (const o of oks.values()) (perLog.get(o.logId) ?? perLog.set(o.logId, []).get(o.logId)!).push(o);
+  const sameN = new Map<OkA, number>();
+  for (const l of perLog.values()) for (const o of l) sameN.set(o, new Set(l.filter((x) => x.path !== o.path && near(x.bytes, o.bytes)).map((x) => x.path)).size);
+  const same = (o: OkA) => sameN.get(o) ?? 0;
   const why = (o: OkA): AttackView["ok"][number]["why"] => (o.normal ? "normal" : same(o) >= 2 ? "catchall" : null);
   const capturing = auditServers();
   const harmless = (o: OkA) => why(o) != null;
-  const exposedPer = new Map<string, number>();
-  for (const o of oks.values()) if (!harmless(o)) exposedPer.set(`${o.server}|${o.site}`, (exposedPer.get(`${o.server}|${o.site}`) ?? 0) + 1);
+  const exposedPer = new Map<string, number>(), served = new Set<string>();
+  for (const o of oks.values()) if (!harmless(o)) { exposedPer.set(`${o.server}|${o.site}`, (exposedPer.get(`${o.server}|${o.site}`) ?? 0) + 1); served.add(`${o.path}|${o.status}`); }
+  const isServed = (path: string, status: number) => served.has(`${path}|${status}`);
 
   return {
     from: from * 1000, to: to * 1000,
@@ -259,9 +267,11 @@ export function attackView(from: number, to: number, serverId?: number): AttackV
       .sort((a, b) => Number(a.defaultPage) - Number(b.defaultPage) || b.last - a.last),
     ips: [...ips.values()].sort((a, b) => b.requests - a.requests).slice(0, 1000).map((v) => ({
       ip: v.ip, requests: v.requests, kinds: [...v.kindSet], paths: v.pathSet.size, codes: codeList(v.codeMap), sites: [...v.siteSet], servers: [...v.serverSet],
-      first: v.first * 1000, last: v.last * 1000, ok: v.ok, ua: v.ua, items: [...v.itemMap.values()].sort((a, b) => b.hits - a.hits).slice(0, 100) })),
+      first: v.first * 1000, last: v.last * 1000, ok: [...v.itemMap.values()].filter((x) => isServed(x.path, x.status)).reduce((a, x) => a + x.hits, 0), ua: v.ua,
+      items: [...v.itemMap.values()].sort((a, b) => b.hits - a.hits).slice(0, 100).map((x) => ({ ...x, served: isServed(x.path, x.status) })) })),
     paths: [...paths.values()].sort((a, b) => b.ipSet.size - a.ipSet.size || b.requests - a.requests).slice(0, 1000).map((p) => ({
-      path: p.path, kind: p.kind, requests: p.requests, ips: p.ipSet.size, codes: codeList(p.codeMap), sites: [...p.siteSet], servers: [...p.serverSet], last: p.last * 1000 })),
+      path: p.path, kind: p.kind, requests: p.requests, ips: p.ipSet.size, codes: codeList(p.codeMap), sites: [...p.siteSet], servers: [...p.serverSet], last: p.last * 1000,
+      served: [...p.codeMap.keys()].some((c) => isServed(p.path, c)) })),
     sites: [...siteMap.values()].map((s) => ({ site: s.site, server: s.server, requests: s.requests, ips: s.ipSet.size, paths: s.pathSet.size,
       ok: exposedPer.get(`${s.server}|${s.site}`) ?? 0, last: s.last * 1000 })).sort((a, b) => b.ok - a.ok || b.requests - a.requests),
     servers: [...new Map([...logs.values()].map((l) => [l.sid, l.server]))].map(([id, name]) => ({ id: Number(id), name })).sort((a, b) => a.name.localeCompare(b.name)),

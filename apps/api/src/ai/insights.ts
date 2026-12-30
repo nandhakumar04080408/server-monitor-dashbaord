@@ -15,6 +15,8 @@ import { scanServer, latestScan, serverConfig, type ScanData } from "./scan.js";
 import { hourly, capacityDecisions, vmDecisions, pinpoint, securityChanges, standardDetail, oversizedByHistory, where, HOSTING_LABEL, type Detail, type ServerCtx, type Hosting } from "./decide.js";
 import { processFindings, storageFindings, topOf, withDiskLists, type Item } from "./storage.js";
 import { webAttackFinding, sshPortFinding, dbFacts } from "../sec/findings.js";
+import { accessText, dbAccess, limited } from "../sec/dbaccess.js";
+import { checksOf, hardeningFindings, rootAppsOf } from "./hardening.js";
 import { sizingHistory, resizedAt, rollupHours } from "./history.js";
 import { applyChoices, choicesText, chosen } from "./choices.js";
 import { prefetchAzure, pruneAzureCache, readParts, partOwner, resInfo, type VmInfo } from "../cloud/prices.js";
@@ -38,6 +40,12 @@ const money = (v: number, cur: string) => `${v >= 100 ? r0(v) : r1(v)} ${cur}`.t
 
 const DB_PORTS: Record<number, string> = { 3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 27017: "MongoDB", 9200: "Elasticsearch", 11211: "Memcached",
   5672: "RabbitMQ", 15672: "RabbitMQ admin", 2375: "Docker API", 2379: "etcd", 8086: "InfluxDB", 5984: "CouchDB", 9042: "Cassandra" };
+/** the program each of them runs as; another program on that port is not it (e.g. a Node app on 9200) */
+const SVC_PROC: Record<number, RegExp> = { 3306: /^(mysqld|mariadbd)$/, 5432: /^(postgres|postmaster)$/, 6379: /^(redis|valkey)-server$/, 27017: /^mongod$/,
+  9200: /^java$/, 11211: /^memcached$/, 5672: /^beam\.smp$/, 15672: /^beam\.smp$/, 2375: /^dockerd$/, 2379: /^etcd$/, 8086: /^influxd$/, 5984: /^beam\.smp$/, 9042: /^java$/ };
+const CONTAINER = /^(docker-proxy|rootlessport|conmon|containerd|podman|slirp4netns|pasta)/;
+/** The service behind a port open to the network: by its program when known, by the port only when the program is not known. */
+const svcName = (p: { port: number; proc: string }) => !DB_PORTS[p.port] ? null : !p.proc || SVC_PROC[p.port]?.test(p.proc) || CONTAINER.test(p.proc) ? DB_PORTS[p.port] : null;
 
 // ---------------- the Azure side, read once per run ----------------
 interface AzureCtx { currency: string; month: Map<string, number>; recent: Map<string, number>; parent: Map<string, string>; vms: string[] }
@@ -305,9 +313,13 @@ export function buildServer(serverId: number, az: AzureCtx, lastScan: ScanData |
     const root = scan.info.root === "yes";
     const pub = scan.ports.filter((p) => !p.local);
     const id = fact("security", `Ports open to the network: ${pub.length ? [...new Map(pub.map((p) => [`${p.proto}/${p.port}`, p])).values()].slice(0, 20).map((p) => `${p.port}/${p.proto}${p.proc ? ` ${p.proc}` : ""}`).join(", ") : "none"}`);
+    const access = dbAccess(serverId);
     for (const p of pub) {
-      const svc = DB_PORTS[p.port];
+      const svc = svcName(p);
       if (!svc || findings.some((f) => f.key === `port:${p.port}`)) continue;
+      // shared on purpose (the firewall or the database itself lets in only listed addresses / a private network): a fact, not a finding
+      const a = access.get(p.port);
+      if (limited(a)) { fact("security", `${svc} port ${p.port}: ${accessText(a)}`); continue; }
       find({ role: "security", key: `port:${p.port}`, severity: "critical", title: `${svc} port ${p.port} listens on all networks`,
         evidence: `${p.proc || svc} on ${p.addr}:${p.port}`, action: `Bind it to 127.0.0.1 (or a private address) in its config, and block ${p.port} in the host firewall / ${W.fw}.`, facts: [id] });
     }
@@ -348,6 +360,8 @@ export function buildServer(serverId: number, az: AzureCtx, lastScan: ScanData |
         action: "Check who created them; remove or give them a normal uid.", facts: [uid] });
     }
     securityChanges(serverId, scan, find, hosting);
+    // the hardening checklist: each measure not in place, with its fix (ai/hardening.ts)
+    hardeningFindings(checksOf(scan, rootAppsOf(serverId)), (t) => fact("security", t), find);
     if (scan.groups.length) fact("security", `Admin groups: ${scan.groups.map((g) => `${g.group}: ${g.members}`).join("; ")}`);
     if (!root) find({ role: "security", key: "scan-sudo", severity: "info", title: "Some checks need sudo", evidence: "the scan ran without root: process names of ports, SSH settings and logins may be missing",
       action: "Allow the monitoring user sudo (as for the probe) to complete the security checks.", facts: [id] });

@@ -71,7 +71,9 @@ test("the page lists the IPs, paths and answers; an answer OK is flagged, the si
   const top = v.ips[0];
   assert.deepEqual([top.ip, top.requests, top.paths, top.ua, top.sites], ["192.0.2.10", 40, 2, "CensysInspect/1.1", ["maps.example.com"]]);
   assert.deepEqual(top.codes, [[503, 40]]);
-  assert.deepEqual(v.paths[0], { path: "/.env", kind: "secrets", requests: 21, ips: 2, codes: [[503, 20], [404, 1]], sites: ["maps.example.com"], servers: ["web-1"], last: v.paths[0].last });
+  assert.deepEqual(v.paths[0], { path: "/.env", kind: "secrets", requests: 21, ips: 2, codes: [[503, 20], [404, 1]], sites: ["maps.example.com"], servers: ["web-1"], last: v.paths[0].last, served: false });
+  assert.equal(v.ips.find((x) => x.ip === "192.0.2.13")?.ok, 0, "the default page is not counted as answered");
+  assert.ok(v.ips.find((x) => x.ip === "192.0.2.12")?.items.every((x) => x.served));
   assert.deepEqual(v.ok.map((o) => [o.path, o.why, o.sameAs]).sort(), [["/.aws/credentials", "catchall", 2], ["/.git/HEAD", "catchall", 2], ["/backup.zip", null, 0], ["/phpinfo", "catchall", 2]]);
   assert.deepEqual(v.sites.map((s) => [s.server, s.site, s.requests, s.ips, s.ok]), [["web-1", "maps.example.com", 45, 4, 1]]);
   assert.ok(v.from > 1e12 && v.ips[0].last > 1e12, "times in ms");
@@ -129,4 +131,13 @@ test("AI insights: one security finding; the suggestion follows how the traffic 
   webAttackFinding(1, (t) => t, (x) => direct.push(x), "direct", false);
   assert.ok(!/Cloudflare/.test(direct[0].detail.steps.join("\n")));
   assert.match(direct[0].detail.options[0].option, /block them on this server/);
+});
+
+test("an attack sent on to the site's home page (a rewrite or redirect) is the default page, not an answer", () => {
+  const t0 = Math.floor(Date.now() / 3600000) * 3600000 - 3 * 3600000;
+  const acc = new AttackAcc();
+  acc.add(2, line("198.51.100.9", t0, "/", 200, 18_250));
+  acc.add(2, line("192.0.2.50", t0 + 1000, "/.env", 200, 18_310));          // the home page, a few bytes longer (a date in it)
+  acc.add(2, line("192.0.2.50", t0 + 2000, "/.git/config", 200, 92));      // something else: may have served the file
+  assert.deepEqual(acc.take().map((h) => [h.path, h.normal]), [["/.env", true], ["/.git/config", false]]);
 });

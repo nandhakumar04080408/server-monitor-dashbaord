@@ -8,6 +8,7 @@ import type { Finding } from "../ai/insights.js";
 import type { ScanData } from "../ai/scan.js";
 import { guardState } from "./guard.js";
 import { autoBlocks } from "./store.js";
+import { accessText } from "./dbaccess.js";
 
 type Fact = (text: string) => string;
 type Find = (f: Omit<Finding, "facts"> & { facts?: string[] }) => void;
@@ -113,5 +114,5 @@ export function sshPortFinding(serverId: number, scan: ScanData | null, hosting:
 /** Which databases can be reached, and who is connected from outside. */
 export function dbFacts(serverId: number, fact: Fact) {
   for (const d of guardState(serverId)?.db ?? [])
-    fact(`Database ${d.name} on port ${d.port}: ${d.local ? "this server only" : `reachable on ${d.addr === "*" || d.addr === "::" || d.addr === "0.0.0.0" ? "every address" : d.addr}`}${d.outside.length ? `; connected from the internet now: ${[...new Set(d.outside)].slice(0, 5).join(", ")}` : ""}`);
+    fact(`Database ${d.name} on port ${d.port}: ${d.local ? "this server only" : `listens on ${d.addr === "*" || d.addr === "::" || d.addr === "0.0.0.0" ? "every address" : d.addr}${d.access && d.access.reach !== "unknown" ? `, ${accessText({ ...d.access, port: d.port, name: d.name, at: 0 })}` : ""}`}${d.outside.length ? `; connected from an address it is not shared with: ${[...new Set(d.outside)].slice(0, 5).join(", ")}` : ""}`);
 }
